@@ -1,0 +1,312 @@
+import React from 'react'
+import { describe, it, expect, vi } from 'vitest'
+import { renderHook, waitFor, act } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
+import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import type { CrmAccount } from '@/types/database'
+
+const mocks = vi.hoisted(() => ({ client: null as unknown }))
+
+vi.mock('@/lib/supabase/client', () => ({
+  createClient: () => mocks.client,
+}))
+vi.mock('@/lib/supabase/cached-auth', () => ({
+  getCachedUser: async () => ({ user: { id: 'user-me' }, error: null }),
+}))
+
+import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
+
+const SPACE = 'space-1'
+const ORG = 'org-1'
+
+function account(over: Partial<CrmAccount> & { id: string }): CrmAccount {
+  return {
+    space_id: SPACE,
+    org_id: ORG,
+    sf_id: null,
+    custom_fields: {},
+    created_by: 'user-me',
+    updated_by: null,
+    created_at: '2026-01-01T00:00:00+09:00',
+    updated_at: '2026-01-01T00:00:00+09:00',
+    name: '取引先',
+    name_kana: null,
+    type: null,
+    industry: null,
+    rating: null,
+    phone: null,
+    phone_digits: '',
+    website: null,
+    account_number: null,
+    account_source: null,
+    corporate_number: null,
+    annual_revenue: null,
+    number_of_employees: null,
+    parent_id: null,
+    billing_postal_code: null,
+    billing_state: null,
+    billing_city: null,
+    billing_street: null,
+    billing_country: null,
+    description: '',
+    owner_id: null,
+    archived_at: null,
+    ...over,
+  }
+}
+
+function makeRows(n: number, from = 0): CrmAccount[] {
+  return Array.from({ length: n }, (_, i) => account({ id: `acc-${from + i}`, name: `取引先${from + i}` }))
+}
+
+function newClient() {
+  return new QueryClient({ defaultOptions: { queries: { retry: false } } })
+}
+
+function wrap(qc: QueryClient) {
+  return function Wrapper({ children }: { children: React.ReactNode }) {
+    return <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+  }
+}
+
+type Result = { data: unknown; error: unknown }
+
+/** 通信を好きなときに返せるようにする（返すまでの「楽観的な表示」を確かめるため） */
+function deferred() {
+  let resolve: (v: Result) => void = () => {}
+  const promise = new Promise<Result>((r) => { resolve = r })
+  return { promise, resolve }
+}
+
+function setup(handler: (call: RecordedCall) => { data: unknown; error: unknown } | Promise<{ data: unknown; error: unknown }>) {
+  const mock = makeSupabaseMock(handler)
+  mocks.client = mock.client
+  return mock
+}
+
+describe('useCrmAccounts — 読み込み', () => {
+  it('1000 件ずつ range で読み、全件をつなげる（updated_at の新しい順）', async () => {
+    const pages = [makeRows(1000, 0), makeRows(1000, 1000), makeRows(10, 2000)]
+    const mock = setup((call) => {
+      const range = opArgs(call, 'range') as [number, number]
+      return { data: pages[range[0] / 1000], error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(2010))
+    expect(mock.calls).toHaveLength(3)
+    expect(mock.calls[0].table).toBe('crm_accounts')
+    expect(opArgs(mock.calls[0], 'eq')).toEqual(['space_id', SPACE])
+    expect(opArgs(mock.calls[0], 'range')).toEqual([0, 999])
+    const orders = mock.calls[0].ops.filter((o) => o.op === 'order').map((o) => o.args[0])
+    expect(orders).toEqual(['updated_at', 'id'])
+  })
+
+  it('5,000 件で打ち切る（それ以上は取りに行かない）', async () => {
+    const mock = setup((call) => {
+      const range = opArgs(call, 'range') as [number, number]
+      return { data: makeRows(1000, range[0]), error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(5000))
+    expect(mock.calls).toHaveLength(5)
+    expect(result.current.truncated).toBe(true)
+  })
+
+  it('キャッシュがあれば、読み込み中の表示にせず、すぐ返す（2 回目以降）', async () => {
+    setup(() => new Promise(() => {})) // 通信は返ってこない
+    const qc = newClient()
+    qc.setQueryData(crmQueryKeys.accounts(SPACE), [account({ id: 'cached', name: '前回の取引先' })])
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    expect(result.current.isPending).toBe(false)
+    expect(result.current.accounts.map((a) => a.id)).toEqual(['cached'])
+  })
+
+  it('キャッシュが無い最初の 1 回だけ isPending になる', async () => {
+    setup(() => new Promise(() => {}))
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    expect(result.current.isPending).toBe(true)
+    expect(result.current.accounts).toEqual([])
+  })
+
+  it('space が無いときは取りに行かない', () => {
+    const mock = setup(() => ({ data: [], error: null }))
+    const qc = newClient()
+    renderHook(() => useCrmAccounts({ spaceId: '', orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    expect(mock.calls).toHaveLength(0)
+  })
+
+  it('読み込み中に毎回新しい空配列を返さない（参照が変わらない）', () => {
+    setup(() => new Promise(() => {}))
+    const qc = newClient()
+    const { result, rerender } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    const first = result.current.accounts
+    rerender()
+    expect(result.current.accounts).toBe(first)
+  })
+})
+
+describe('useCrmAccounts — 作る（楽観的）', () => {
+  it('通信の前に一覧の先頭へ出て、DB の値（更新日時など）だけ差し替わる', async () => {
+    let release: (v: { data: unknown; error: unknown }) => void = () => {}
+    const mock = setup((call) => {
+      if (hasOp(call, 'insert')) return new Promise((resolve) => { release = resolve })
+      return { data: [account({ id: 'old', name: '既存' })], error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(1))
+
+    let promise: Promise<CrmAccount> | undefined
+    act(() => {
+      promise = result.current.createAccount({ name: '新しい取引先', owner_id: 'user-me' })
+    })
+    // まだ通信は終わっていないが、もう先頭に出ている
+    await waitFor(() => expect(result.current.accounts.map((a) => a.name)).toEqual(['新しい取引先', '既存']))
+    const created = result.current.accounts[0]
+    expect(created.owner_id).toBe('user-me')
+    expect(created.created_by).toBe('user-me')
+
+    await waitFor(() => expect(mock.calls.some((c) => hasOp(c, 'insert'))).toBe(true))
+    const insertCall = mock.calls.find((c) => hasOp(c, 'insert'))!
+    const payload = opArgs(insertCall, 'insert')![0] as Record<string, unknown>
+    expect(payload).toMatchObject({ id: created.id, space_id: SPACE, org_id: ORG, name: '新しい取引先', owner_id: 'user-me' })
+    // 書けない列は送らない
+    expect(payload).not.toHaveProperty('created_by')
+    expect(payload).not.toHaveProperty('updated_at')
+    expect(payload).not.toHaveProperty('phone_digits')
+
+    release({ data: { ...created, updated_at: '2030-01-01T00:00:00+09:00', phone_digits: '0312' }, error: null })
+    await act(async () => { await promise })
+    await waitFor(() =>
+      expect(result.current.accounts[0]).toMatchObject({ id: created.id, updated_at: '2030-01-01T00:00:00+09:00', name: '新しい取引先' })
+    )
+  })
+
+  it('失敗したら一覧から取り除き、エラーを投げる', async () => {
+    setup((call) => {
+      if (hasOp(call, 'insert')) return { data: null, error: new Error('rls') }
+      return { data: [account({ id: 'old' })], error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(1))
+    await act(async () => {
+      await expect(result.current.createAccount({ name: 'だめな取引先' })).rejects.toThrow('rls')
+    })
+    expect(result.current.accounts.map((a) => a.id)).toEqual(['old'])
+  })
+
+  it('名前が空なら通信せず断る', async () => {
+    const mock = setup(() => ({ data: [], error: null }))
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    await act(async () => {
+      await expect(result.current.createAccount({ name: '   ' })).rejects.toThrow()
+    })
+    expect(mock.calls.some((c) => hasOp(c, 'insert'))).toBe(false)
+  })
+})
+
+describe('useCrmAccounts — 直す・アーカイブ・消す（楽観的）', () => {
+  it('直した値が通信の前に出る。失敗したら、その項目だけ元に戻る', async () => {
+    const d = deferred()
+    setup((call) => {
+      if (hasOp(call, 'update')) return d.promise
+      return { data: [account({ id: 'a', name: '元の名前', phone: '03' }), account({ id: 'b', name: 'B' })], error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(2))
+
+    let promise: Promise<void> | undefined
+    act(() => {
+      promise = result.current.updateAccount('a', { name: '新しい名前' })
+      promise.catch(() => {})
+    })
+    await waitFor(() => expect(result.current.accounts.find((x) => x.id === 'a')?.name).toBe('新しい名前'))
+    // 直した行は先頭に上がる（updated_at の新しい順）
+    expect(result.current.accounts[0].id).toBe('a')
+
+    d.resolve({ data: null, error: new Error('boom') })
+    await act(async () => {
+      await expect(promise).rejects.toThrow('boom')
+    })
+    await waitFor(() => expect(result.current.accounts.find((x) => x.id === 'a')?.name).toBe('元の名前'))
+    expect(result.current.accounts.find((x) => x.id === 'a')?.phone).toBe('03') // 触っていない項目はそのまま
+  })
+
+  it('成功したら、DB が決める値（更新日時・電話の数字）だけ取り込み、通信中に直した別の項目は消さない', async () => {
+    const resolvers: Array<(v: { data: unknown; error: unknown }) => void> = []
+    setup((call) => {
+      if (hasOp(call, 'update')) return new Promise((resolve) => { resolvers.push(resolve) })
+      return { data: [account({ id: 'a', name: '元' })], error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(1))
+
+    let p1: Promise<void> | undefined
+    let p2: Promise<void> | undefined
+    act(() => {
+      p1 = result.current.updateAccount('a', { name: '名前を直した' })
+      p2 = result.current.updateAccount('a', { phone: '03-1111-2222' })
+    })
+    await waitFor(() => expect(resolvers).toHaveLength(2))
+    // 1 つ目の通信が先に返る。返ってきた行は「名前だけ直した」時点の古い電話を持っている
+    resolvers[0]({ data: account({ id: 'a', name: '名前を直した', phone: null, updated_at: '2031-01-01T00:00:00+09:00' }), error: null })
+    await act(async () => { await p1 })
+    await waitFor(() => expect(result.current.accounts[0].updated_at).toBe('2031-01-01T00:00:00+09:00'))
+    expect(result.current.accounts[0].phone).toBe('03-1111-2222')
+    resolvers[1]({ data: account({ id: 'a', name: '名前を直した', phone: '03-1111-2222', phone_digits: '0311112222' }), error: null })
+    await act(async () => { await p2 })
+    await waitFor(() => expect(result.current.accounts[0].phone_digits).toBe('0311112222'))
+  })
+
+  it('アーカイブは archived_at を入れる。戻すと null', async () => {
+    const mock = setup((call) => {
+      if (hasOp(call, 'update')) return { data: account({ id: 'a' }), error: null }
+      return { data: [account({ id: 'a' })], error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(1))
+
+    let p: Promise<void> | undefined
+    act(() => { p = result.current.archiveAccount('a', true) })
+    await waitFor(() => expect(result.current.accounts[0].archived_at).toEqual(expect.any(String)))
+    await act(async () => { await p })
+    const upd = mock.calls.find((c) => hasOp(c, 'update'))!
+    expect((opArgs(upd, 'update')![0] as { archived_at: unknown }).archived_at).toEqual(expect.any(String))
+
+    await act(async () => { await result.current.archiveAccount('a', false) })
+    await waitFor(() => expect(result.current.accounts[0].archived_at).toBeNull())
+  })
+
+  it('消すと通信の前に一覧から消える。失敗したら元の位置に戻る', async () => {
+    const d = deferred()
+    setup((call) => {
+      if (hasOp(call, 'delete')) return d.promise
+      return { data: [account({ id: 'a' }), account({ id: 'b' }), account({ id: 'c' })], error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(3))
+
+    let p: Promise<void> | undefined
+    act(() => {
+      p = result.current.deleteAccount('b')
+      p.catch(() => {})
+    })
+    await waitFor(() => expect(result.current.accounts.map((a) => a.id)).toEqual(['a', 'c']))
+    d.resolve({ data: null, error: new Error('forbidden') })
+    await act(async () => {
+      await expect(p).rejects.toThrow('forbidden')
+    })
+    await waitFor(() => expect(result.current.accounts.map((a) => a.id)).toEqual(['a', 'b', 'c']))
+  })
+})

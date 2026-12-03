@@ -39,6 +39,7 @@ import {
   Question,
   Robot,
   Plug,
+  Handshake,
 } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useUnreadNotificationCount } from '@/lib/hooks/useUnreadNotificationCount'
@@ -54,6 +55,8 @@ import { ActiveOrgContext } from '@/lib/org/ActiveOrgProvider'
 import { resetInternalOnboarding } from '@/components/onboarding/InternalOnboardingWalkthrough'
 import { resetSetupChecklist } from '@/components/onboarding/SetupChecklist'
 import { useHydrated } from '@/lib/hooks/useHydrated'
+import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
+import { isCrmEnabledForOrg } from '@/lib/crm/access'
 
 const STORAGE_KEY = 'taskapp:sidebar:internal:collapsed'
 const GROUP_COLLAPSED_KEY = 'taskapp:sidebar:group-collapsed'
@@ -169,6 +172,42 @@ function SubNavItem({ href, icon, label, active, collapsed, onNavigate }: SubNav
       <span className={collapsed ? 'text-lg 2xl:text-xl' : 'text-base 2xl:text-lg'}>{icon}</span>
       {!collapsed && <span>{label}</span>}
     </Link>
+  )
+}
+
+/**
+ * 「営業」の入口。許可リストの組織で、この space にチェックがある人にだけ出す。
+ * チェックの取得は許可リストの組織だけで行う（それ以外の組織では取りに行かない）。
+ * 分からないうち（読み込み中）は出さない。キャッシュがあれば最初から出る。
+ */
+function CrmSubNavItem({
+  orgId,
+  spaceId,
+  basePath,
+  pathname,
+  collapsed,
+  isActive,
+  onNavigate,
+}: {
+  orgId: string
+  spaceId: string
+  basePath: string
+  pathname: string
+  collapsed: boolean
+  isActive: (href: string, defaultActive: boolean) => boolean
+  onNavigate?: (href: string) => void
+}) {
+  const { rows } = useCrmAccessMine(orgId)
+  if (!selectMyAccess(rows, spaceId).canRead) return null
+  return (
+    <SubNavItem
+      href={`${basePath}/crm/accounts`}
+      icon={<Handshake />}
+      label="営業"
+      active={isActive(`${basePath}/crm`, pathname.includes(`/project/${spaceId}/crm`))}
+      collapsed={collapsed}
+      onNavigate={onNavigate}
+    />
   )
 }
 
@@ -801,6 +840,17 @@ function SpaceNavItem({
             collapsed={collapsed}
             onNavigate={onNavigate}
           />
+          {isCrmEnabledForOrg(orgId) && (
+            <CrmSubNavItem
+              orgId={orgId}
+              spaceId={space.id}
+              basePath={basePath}
+              pathname={pathname}
+              collapsed={collapsed}
+              isActive={isActive}
+              onNavigate={onNavigate}
+            />
+          )}
           <SubNavItem
             href={`${basePath}/files`}
             icon={<FolderOpen />}

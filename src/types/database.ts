@@ -1410,6 +1410,118 @@ export interface Database {
           updated_at?: string
         }
       }
+      crm_space_access: {
+        Row: {
+          space_id: string
+          org_id: string
+          user_id: string
+          can_write: boolean
+          granted_by: string | null
+          granted_at: string
+        }
+        // クライアントが書ける列は (space_id, org_id, user_id, can_write) の insert と can_write の update だけ
+        // （granted_by / granted_at は DB が入れる）
+        Insert: {
+          space_id: string
+          org_id: string
+          user_id: string
+          can_write?: boolean
+        }
+        Update: {
+          can_write?: boolean
+        }
+      }
+      crm_accounts: {
+        Row: {
+          id: string
+          space_id: string
+          org_id: string
+          sf_id: string | null
+          custom_fields: Json
+          created_by: string | null
+          updated_by: string | null
+          created_at: string
+          updated_at: string
+          name: string
+          name_kana: string | null
+          type: string | null
+          industry: string | null
+          rating: string | null
+          phone: string | null
+          /** phone から DB が作る数字だけの列（書けない） */
+          phone_digits: string | null
+          website: string | null
+          account_number: string | null
+          account_source: string | null
+          /** 法人番号（13桁の数字） */
+          corporate_number: string | null
+          annual_revenue: number | null
+          number_of_employees: number | null
+          parent_id: string | null
+          billing_postal_code: string | null
+          billing_state: string | null
+          billing_city: string | null
+          billing_street: string | null
+          billing_country: string | null
+          description: string
+          owner_id: string | null
+          archived_at: string | null
+        }
+        // クライアントが書けない列: created_by / updated_by / created_at / updated_at / phone_digits（DB が入れる）
+        Insert: {
+          id?: string
+          space_id: string
+          org_id: string
+          sf_id?: string | null
+          custom_fields?: Json
+          name: string
+          name_kana?: string | null
+          type?: string | null
+          industry?: string | null
+          rating?: string | null
+          phone?: string | null
+          website?: string | null
+          account_number?: string | null
+          account_source?: string | null
+          corporate_number?: string | null
+          annual_revenue?: number | null
+          number_of_employees?: number | null
+          parent_id?: string | null
+          billing_postal_code?: string | null
+          billing_state?: string | null
+          billing_city?: string | null
+          billing_street?: string | null
+          billing_country?: string | null
+          description?: string
+          owner_id?: string | null
+          archived_at?: string | null
+        }
+        Update: {
+          sf_id?: string | null
+          custom_fields?: Json
+          name?: string
+          name_kana?: string | null
+          type?: string | null
+          industry?: string | null
+          rating?: string | null
+          phone?: string | null
+          website?: string | null
+          account_number?: string | null
+          account_source?: string | null
+          corporate_number?: string | null
+          annual_revenue?: number | null
+          number_of_employees?: number | null
+          parent_id?: string | null
+          billing_postal_code?: string | null
+          billing_state?: string | null
+          billing_city?: string | null
+          billing_street?: string | null
+          billing_country?: string | null
+          description?: string
+          owner_id?: string | null
+          archived_at?: string | null
+        }
+      }
     }
     Functions: {
       rpc_pass_ball: {
@@ -1442,6 +1554,12 @@ export interface Database {
           note?: string
         }
         Returns: { ok: boolean }
+      }
+      rpc_crm_enable_space: {
+        Args: {
+          p_space: string
+        }
+        Returns: undefined
       }
       rpc_review_open: {
         Args: {
@@ -1575,6 +1693,10 @@ export type ProposalRespondent = Tables['proposal_respondents']['Row']
 export type ProposalRespondentInsert = Tables['proposal_respondents']['Insert']
 export type SlotResponse = Tables['slot_responses']['Row']
 export type SlotResponseInsert = Tables['slot_responses']['Insert']
+export type CrmSpaceAccess = Tables['crm_space_access']['Row']
+export type CrmAccount = Tables['crm_accounts']['Row']
+export type CrmAccountInsert = Tables['crm_accounts']['Insert']
+export type CrmAccountUpdate = Tables['crm_accounts']['Update']
 export type SpaceGroup = Tables['space_groups']['Row']
 export type SpaceGroupInsert = Tables['space_groups']['Insert']
 export type SpaceGroupUpdate = Tables['space_groups']['Update']
