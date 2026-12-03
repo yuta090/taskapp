@@ -32,6 +32,7 @@
 | **Doc Links (Wiki/議事録)** | `spec/DOC_LINK_SPEC.md` | 本文からファイル・Wiki・議事録・タスクへリンクを貼る v1.1（画面と CLI/API で同じ形・同じタブで開いて戻れる・タスクの説明文の URL も押せる） |
 | **Co-editing（同時編集）** | `spec/COEDITING_SPEC.md` | 議事録・Wiki の同時編集 v1.1（Yjs・正本は今の列のまま・器は編集中だけ・保存は書記1人）**議事録は実装済み（組織ごとに開く）・Wiki は未着手** |
 | **投票ブロック** | `spec/DOC_VOTE_SPEC.md` | Wiki・議事録の投票 v1.0（OK/NG/保留・理由必須は作成時に固定・票は本文でなく DB・履歴は追記だけ・相手先の差し込みは台帳経由）**PR1（社内の Wiki）実装中** |
+| **CRM（営業）** | `spec/CRM_SPEC.md` | SF の標準オブジェクトにそろえた営業機能 v1.0（space 単位・権限はチェックで付けた人だけ・フェーズは日本語 10 段・MCP は 1 件ずつで削除は CLI だけ・SF との同期は向きを設定で選ぶ）**設計確定・未実装（PR0〜PR25）** |
 | **Data Table View** | `spec/DATA_TABLE_VIEW_SPEC.md` | ファイル(CSV/TSV)→表ビュー v0.1（読み取り専用）＋リッチ編集 v1.0 方針 |
 | **Burndown Chart** | `spec/BURNDOWN_SPEC.md` | バーンダウンチャート & マイルストーン開始日（Phase 1-2.5） |
 | **Design System** | `design/DESIGN_SYSTEM.md` | デザイントークン・ステータス色・コンポーネントパターン |
