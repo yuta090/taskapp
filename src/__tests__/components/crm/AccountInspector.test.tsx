@@ -1,0 +1,230 @@
+import React from 'react'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { render, screen, fireEvent } from '@testing-library/react'
+import { AccountInspector } from '@/components/crm/AccountInspector'
+import type { CrmAccount } from '@/types/database'
+
+/**
+ * 取引先の Inspector。編集できる人は項目をその場で直す（保存ボタンは無い・外れたら保存）。
+ * 見るだけの人には入力欄を出さない。削除は付けられる人 かつ 編集できる人だけ（モーダルにしない）。
+ */
+
+const account: CrmAccount = {
+  id: 'a1',
+  space_id: 's1',
+  org_id: 'o1',
+  sf_id: null,
+  custom_fields: {},
+  created_by: 'u1',
+  updated_by: 'u1',
+  created_at: '2026-11-01T00:00:00Z',
+  updated_at: '2026-12-01T00:00:00Z',
+  name: '株式会社A',
+  name_kana: 'カブシキガイシャエー',
+  type: '顧客',
+  industry: 'IT',
+  rating: null,
+  phone: '03-1234-5678',
+  phone_digits: '0312345678',
+  website: null,
+  account_number: '0012',
+  account_source: null,
+  corporate_number: null,
+  annual_revenue: null,
+  number_of_employees: null,
+  parent_id: null,
+  billing_postal_code: null,
+  billing_state: null,
+  billing_city: null,
+  billing_street: null,
+  billing_country: null,
+  description: '',
+  owner_id: 'u-yamada',
+  archived_at: null,
+}
+
+const owners = [
+  { id: 'u-me', name: '田中' },
+  { id: 'u-yamada', name: '山田' },
+]
+
+const handlers = {
+  onUpdate: vi.fn(),
+  onArchive: vi.fn(),
+  onDelete: vi.fn(),
+  onClose: vi.fn(),
+}
+
+function setup(over: Partial<React.ComponentProps<typeof AccountInspector>> = {}) {
+  return render(
+    <AccountInspector account={account} owners={owners} canEdit canDelete={false} {...handlers} {...over} />
+  )
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  handlers.onUpdate.mockResolvedValue(undefined)
+  handlers.onArchive.mockResolvedValue(undefined)
+  handlers.onDelete.mockResolvedValue(undefined)
+})
+
+describe('AccountInspector — 編集できる人', () => {
+  it('項目を入力欄で出す', () => {
+    setup()
+    expect(screen.getByLabelText('取引先名')).toHaveValue('株式会社A')
+    expect(screen.getByLabelText('フリガナ')).toHaveValue('カブシキガイシャエー')
+    expect(screen.getByLabelText('電話')).toHaveValue('03-1234-5678')
+    expect(screen.getByLabelText('担当')).toHaveValue('u-yamada')
+    expect(screen.getByLabelText('種別')).toHaveValue('顧客')
+    expect(screen.getByLabelText('業種')).toHaveValue('IT')
+    expect(screen.getByLabelText('法人番号')).toHaveValue('')
+    expect(screen.getByLabelText('説明')).toBeInTheDocument()
+  })
+
+  it('保存ボタンは無い', () => {
+    setup()
+    expect(screen.queryByRole('button', { name: /保存/ })).toBeNull()
+  })
+
+  it('入力欄から外れたとき、変えた項目だけを保存する', () => {
+    setup()
+    const input = screen.getByLabelText('電話')
+    fireEvent.change(input, { target: { value: '06-0000-1111' } })
+    expect(handlers.onUpdate).not.toHaveBeenCalled()
+    fireEvent.blur(input)
+    expect(handlers.onUpdate).toHaveBeenCalledWith({ phone: '06-0000-1111' })
+  })
+
+  it('変えていなければ保存しない', () => {
+    setup()
+    fireEvent.blur(screen.getByLabelText('電話'))
+    expect(handlers.onUpdate).not.toHaveBeenCalled()
+  })
+
+  it('Enter で確定する（外れたのと同じ）', () => {
+    setup()
+    const input = screen.getByLabelText('業種')
+    fireEvent.change(input, { target: { value: '製造' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(handlers.onUpdate).toHaveBeenCalledWith({ industry: '製造' })
+  })
+
+  it('空にした項目は null で保存する', () => {
+    setup()
+    const input = screen.getByLabelText('種別')
+    fireEvent.change(input, { target: { value: '' } })
+    fireEvent.blur(input)
+    expect(handlers.onUpdate).toHaveBeenCalledWith({ type: null })
+  })
+
+  it('取引先名は空にできない（元に戻して保存しない）', () => {
+    setup()
+    const input = screen.getByLabelText('取引先名')
+    fireEvent.change(input, { target: { value: '   ' } })
+    fireEvent.blur(input)
+    expect(handlers.onUpdate).not.toHaveBeenCalled()
+    expect(input).toHaveValue('株式会社A')
+  })
+
+  it('法人番号は 13 桁の数字だけ。違うときは保存せず、ひとこと出す', () => {
+    setup()
+    const input = screen.getByLabelText('法人番号')
+    fireEvent.change(input, { target: { value: '123' } })
+    fireEvent.blur(input)
+    expect(handlers.onUpdate).not.toHaveBeenCalled()
+    expect(screen.getByText('法人番号は 13 桁の数字で入力してください')).toBeInTheDocument()
+
+    fireEvent.change(input, { target: { value: '1234567890123' } })
+    fireEvent.blur(input)
+    expect(handlers.onUpdate).toHaveBeenCalledWith({ corporate_number: '1234567890123' })
+  })
+
+  it('担当を選ぶと、その場で保存する', () => {
+    setup()
+    fireEvent.change(screen.getByLabelText('担当'), { target: { value: 'u-me' } })
+    expect(handlers.onUpdate).toHaveBeenCalledWith({ owner_id: 'u-me' })
+  })
+
+  it('担当を「未設定」にできる', () => {
+    setup()
+    fireEvent.change(screen.getByLabelText('担当'), { target: { value: '' } })
+    expect(handlers.onUpdate).toHaveBeenCalledWith({ owner_id: null })
+  })
+
+  it('一覧にいない担当者（社内でなくなった人）でも、いまの担当として選択肢に残す', () => {
+    setup({ account: { ...account, owner_id: 'u-gone' } })
+    expect(screen.getByLabelText('担当')).toHaveValue('u-gone')
+  })
+
+  it('アーカイブを押すと onArchive(true)。アーカイブ済みなら「アーカイブを解除」', () => {
+    const { rerender } = setup()
+    fireEvent.click(screen.getByRole('button', { name: 'アーカイブ' }))
+    expect(handlers.onArchive).toHaveBeenCalledWith(true)
+
+    rerender(
+      <AccountInspector
+        account={{ ...account, archived_at: '2026-12-02T00:00:00Z' }}
+        owners={owners}
+        canEdit
+        canDelete={false}
+        {...handlers}
+      />
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'アーカイブを解除' }))
+    expect(handlers.onArchive).toHaveBeenLastCalledWith(false)
+  })
+
+  it('閉じるボタンで onClose', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '閉じる' }))
+    expect(handlers.onClose).toHaveBeenCalled()
+  })
+})
+
+describe('AccountInspector — 見るだけの人', () => {
+  it('入力欄・選択欄・ボタンを出さず、値を文字で見せる', () => {
+    setup({ canEdit: false })
+    expect(screen.queryByRole('textbox')).toBeNull()
+    expect(screen.queryByRole('combobox')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'アーカイブ' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '削除' })).toBeNull()
+    expect(screen.getByText('株式会社A', { selector: 'p' })).toBeInTheDocument()
+    expect(screen.getByText('03-1234-5678')).toBeInTheDocument()
+    expect(screen.getByText('山田')).toBeInTheDocument()
+  })
+
+  it('閉じるボタンは出る', () => {
+    setup({ canEdit: false })
+    expect(screen.getByRole('button', { name: '閉じる' })).toBeInTheDocument()
+  })
+})
+
+describe('AccountInspector — 削除', () => {
+  it('付けられる人でなければ出ない', () => {
+    setup({ canDelete: false })
+    expect(screen.queryByRole('button', { name: '削除' })).toBeNull()
+  })
+
+  it('編集できない人には、付けられる人でも出ない', () => {
+    setup({ canEdit: false, canDelete: true })
+    expect(screen.queryByRole('button', { name: '削除' })).toBeNull()
+  })
+
+  it('押すと、その場でひとこと確かめる（モーダルにしない）。「削除する」で消す', () => {
+    setup({ canDelete: true })
+    fireEvent.click(screen.getByRole('button', { name: '削除' }))
+    expect(handlers.onDelete).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByText(/元に戻せません/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '削除する' }))
+    expect(handlers.onDelete).toHaveBeenCalledTimes(1)
+  })
+
+  it('「やめる」で閉じる', () => {
+    setup({ canDelete: true })
+    fireEvent.click(screen.getByRole('button', { name: '削除' }))
+    fireEvent.click(screen.getByRole('button', { name: 'やめる' }))
+    expect(handlers.onDelete).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: '削除する' })).toBeNull()
+  })
+})

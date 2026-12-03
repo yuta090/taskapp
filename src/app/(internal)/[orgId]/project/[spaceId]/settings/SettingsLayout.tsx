@@ -19,12 +19,14 @@ import { VideoProviderSettings } from './VideoProviderSettings'
 import { ApiSettings } from './ApiSettings'
 import { ExportSettings } from './ExportSettings'
 import { DangerSettings } from './DangerSettings'
+import { CrmAccessSettings } from './CrmAccessSettings'
 import { SpaceStorageUsage } from '@/components/storage/SpaceStorageUsage'
 import { SetupBanner } from './SetupBanner'
 import type { SettingSectionId, ConnectionStatus } from './types'
 import { getSettingsCategories } from './settingsNav'
 import { useSpaceMembers } from '@/lib/hooks/useSpaceMembers'
 import { useCurrentUser } from '@/lib/hooks/useCurrentUser'
+import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { WARNING } from '@/lib/design/tokens'
 
 /* ─── Types ─── */
@@ -74,6 +76,7 @@ function useIntegrationStatuses(
       general: 'none',
       milestones: 'none',
       members: 'none',
+      crm: 'none',
       approval: 'none',
       portal: 'none',
       agency: 'none',
@@ -122,6 +125,8 @@ function SettingsSection({
       return <MilestonesSettings orgId={orgId} spaceId={spaceId} />
     case 'members':
       return <MembersSettings orgId={orgId} spaceId={spaceId} />
+    case 'crm':
+      return <CrmAccessSettings orgId={orgId} spaceId={spaceId} />
     case 'approval':
       return <ApprovalSettings orgId={orgId} spaceId={spaceId} />
     case 'portal':
@@ -178,7 +183,9 @@ export function SettingsLayout({ orgId, spaceId }: SettingsLayoutProps) {
     const role = members.find((m) => m.id === user?.id)?.role
     return role === 'admin' || role === 'owner'
   }, [members, user])
-  const categories = useMemo(() => getSettingsCategories({ isAdmin }), [isAdmin])
+  // 「営業」は、許可リストの組織で、チェックを付けられる人（組織の owner / admin、社内の space の admin）にだけ出す
+  const { canManage: showCrm } = useCrmPermissions(orgId, spaceId)
+  const categories = useMemo(() => getSettingsCategories({ isAdmin, showCrm }), [isAdmin, showCrm])
 
   // Filter categories by search query
   const filteredCategories = useMemo(() => {

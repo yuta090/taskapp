@@ -2,6 +2,7 @@ export type SettingSectionId =
   | 'general'
   | 'milestones'
   | 'members'
+  | 'crm'
   | 'approval'
   | 'portal'
   | 'agency'

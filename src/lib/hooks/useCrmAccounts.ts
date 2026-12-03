@@ -1,0 +1,252 @@
+'use client'
+
+import { useCallback, useRef } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { createClient } from '@/lib/supabase/client'
+import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
+import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { localTimestamp } from '@/lib/crm/time'
+import type { CrmAccount, CrmAccountInsert, CrmAccountUpdate } from '@/types/database'
+
+/**
+ * 取引先を読む上限。5,000 件までを手元に持ち、検索・絞り込みは手元の全件に対して行う。
+ * これを超えるときは先頭（更新の新しい順）の 5,000 件だけを出し、画面に断りを出す。
+ */
+export const CRM_ACCOUNTS_MAX_ROWS = 5000
+const PAGE_SIZE = TASKS_PAGE_SIZE
+
+// 読み込み中に毎レンダー新しい [] を返すと、呼び出し側の useMemo / useEffect の依存が毎回変わるため共有定数にする
+const EMPTY_ACCOUNTS: CrmAccount[] = []
+
+/** DB が決める列。更新が返ってきたら、これだけを手元の行へ取り込む（通信中に直した別の項目を消さないため） */
+const SERVER_OWNED_KEYS = ['updated_at', 'updated_by', 'created_by', 'created_at', 'phone_digits'] as const
+
+function pickServerOwned(row: Partial<CrmAccount> | null | undefined): Partial<CrmAccount> {
+  const out: Record<string, unknown> = {}
+  if (!row) return out as Partial<CrmAccount>
+  for (const key of SERVER_OWNED_KEYS) {
+    if (row[key] !== undefined) out[key] = row[key]
+  }
+  return out as Partial<CrmAccount>
+}
+
+async function fetchAccounts(supabase: SupabaseClient, spaceId: string): Promise<CrmAccount[]> {
+  const fetchPage = (from: number, to: number) =>
+    // 上限を超える分は取りに行かない（空で返して読み切り扱いにする）
+    from >= CRM_ACCOUNTS_MAX_ROWS
+      ? Promise.resolve({ data: [] as CrmAccount[], error: null })
+      : supabase
+          .from('crm_accounts')
+          .select('*')
+          .eq('space_id', spaceId)
+          .order('updated_at', { ascending: false })
+          .order('id', { ascending: true })
+          .range(from, to)
+          .then((res) => ({ data: (res.data ?? null) as CrmAccount[] | null, error: res.error }))
+
+  const first = await fetchPage(0, PAGE_SIZE - 1)
+  if (first.error) throw first.error
+  const rows = await collectRemainingPages<CrmAccount>(first.data ?? [], fetchPage, PAGE_SIZE)
+  return rows.slice(0, CRM_ACCOUNTS_MAX_ROWS)
+}
+
+export interface CreateAccountInput extends Partial<Omit<CrmAccountInsert, 'id' | 'space_id' | 'org_id' | 'name'>> {
+  name: string
+}
+
+export interface UseCrmAccountsOptions {
+  spaceId: string
+  orgId: string
+  /** 作った人（楽観的な行の created_by に入れる） */
+  meId?: string | null
+}
+
+export interface UseCrmAccountsResult {
+  accounts: CrmAccount[]
+  /** 一度も取れていない（キャッシュも無い）間だけ true。2 回目以降の表示では false */
+  isPending: boolean
+  isLoadingError: boolean
+  error: Error | null
+  /** 上限（5,000 件）まで読んで、まだ続きがありうる */
+  truncated: boolean
+  createAccount: (input: CreateAccountInput) => Promise<CrmAccount>
+  updateAccount: (id: string, patch: CrmAccountUpdate) => Promise<void>
+  archiveAccount: (id: string, archived: boolean) => Promise<void>
+  deleteAccount: (id: string) => Promise<void>
+}
+
+/**
+ * space の取引先を全件読む（1000 件ずつ range で・上限 5,000 件）。
+ * - 読む条件は URL の spaceId だけ。自分のチェック（useCrmAccessMine）を待たない（権限が無ければ RLS が 0 件を返す）
+ * - 絞り込み（担当・検索語）はキーに入れず、呼び出し側が手元の全件に当てる
+ * - 作る・直す・アーカイブ・消すはすべて楽観的（通信の前に画面へ反映し、失敗したらその分だけ戻す）
+ */
+export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOptions): UseCrmAccountsResult {
+  const queryClient = useQueryClient()
+
+  const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null)
+  if (supabaseRef.current == null) supabaseRef.current = createClient()
+  const supabase = supabaseRef.current as unknown as SupabaseClient
+
+  const queryKey = crmQueryKeys.accounts(spaceId)
+
+  const { data, isPending, isLoadingError, error } = useQuery<CrmAccount[]>({
+    queryKey,
+    queryFn: () => fetchAccounts(supabase, spaceId),
+    enabled: !!spaceId,
+    // staleTime は既定（2 分）。タブを切り替えても取り直さない
+  })
+
+  const accounts = data ?? EMPTY_ACCOUNTS
+
+  const patchList = useCallback(
+    (updater: (rows: CrmAccount[]) => CrmAccount[]) => {
+      queryClient.setQueryData<CrmAccount[]>(queryKey, (old) => updater(old ?? EMPTY_ACCOUNTS))
+    },
+    // queryKey は spaceId から決まる
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [queryClient, spaceId]
+  )
+
+  const createAccount = useCallback(
+    async (input: CreateAccountInput): Promise<CrmAccount> => {
+      const name = input.name.trim()
+      if (name === '') throw new Error('取引先名を入力してください')
+
+      const id = crypto.randomUUID()
+      const now = localTimestamp()
+      const payload: CrmAccountInsert = { ...input, name, id, space_id: spaceId, org_id: orgId }
+
+      const optimistic: CrmAccount = {
+        sf_id: null,
+        custom_fields: {},
+        name_kana: null,
+        type: null,
+        industry: null,
+        rating: null,
+        phone: null,
+        website: null,
+        account_number: null,
+        account_source: null,
+        corporate_number: null,
+        annual_revenue: null,
+        number_of_employees: null,
+        parent_id: null,
+        billing_postal_code: null,
+        billing_state: null,
+        billing_city: null,
+        billing_street: null,
+        billing_country: null,
+        owner_id: null,
+        archived_at: null,
+        description: '',
+        ...payload,
+        id,
+        phone_digits: (payload.phone ?? '').replace(/\D/g, ''),
+        created_by: meId,
+        updated_by: null,
+        created_at: now,
+        updated_at: now,
+      }
+
+      patchList((rows) => [optimistic, ...rows])
+
+      const { data: created, error: err } = await supabase
+        .from('crm_accounts')
+        .insert(payload)
+        .select('*')
+        .single()
+
+      if (err) {
+        patchList((rows) => rows.filter((r) => r.id !== id))
+        throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '取引先を作れませんでした')
+      }
+
+      const serverOwned = pickServerOwned(created as CrmAccount)
+      patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...serverOwned } : r)))
+      return { ...optimistic, ...serverOwned }
+    },
+    [spaceId, orgId, meId, supabase, patchList]
+  )
+
+  const updateAccount = useCallback(
+    async (id: string, patch: CrmAccountUpdate): Promise<void> => {
+      const keys = Object.keys(patch) as Array<keyof CrmAccountUpdate>
+      const current = queryClient.getQueryData<CrmAccount[]>(queryKey)?.find((r) => r.id === id)
+      if (!current) return
+      // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）
+      const previous: Partial<CrmAccount> = {}
+      for (const key of keys) (previous as Record<string, unknown>)[key] = current[key as keyof CrmAccount]
+
+      const now = localTimestamp()
+      // 直した行は先頭へ（読み込みの並び＝updated_at の新しい順に合わせる）
+      patchList((rows) => {
+        const target = rows.find((r) => r.id === id)
+        if (!target) return rows
+        return [{ ...target, ...patch, updated_at: now } as CrmAccount, ...rows.filter((r) => r.id !== id)]
+      })
+
+      const { data: updated, error: err } = await supabase
+        .from('crm_accounts')
+        .update(patch)
+        .eq('id', id)
+        .select('*')
+        .single()
+
+      if (err) {
+        patchList((rows) => rows.map((r) => (r.id === id ? ({ ...r, ...previous } as CrmAccount) : r)))
+        throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
+      }
+
+      const serverOwned = pickServerOwned(updated as CrmAccount)
+      patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...serverOwned } : r)))
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [queryClient, spaceId, supabase, patchList]
+  )
+
+  const archiveAccount = useCallback(
+    (id: string, archived: boolean) => updateAccount(id, { archived_at: archived ? localTimestamp() : null }),
+    [updateAccount]
+  )
+
+  const deleteAccount = useCallback(
+    async (id: string): Promise<void> => {
+      const rows = queryClient.getQueryData<CrmAccount[]>(queryKey) ?? EMPTY_ACCOUNTS
+      const index = rows.findIndex((r) => r.id === id)
+      const removed = index >= 0 ? rows[index] : null
+
+      patchList((list) => list.filter((r) => r.id !== id))
+
+      const { error: err } = await supabase.from('crm_accounts').delete().eq('id', id)
+
+      if (err) {
+        if (removed) {
+          // 元の位置へ戻す（別の変更で件数が変わっていても範囲に収める）
+          patchList((list) => {
+            if (list.some((r) => r.id === id)) return list
+            const next = [...list]
+            next.splice(Math.min(index, next.length), 0, removed)
+            return next
+          })
+        }
+        throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '削除できませんでした')
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [queryClient, spaceId, supabase, patchList]
+  )
+
+  return {
+    accounts,
+    isPending: !!spaceId && isPending && !data,
+    isLoadingError,
+    error: error ?? null,
+    truncated: accounts.length >= CRM_ACCOUNTS_MAX_ROWS,
+    createAccount,
+    updateAccount,
+    archiveAccount,
+    deleteAccount,
+  }
+}

@@ -1,0 +1,21 @@
+/**
+ * 営業機能（CRM）の react-query のキー。
+ *
+ * スマホアプリからも共有されうる `src/lib` に置くので、React・ブラウザに依存しない。
+ * 形が変わったら ACCOUNTS_KEY_VERSION を上げる（永続キャッシュ＝IndexedDB に古い形が残るため）。
+ * 絞り込み（担当・検索語）はキーに入れない。手元の全件に useMemo で当てる（画面ごとに取り直さない）。
+ */
+
+/** 取引先の一覧の形が変わったら上げる */
+export const ACCOUNTS_KEY_VERSION = 'v1'
+
+export const crmQueryKeys = {
+  /** すべての営業機能のキャッシュ */
+  all: ['crm'] as const,
+  /** 自分のチェック（組織内のすべての space ぶん。LeftNav の入口と各画面の出し分けに使う） */
+  accessMine: (orgId: string) => ['crm', 'access', 'mine', orgId] as const,
+  /** space のチェックの一覧（付けられる人が設定の節で見る・担当の候補にも使う） */
+  accessSpace: (spaceId: string) => ['crm', 'access', spaceId] as const,
+  /** space の取引先（全件） */
+  accounts: (spaceId: string) => ['crm', 'accounts', spaceId, ACCOUNTS_KEY_VERSION] as const,
+}

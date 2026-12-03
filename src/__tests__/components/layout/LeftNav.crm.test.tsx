@@ -1,0 +1,101 @@
+import React from 'react'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { render, screen } from '@testing-library/react'
+import { LeftNav } from '@/components/layout/LeftNav'
+import { ActiveOrgContext, type ActiveOrgContextValue } from '@/lib/org/ActiveOrgProvider'
+
+/** 左メニューの「営業」: 許可リストの組織で、この space にチェックがある人にだけ出す */
+
+const { mockEnabled, mockMine } = vi.hoisted(() => ({
+  mockEnabled: vi.fn(() => true),
+  mockMine: vi.fn(),
+}))
+
+vi.mock('next/navigation', () => ({
+  usePathname: () => '/org1/project/space1',
+  useParams: () => ({ orgId: 'org1' }),
+  useSearchParams: () => new URLSearchParams(),
+  useRouter: () => ({ push: vi.fn(), replace: vi.fn(), prefetch: vi.fn(), back: vi.fn() }),
+}))
+vi.mock('@/lib/crm/access', () => ({ isCrmEnabledForOrg: () => mockEnabled() }))
+vi.mock('@/lib/hooks/useCrmAccess', () => ({
+  useCrmAccessMine: (...a: unknown[]) => mockMine(...a),
+  selectMyAccess: (rows: Array<{ space_id: string; can_write: boolean }>, spaceId: string) => {
+    const r = rows.find((x) => x.space_id === spaceId)
+    return { canRead: !!r, canWrite: !!r?.can_write }
+  },
+}))
+vi.mock('@/lib/hooks/useUnreadNotificationCount', () => ({
+  useUnreadNotificationCount: () => ({ count: 0, pendingCount: 0, loading: false, error: null, refresh: vi.fn() }),
+}))
+vi.mock('@/lib/hooks/useHydrated', () => ({ useHydrated: () => true }))
+vi.mock('@/lib/hooks/useCurrentUser', () => ({ useCurrentUser: () => ({ user: null, loading: false, error: null }) }))
+vi.mock('@/lib/auth/signOutClient', () => ({ signOutAndLeave: vi.fn() }))
+vi.mock('@/lib/hooks/useUserSpaces', () => ({
+  useUserSpaces: () => ({
+    spaces: [
+      { id: 'space1', name: 'タイヨーDX販売', orgId: 'org1', orgName: 'テスト組織', role: 'admin', archivedAt: null, groupId: null, sortOrder: 0 },
+    ],
+  }),
+}))
+vi.mock('@/lib/hooks/useSpaceGroups', () => ({
+  useSpaceGroups: () => ({
+    groups: [],
+    createGroup: vi.fn(),
+    renameGroup: vi.fn(),
+    deleteGroup: vi.fn(),
+    reorderGroups: vi.fn(),
+    moveSpaceToGroup: vi.fn(),
+  }),
+}))
+vi.mock('@/components/onboarding/InternalOnboardingWalkthrough', () => ({
+  resetInternalOnboarding: vi.fn(() => Promise.resolve()),
+}))
+vi.mock('@/components/onboarding/SetupChecklist', () => ({ resetSetupChecklist: vi.fn(() => Promise.resolve()) }))
+
+function renderNav() {
+  const value = {
+    activeOrgId: 'org1',
+    activeOrgName: 'テスト組織',
+    orgs: [{ orgId: 'org1', orgName: 'テスト組織', role: 'owner' }],
+    switchOrg: vi.fn(),
+  } as unknown as ActiveOrgContextValue
+  return render(
+    <ActiveOrgContext.Provider value={value}>
+      <LeftNav />
+    </ActiveOrgContext.Provider>
+  )
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  mockEnabled.mockReturnValue(true)
+  mockMine.mockReturnValue({ rows: [{ space_id: 'space1', can_write: false }], isPending: false, isLoadingError: false })
+})
+
+describe('LeftNav — 「営業」の入口', () => {
+  it('許可リストの組織で、チェックがあれば出る（営業の画面へのリンク）', () => {
+    renderNav()
+    const link = screen.getByRole('link', { name: /営業/ })
+    expect(link).toHaveAttribute('href', '/org1/project/space1/crm/accounts')
+  })
+
+  it('チェックが無ければ出ない', () => {
+    mockMine.mockReturnValue({ rows: [], isPending: false, isLoadingError: false })
+    renderNav()
+    expect(screen.queryByRole('link', { name: /営業/ })).toBeNull()
+  })
+
+  it('別の space のチェックだけなら出ない', () => {
+    mockMine.mockReturnValue({ rows: [{ space_id: 'other', can_write: true }], isPending: false, isLoadingError: false })
+    renderNav()
+    expect(screen.queryByRole('link', { name: /営業/ })).toBeNull()
+  })
+
+  it('許可リストにない組織では出ず、チェックも取りに行かない', () => {
+    mockEnabled.mockReturnValue(false)
+    renderNav()
+    expect(screen.queryByRole('link', { name: /営業/ })).toBeNull()
+    expect(mockMine).not.toHaveBeenCalled()
+  })
+})
