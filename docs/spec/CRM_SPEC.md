@@ -104,7 +104,7 @@ app_can_manage_crm(p_space, p_org) :=
 - 読むと書くを分ける理由: 列 1 つで済み、「金額は見るが触らない人」（経営・経理）を事故なく入れられる。鍵の read / write とも対応する。
 - space の役割（admin / editor / viewer）は CRM の権限に使わない。space の viewer でも、編集のチェックがあれば書ける。権限の出どころを 1 か所にするため。
 - 自分が持っていない「編集」を他人に付けられるようにした理由: 付けられる人は自分にも付けられるので、禁じても 1 手増えるだけで何も守れない。禁じると、最初の 1 人を誰も入れられなくなる。代わりに、付け外しはすべて `change_log` に残し、設定の節に「付けた人・日時」を出す。
-- space の admin を含めたことの帰結: space の admin は、その気になれば自分にチェックを付けて営業データを見られる。**営業のプロジェクトでは、space の admin にする人 = 営業データを任せられる人**になる。設定の節の説明文にこれを書く。space の役割が admin でも、組織の役割が client の人は通らない（`app_is_org_internal` で落ちる）。
+- space の admin を含めたことの帰結: space の admin は、その気になれば自分にチェックを付けて営業データを見られる。**営業のプロジェクトでは、space の admin にする人 = 営業データを任せられる人**になる。設定の節の説明文にこれを書く。space の役割が admin でも、組織の役割が client の人は通らない（`app_is_org_internal` で落ちる）。組織の役割に admin はまだ無い。判定は既存の `app_is_org_owner_or_admin` をそのまま使うので、将来 admin を足すとその人も付けられる人に入る。
 - 所有者（`owner_id` = SF の OwnerId）は表示と絞り込みに使うだけで、権限には使わない。「担当」の候補は、その space でチェックが付いている人。
 - CRM を使い始める操作は `rpc_crm_enable_space(p_space)`（definer）。`app_can_manage_crm` と二要素認証を確かめ、選択肢の初期値を入れ、呼んだ本人に編集のチェックを付ける。2 回呼んでも同じ結果になる。
 - チェックを付ける画面の置き場所: **プロジェクト設定に「営業」の節を足す**（`settings/CrmAccessSettings.tsx`。`settingsNav.ts` の「プロジェクト運用」の節、「メンバー」の下）。付けられる人にだけ出す。中身は「営業機能を使う」のボタン（未開始のとき）と、社内の人の一覧に「見る」「編集」の 2 つのチェック。client / vendor は一覧に出さない。チェックはその場で保存する。メンバー設定の表には混ぜない（space の役割と別物だと分かるようにする）。
@@ -646,8 +646,9 @@ create unique index crm_ocr_one_primary on public.crm_opportunity_contact_roles 
 | 名前 | 種類 | 中身 | 実行権 |
 |---|---|---|---|
 | `app_can_read_crm` / `app_can_write_crm` / `app_can_manage_crm` `(p_space, p_org)` | SQL・stable・definer | 1-2 のとおり | authenticated・service_role |
-| `crm_attach(p_table regclass, p_delete text)` | definer・migration 専用 | RLS の有効化・`revoke all`・標準の 4 ポリシー・mfa ポリシー・`crm_touch` のトリガー・`change_log_attach`。`p_delete` は `'write'`（編集の人が消せる）か `'manage'`（付けられる人で、編集のチェックもある人だけ） | なし |
-| `crm_touch()` | トリガー（全表・before update） | `updated_at` と `updated_by` を入れる。`space_id` / `org_id` の書き換えを断る | なし |
+| `crm_attach(p_table regclass, p_delete text)` | invoker・migration 専用（実行権が誰にも無いので definer にしない） | RLS の有効化・`revoke all`・標準の 4 ポリシー・mfa ポリシー・`crm_touch` のトリガー・`change_log_attach`。`p_delete` は `'write'`（編集の人が消せる）か `'manage'`（付けられる人で、編集のチェックもある人だけ） | なし |
+| `crm_assert_catalog()` | invoker・migration 専用 | 1-1 のカタログの検査。加えて `change_log` と `crm_touch` のトリガーがあること、authenticated に表単位の insert / update が無いこと（列の grant だけ）、`crm_` の表に依存するビューが無いこと。`crm_` の表を作る migration は末尾で必ず呼ぶ（Vitest で確かめる） | なし |
+| `crm_touch()` | トリガー（全表・before update） | `updated_at` と `updated_by` を入れる。`updated_by` は auth.uid() → `change_log` と同じ実行者のヘッダー → 明示された値 の順。`space_id` / `org_id` の書き換えを断る | なし |
 | `crm_space_access_internal_only()` | トリガー | client / vendor・組織の外の人をチェックの表に入れさせない | なし |
 | `rpc_crm_enable_space(p_space)` | definer | `app_can_manage_crm` と `mfa_satisfied()` を確かめ、選択肢の初期値を `on conflict do nothing` で入れ、本人に編集のチェックを付ける。表が増える PR（PR3・PR4・PR5）で中身を足し、すでに有効な space には migration で初期値を足す | authenticated |
 | `crm_opportunities_sync_stage()` | トリガー（before insert / update of stage_name） | フェーズの `is_closed` / `is_won` を写す。フェーズが変わったら `probability` と `forecast_category` に既定値を入れる（同じ更新で明示された値は残す） | なし |
@@ -694,13 +695,15 @@ grant update (<id / space_id / org_id / created_* / updated_* / 派生列 / 変�
 
 ```sql
 create policy crm_space_access_select on public.crm_space_access for select to authenticated
-  using (user_id = (select auth.uid())
-         or public.app_can_read_crm(space_id, org_id)      -- 担当の候補を出すため
+  using (public.app_can_read_crm(space_id, org_id)          -- 担当の候補を出すため
          or public.app_can_manage_crm(space_id, org_id));
+-- 「自分の行」の枝は置かない。行が残ったまま client になった人・組織を外れた人に、
+-- 営業機能の有無と自分のチェックを見せないため
 create policy crm_space_access_write on public.crm_space_access for all to authenticated
   using (public.app_can_manage_crm(space_id, org_id))
   with check (public.app_can_manage_crm(space_id, org_id));
--- mfa ポリシー・change_log も付ける。authenticated に select / insert / delete と update (can_write)
+-- mfa ポリシー・change_log も付ける。authenticated に select / delete、insert は列単位（granted_by を除く）、update (can_write)
+-- can_write を変えた update では granted_by / granted_at を入れ直す
 ```
 
 - 派生列（`is_closed` / `is_won` / 活動の `account_id` / `completed_at` / `is_converted` / `converted_*`）は、列の grant で画面から書けなくする。
@@ -1010,6 +1013,8 @@ Fable に戻す場面:
 - Portal のフェーズは Portal の業種に合わせた値。ほかの契約組織には合わないことがある。PR13 の設定画面までは、初期値のまま使うことになる。
 - リード状況・ToDo の状況・売上予測分類は仮の値。属性で判定するので、設定画面で値を変えてもコードは変わらない。
 - 1 件ずつでも、続けて呼べば大量に書ける。鍵の印・回数の上限・`change_log` で抑える。完全には止めない。
+- チェックの行は役割が変わっても消さない。client に下げた人を member に戻す・外した人を招待し直すと、前のチェックが付け直さずに生き返る。設定の「営業」の節で、今は社内でない人の行も付けられる人に見せ、消せるようにする。
+- 付けられる人は `rpc_crm_enable_space` を通らずにチェックの行を直接入れられる。PR3 で選択肢の初期値を入れるときは、初期値入れを 1 つの関数に切り出し、有効化と migration の後追いの両方から呼ぶ（「行はあるが初期値が無い space」を作らない）。
 - 取引先・責任者・リードの個人情報が、端末の IndexedDB の永続キャッシュに載る。ログアウト時に消えること、チェックを外された人の端末に残らないこと（次の取り直しで 0 行になり、キャッシュが空で上書きされること）を確かめる。
 - RLS の判定が行ごとに走る。PR1 で実測し、遅ければ Fable に戻さず page-perf-reviewer の指摘で直す（クエリに `space_id` の条件を必ず付ける、など）。
 
