@@ -24,6 +24,7 @@ export type Feature =
   | 'external_chat_channels' // LINE以外の他チャット連携（Discord等の共有Bot受信の新規紐付け）＝Proの売り。channel非依存
   | 'pooled_ai_key' // 当社提供のプールAI鍵を使える（BYO鍵の崖を撤去）。Pro専有。原価は当社持ち→org別月次上限で執行
   | 'remote_mcp' // 外部チャット(ChatGPT等)からのリモートMCP接続。**全プラン**。差は接続数(maxMcpConnections)で付ける
+  | 'crm' // 営業機能（CRM）。**全プラン**。出し分けはプランでなく許可リスト(src/lib/crm/access.ts)と space ごとのチェックで行う
 
 const PLAN_IDS: ReadonlySet<string> = new Set<PlanId>(['free', 'pro', 'enterprise'])
 
@@ -32,10 +33,11 @@ const PLAN_IDS: ReadonlySet<string> = new Set<PlanId>(['free', 'pro', 'enterpris
 //   ただし差別化として Free は日次digestまとめのみ・即時通知(instant_line_notify)は Pro 専有とする
 //   （＝「拾い」ではなく「即時性」で課金差をつける）。
 export const PLAN_FEATURES: Record<PlanId, ReadonlySet<Feature>> = {
-  free: new Set(['line_pickup_dual_mode', 'remote_mcp']),
+  free: new Set(['line_pickup_dual_mode', 'remote_mcp', 'crm']),
   pro: new Set([
     'line_pickup_dual_mode',
     'remote_mcp',
+    'crm',
     'timed_line_reminders',
     'own_line_account',
     'line_direct_dm',
@@ -46,6 +48,7 @@ export const PLAN_FEATURES: Record<PlanId, ReadonlySet<Feature>> = {
   enterprise: new Set([
     'line_pickup_dual_mode',
     'remote_mcp',
+    'crm',
     'timed_line_reminders',
     'own_line_account',
     'line_direct_dm',

@@ -32,4 +32,24 @@ describe('プロジェクト設定のメニュー', () => {
     expect(item?.label).toBe('ディスク使用量')
     expect(item?.categoryId).toBe('data')
   })
+
+  describe('「営業」（営業機能のチェックの節）', () => {
+    it('既定では出さない（許可リスト外の組織・付けられない人）', () => {
+      expect(findItem(getSettingsCategories({ isAdmin: true }), 'crm')).toBeUndefined()
+      expect(findItem(getSettingsCategories({ isAdmin: true, showCrm: false }), 'crm')).toBeUndefined()
+    })
+
+    it('showCrm のときだけ、「プロジェクト運用」の「メンバー」のすぐ下に出る', () => {
+      const categories = getSettingsCategories({ isAdmin: false, showCrm: true })
+      const item = findItem(categories, 'crm')
+      expect(item?.label).toBe('営業')
+      expect(item?.categoryId).toBe('project')
+      const ids = categories.find((c) => c.id === 'project')!.items.map((i) => i.id)
+      expect(ids.indexOf('crm')).toBe(ids.indexOf('members') + 1)
+    })
+
+    it('space の管理者（isAdmin）でなくても、付けられる人（showCrm）なら出る', () => {
+      expect(findItem(getSettingsCategories({ isAdmin: false, showCrm: true }), 'crm')).toBeDefined()
+    })
+  })
 })
