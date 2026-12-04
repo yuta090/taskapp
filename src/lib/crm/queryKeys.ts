@@ -9,6 +9,9 @@
 /** 取引先の一覧の形が変わったら上げる */
 export const ACCOUNTS_KEY_VERSION = 'v1'
 
+/** 責任者の一覧の形が変わったら上げる */
+export const CONTACTS_KEY_VERSION = 'v1'
+
 export const crmQueryKeys = {
   /** すべての営業機能のキャッシュ */
   all: ['crm'] as const,
@@ -18,4 +21,6 @@ export const crmQueryKeys = {
   accessSpace: (spaceId: string) => ['crm', 'access', spaceId] as const,
   /** space の取引先（全件） */
   accounts: (spaceId: string) => ['crm', 'accounts', spaceId, ACCOUNTS_KEY_VERSION] as const,
+  /** space の責任者（全件）。取引先の Inspector の「責任者」の節もここから絞る（取引先ごとに取り直さない） */
+  contacts: (spaceId: string) => ['crm', 'contacts', spaceId, CONTACTS_KEY_VERSION] as const,
 }

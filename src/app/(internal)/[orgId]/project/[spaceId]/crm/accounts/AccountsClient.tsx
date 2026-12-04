@@ -1,19 +1,19 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { MagnifyingGlass } from '@phosphor-icons/react'
 import { toast } from 'sonner'
-import { useInspector } from '@/components/layout/AppShell'
-import { AccountInspector, type AccountOwnerOption } from '@/components/crm/AccountInspector'
+import { useCrmInspector } from '@/components/crm/useCrmInspector'
+import { replaceQuery } from '@/components/crm/replaceQuery'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
-import { useCrmAccessMine, useCrmSpaceAccess, selectMyAccess } from '@/lib/hooks/useCrmAccess'
+import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccounts, CRM_ACCOUNTS_MAX_ROWS } from '@/lib/hooks/useCrmAccounts'
-import { useSpaceMembers } from '@/lib/hooks/useSpaceMembers'
+import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
 import { filterAccounts, findSimilarAccounts, type OwnerFilter } from '@/lib/crm/accountSearch'
 import { formatMonthDayJst } from '@/lib/crm/time'
-import type { CrmAccount, CrmAccountUpdate } from '@/types/database'
+import type { CrmAccount } from '@/types/database'
 
 interface AccountsClientProps {
   orgId: string
@@ -27,15 +27,6 @@ const GRID = 'grid grid-cols-[minmax(0,1fr)_72px] md:grid-cols-[minmax(0,1fr)_72
 
 function errorText(err: unknown, fallback: string): string {
   return err instanceof Error && err.message ? err.message : fallback
-}
-
-/** URL のクエリを書き換える（履歴は積まない。画面内の戻るは history.back() に頼らない） */
-function replaceQuery(key: string, value: string | null) {
-  if (typeof window === 'undefined') return
-  const url = new URL(window.location.href)
-  if (value == null || value === '') url.searchParams.delete(key)
-  else url.searchParams.set(key, value)
-  window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
 }
 
 function AccountRowView({
@@ -83,28 +74,14 @@ function AccountRowView({
 
 export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
   const searchParams = useSearchParams()
-  const { setInspector } = useInspector()
 
   // 取引先の読み込みは自分のチェックの確認を待たない（権限が無ければ RLS が 0 件を返す）。同じ階層で並べて始める
-  const { meId, canManage } = useCrmPermissions(orgId, spaceId)
+  const { meId } = useCrmPermissions(orgId, spaceId)
   const { rows: mineRows } = useCrmAccessMine(orgId)
   const { canWrite } = selectMyAccess(mineRows, spaceId)
-  const { accounts, isPending, isLoadingError, truncated, createAccount, updateAccount, archiveAccount, deleteAccount } =
-    useCrmAccounts({ spaceId, orgId, meId })
-  const { rows: accessRows } = useCrmSpaceAccess({ spaceId, orgId, meId })
-  const { members } = useSpaceMembers(spaceId)
-
+  const { accounts, isPending, isLoadingError, truncated, createAccount } = useCrmAccounts({ spaceId, orgId, meId })
   // 担当にできる人 = 営業のチェックがある人（名前は space のメンバー一覧から）
-  const owners = useMemo<AccountOwnerOption[]>(() => {
-    const nameById = new Map(members.map((m) => [m.id, m.displayName]))
-    const list: AccountOwnerOption[] = []
-    for (const row of accessRows) {
-      const name = nameById.get(row.user_id)
-      if (name) list.push({ id: row.user_id, name })
-    }
-    return list
-  }, [accessRows, members])
-  const ownerNameById = useMemo(() => new Map(owners.map((o) => [o.id, o.name])), [owners])
+  const { owners, ownerNameById } = useCrmOwners({ spaceId, orgId, meId })
 
   // 絞り込みと選択（URL に残す。入口の既定は「全員」）
   const initialOwner = searchParams.get('owner')
@@ -135,53 +112,13 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
     [accounts, draftName]
   )
 
-  const selected = useMemo(
-    () => (selectedId ? (accounts.find((a) => a.id === selectedId) ?? null) : null),
-    [accounts, selectedId]
-  )
-
-  // Inspector（右の 400px）。画面を離れるときは空にする
-  useEffect(() => {
-    if (!selected) {
-      setInspector(null)
-      return
-    }
-    const id = selected.id
-    setInspector(
-      <AccountInspector
-        key={id}
-        account={selected}
-        owners={owners}
-        canEdit={canWrite}
-        canDelete={canWrite && canManage}
-        onUpdate={async (patch: CrmAccountUpdate) => {
-          try {
-            await updateAccount(id, patch)
-          } catch (err) {
-            toast.error(errorText(err, '保存できませんでした'))
-          }
-        }}
-        onArchive={async (archived) => {
-          try {
-            await archiveAccount(id, archived)
-          } catch (err) {
-            toast.error(errorText(err, 'アーカイブを変えられませんでした'))
-          }
-        }}
-        onDelete={async () => {
-          try {
-            await deleteAccount(id)
-            select(null)
-          } catch (err) {
-            toast.error(errorText(err, '削除できませんでした'))
-          }
-        }}
-        onClose={() => select(null)}
-      />
-    )
-  }, [selected, owners, canWrite, canManage, updateAccount, archiveAccount, deleteAccount, select, setInspector])
-
-  useEffect(() => () => setInspector(null), [setInspector])
+  // 右の Inspector（取引先 ⇄ 責任者の行き来もここで持つ）
+  useCrmInspector({
+    orgId,
+    spaceId,
+    selection: selectedId ? { kind: 'account', id: selectedId } : null,
+    onClose: () => select(null),
+  })
 
   const submitCreate = useCallback(() => {
     const name = draftName.trim()

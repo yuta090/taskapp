@@ -648,7 +648,7 @@ select test.check('tp_service_role_writes', test.tbl_priv('service_role', 'publi
 -- =============================================================================
 select test.check('cat_crm_tables', (
   select coalesce(string_agg(relname, ',' order by relname), '') from pg_class
-   where relnamespace = 'public'::regnamespace and relkind in ('r', 'p') and relname like 'crm\_%'), 'crm_accounts,crm_space_access');
+   where relnamespace = 'public'::regnamespace and relkind in ('r', 'p') and relname like 'crm\_%'), 'crm_accounts,crm_contacts,crm_space_access');
 select test.check('cat_no_violations', test.violations(), '');
 select test.check('cat_assert_fn_ok', test.assert_catalog(), '');
 

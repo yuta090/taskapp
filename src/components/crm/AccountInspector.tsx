@@ -1,8 +1,9 @@
 'use client'
 
 import { useState } from 'react'
-import { X as XIcon } from '@phosphor-icons/react'
-import type { CrmAccount, CrmAccountUpdate } from '@/types/database'
+import { Plus, X as XIcon } from '@phosphor-icons/react'
+import { Field, INPUT_CLASS, LABEL_CLASS } from '@/components/crm/InspectorField'
+import type { CrmAccount, CrmAccountUpdate, CrmContact } from '@/types/database'
 
 export interface AccountOwnerOption {
   id: string
@@ -21,11 +22,18 @@ interface AccountInspectorProps {
   onArchive: (archived: boolean) => Promise<void> | void
   onDelete: () => Promise<void> | void
   onClose: () => void
+  /** この取引先の責任者（手元の全件から、呼び出し側が絞って渡す。取引先ごとに取りに行かない） */
+  contacts?: readonly CrmContact[]
+  /** 責任者の行を押したとき */
+  onOpenContact?: (contactId: string) => void
+  /** 「＋」で姓を入れて作る。作る責任者は、この取引先の責任者になる */
+  onCreateContact?: (lastName: string) => Promise<void> | void
+  /** 別の画面（責任者の Inspector）から開いたときの戻り先 */
+  back?: { label: string; onBack: () => void }
 }
 
-const INPUT_CLASS =
-  'w-full h-8 px-2 text-[13px] text-gray-900 bg-surface border border-gray-200 rounded-md hover:border-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500'
-const LABEL_CLASS = 'block text-[11px] font-medium text-gray-500 mb-1'
+const NO_CONTACTS: readonly CrmContact[] = []
+
 const CORPORATE_NUMBER_PATTERN = /^[0-9]{13}$/
 
 type TextField =
@@ -42,103 +50,6 @@ type TextField =
   | 'billing_street'
   | 'description'
 
-/** 編集できる人には入力欄、見るだけの人には文字で値を見せる 1 項目 */
-function Field({
-  label,
-  value,
-  canEdit,
-  onCommit,
-  required = false,
-  multiline = false,
-  validate,
-}: {
-  label: string
-  value: string
-  canEdit: boolean
-  /** 変わったときだけ呼ぶ（空は '' で来る） */
-  onCommit: (next: string) => void
-  required?: boolean
-  multiline?: boolean
-  /** エラーの文言を返す（問題が無ければ null） */
-  validate?: (next: string) => string | null
-}) {
-  const [draft, setDraft] = useState(value)
-  const [error, setError] = useState<string | null>(null)
-
-  // 別の人の更新や保存の結果で値が変わったら、入力欄もそれに追いつく（描画中に直す定石。effect は使わない）
-  const [seenValue, setSeenValue] = useState(value)
-  if (seenValue !== value) {
-    setSeenValue(value)
-    setDraft(value)
-    setError(null)
-  }
-
-  if (!canEdit) {
-    return (
-      <div>
-        <span className={LABEL_CLASS}>{label}</span>
-        <p className="text-[13px] text-gray-900 whitespace-pre-wrap break-words min-h-5">
-          {value !== '' ? value : <span className="text-gray-400">未入力</span>}
-        </p>
-      </div>
-    )
-  }
-
-  const commit = () => {
-    const next = draft.trim()
-    if (required && next === '') {
-      setDraft(value)
-      setError(null)
-      return
-    }
-    if (next === value) {
-      setDraft(value)
-      setError(null)
-      return
-    }
-    const message = validate?.(next) ?? null
-    if (message) {
-      setError(message)
-      return
-    }
-    setError(null)
-    setDraft(next)
-    onCommit(next)
-  }
-
-  return (
-    <div>
-      <label className={LABEL_CLASS}>
-        {label}
-        {multiline ? (
-          <textarea
-            aria-label={label}
-            value={draft}
-            rows={4}
-            onChange={(e) => setDraft(e.target.value)}
-            onBlur={commit}
-            className="mt-1 w-full px-2 py-1.5 text-[13px] text-gray-900 bg-surface border border-gray-200 rounded-md hover:border-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500 font-normal"
-          />
-        ) : (
-          <input
-            type="text"
-            aria-label={label}
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onBlur={commit}
-            onKeyDown={(e) => {
-              // 日本語の変換の確定の Enter では確定しない
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing) commit()
-            }}
-            className={`mt-1 ${INPUT_CLASS} font-normal`}
-          />
-        )}
-      </label>
-      {error && <p className="mt-1 text-[11px] text-red-600">{error}</p>}
-    </div>
-  )
-}
-
 /**
  * 取引先の Inspector（右の 400px）。基本情報をその場で直す（保存ボタンは無く、外れたら保存）。
  * 関連（責任者・商談・ToDo）は後の PR で足す。
@@ -153,8 +64,22 @@ export function AccountInspector({
   onArchive,
   onDelete,
   onClose,
+  contacts = NO_CONTACTS,
+  onOpenContact,
+  onCreateContact,
+  back,
 }: AccountInspectorProps) {
   const [confirmingDelete, setConfirmingDelete] = useState(false)
+  const [addingContact, setAddingContact] = useState(false)
+  const [contactDraft, setContactDraft] = useState('')
+
+  const submitContact = () => {
+    const lastName = contactDraft.trim()
+    if (lastName === '' || !onCreateContact) return
+    setContactDraft('')
+    setAddingContact(false)
+    void onCreateContact(lastName)
+  }
 
   const text = (field: TextField, label: string, opts: { required?: boolean; multiline?: boolean; validate?: (v: string) => string | null } = {}) => (
     <Field
@@ -180,11 +105,22 @@ export function AccountInspector({
 
   return (
     <div className="h-full flex flex-col bg-surface" data-testid="crm-account-inspector">
+      {back && (
+        <div className="px-4 pt-2 flex-shrink-0">
+          <button
+            type="button"
+            onClick={back.onBack}
+            className="text-xs text-indigo-ink hover:underline underline-offset-2 transition-colors"
+          >
+            {`← ${back.label}`}
+          </button>
+        </div>
+      )}
       <div className="h-12 flex items-center gap-2 px-4 border-b border-gray-100 flex-shrink-0">
         <span className="text-xs text-gray-500 flex-shrink-0">取引先</span>
         <h2 className="flex-1 min-w-0 truncate text-sm font-semibold text-gray-900">{account.name}</h2>
         {account.archived_at && (
-          <span className="text-[11px] text-gray-500 border border-gray-200 rounded px-1.5 py-0.5 flex-shrink-0">アーカイブ済み</span>
+          <span className="text-2xs text-gray-500 border border-gray-200 rounded px-1.5 py-0.5 flex-shrink-0">アーカイブ済み</span>
         )}
         <button
           type="button"
@@ -250,6 +186,63 @@ export function AccountInspector({
           {text('description', '説明', { multiline: true })}
         </section>
 
+        <section aria-label="責任者" className="space-y-2">
+          <div className="flex items-center gap-2">
+            <h3 className="text-xs font-semibold text-gray-700">{`責任者 (${contacts.length})`}</h3>
+            {canEdit && onCreateContact && (
+              <button
+                type="button"
+                aria-label="責任者を追加"
+                onClick={() => setAddingContact(true)}
+                className="ml-auto p-1 rounded text-gray-500 hover:text-gray-900 hover:bg-gray-100 transition-colors"
+              >
+                <Plus />
+              </button>
+            )}
+          </div>
+          {addingContact && (
+            <input
+              type="text"
+              autoFocus
+              aria-label="責任者の姓"
+              placeholder="姓を入力して Enter"
+              value={contactDraft}
+              onChange={(e) => setContactDraft(e.target.value)}
+              onKeyDown={(e) => {
+                // 日本語の変換を確定する Enter では作らない
+                if (e.nativeEvent.isComposing) return
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  submitContact()
+                } else if (e.key === 'Escape') {
+                  e.preventDefault()
+                  setAddingContact(false)
+                  setContactDraft('')
+                }
+              }}
+              className={`${INPUT_CLASS} border-dashed`}
+            />
+          )}
+          {contacts.length === 0 ? (
+            <p className="text-xs text-gray-400">責任者はまだいません</p>
+          ) : (
+            <ul className="-mx-2">
+              {contacts.map((c) => (
+                <li key={c.id}>
+                  <button
+                    type="button"
+                    onClick={() => onOpenContact?.(c.id)}
+                    className="w-full flex items-center gap-3 px-2 py-1.5 rounded-md text-left text-[13px] hover:bg-gray-50 transition-colors"
+                  >
+                    <span className="text-gray-900 truncate">{c.name}</span>
+                    <span className="ml-auto text-xs text-gray-500 truncate flex-shrink-0 max-w-[40%]">{c.title ?? ''}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
         {canEdit && (
           <section aria-label="操作" className="pt-2 border-t border-gray-100 space-y-2">
             <div className="flex items-center gap-2">
@@ -271,8 +264,10 @@ export function AccountInspector({
               )}
             </div>
             {canDelete && confirmingDelete && (
-              <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2">
-                <p className="text-xs text-gray-700">この取引先を削除します。元に戻せません。使わなくなっただけなら、アーカイブにしてください。</p>
+              <div className="rounded-md border border-red-100 bg-red-50 px-3 py-2">
+                <p className="text-xs text-gray-700">
+                  この取引先を削除します。{contacts.length > 0 && `責任者 ${contacts.length} 人も一緒に消えます。`}元に戻せません。使わなくなっただけなら、アーカイブにしてください。
+                </p>
                 <div className="mt-2 flex items-center gap-2">
                   <button
                     type="button"

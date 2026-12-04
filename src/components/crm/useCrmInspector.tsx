@@ -1,0 +1,238 @@
+'use client'
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { toast } from 'sonner'
+import { useInspector } from '@/components/layout/AppShell'
+import { AccountInspector } from '@/components/crm/AccountInspector'
+import { ContactInspector } from '@/components/crm/ContactInspector'
+import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
+import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
+import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
+import { useCrmContacts } from '@/lib/hooks/useCrmContacts'
+import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
+import type { CrmAccountUpdate, CrmContactUpdate } from '@/types/database'
+
+export interface CrmRecordRef {
+  kind: 'account' | 'contact'
+  id: string
+}
+
+const keyOf = (ref: CrmRecordRef | null) => (ref ? `${ref.kind}:${ref.id}` : '')
+
+function errorText(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message ? err.message : fallback
+}
+
+interface Nav {
+  /** 一覧で選ばれている行（keyOf）。別の行が選ばれたら、この移動の記録は捨てる */
+  base: string
+  /** 戻り先（古い順）。いちばん後ろが「← 〇〇」の行き先 */
+  trail: CrmRecordRef[]
+  current: CrmRecordRef
+}
+
+interface Params {
+  orgId: string
+  spaceId: string
+  /** 一覧で選ばれている行 */
+  selection: CrmRecordRef | null
+  /** Inspector を閉じる（一覧の選択を外す） */
+  onClose: () => void
+}
+
+/**
+ * 営業の右の Inspector（400px）を、取引先・責任者の画面で共通に出す。
+ * - 一覧で選んだ行を出す。取引先 ⇄ 責任者の行き来は、画面を移らずに Inspector の中身だけ切り替える
+ *   （戻り先は自分で持つ。history.back() には頼らない）
+ * - 取引先の「責任者」の節は、責任者の全件キャッシュから絞る（取引先ごとに取りに行かない）。
+ *   何も選んでいない間は責任者を読まない（取引先ページを開いただけで全件を取りに行かない）
+ * - 画面を離れるときは Inspector を空にする
+ */
+export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onClose: onCloseProp }: Params) {
+  const { setInspector } = useInspector()
+
+  // 呼び出し側が毎回新しい値を渡しても、Inspector を作り直さないよう、中身が同じなら同じ参照にする
+  const selKind = selectionProp?.kind
+  const selId = selectionProp?.id
+  const selection = useMemo<CrmRecordRef | null>(() => (selKind && selId ? { kind: selKind, id: selId } : null), [selKind, selId])
+  const onCloseRef = useRef(onCloseProp)
+  useEffect(() => {
+    onCloseRef.current = onCloseProp
+  })
+  const onClose = useCallback(() => onCloseRef.current(), [])
+
+  const { meId, canManage } = useCrmPermissions(orgId, spaceId)
+  const { rows: mineRows } = useCrmAccessMine(orgId)
+  const { canWrite } = selectMyAccess(mineRows, spaceId)
+  const { accounts, updateAccount, archiveAccount, deleteAccount } = useCrmAccounts({ spaceId, orgId, meId })
+  const { contacts, createContact, updateContact, deleteContact } = useCrmContacts({ spaceId, orgId, meId, enabled: selection != null })
+  const { owners } = useCrmOwners({ spaceId, orgId, meId })
+
+  const baseKey = keyOf(selection)
+  const [nav, setNav] = useState<Nav | null>(null)
+  // 別の行が選ばれたら、移動の記録を捨てる（描画中に直す定石。effect は使わない）
+  if (nav && nav.base !== baseKey) setNav(null)
+
+  const current = nav ? nav.current : selection
+  const trail = nav ? nav.trail : []
+  const currentKey = keyOf(current)
+  const backTarget = trail.length > 0 ? trail[trail.length - 1] : null
+
+  const go = useCallback(
+    (target: CrmRecordRef) => {
+      if (!selection) return
+      setNav((prev) => {
+        const base = keyOf(selection)
+        const live = prev && prev.base === base ? prev : { base, trail: [], current: selection }
+        // すでに通ってきた画面へ行くときは、積まずにそこへ戻る（取引先 → 責任者 → 同じ取引先、で往復を積まない）
+        const seen = live.trail.findIndex((r) => keyOf(r) === keyOf(target))
+        if (seen >= 0) return { base, trail: live.trail.slice(0, seen), current: live.trail[seen] }
+        if (keyOf(live.current) === keyOf(target)) return live
+        return { base, trail: [...live.trail, live.current], current: target }
+      })
+    },
+    [selection]
+  )
+
+  const back = useCallback(() => {
+    setNav((prev) => {
+      if (!prev || prev.trail.length === 0) return prev
+      return { ...prev, trail: prev.trail.slice(0, -1), current: prev.trail[prev.trail.length - 1] }
+    })
+  }, [])
+
+  const close = useCallback(() => {
+    setNav(null)
+    onClose()
+  }, [onClose])
+
+  // 削除のあと: 戻り先があればそこへ、無ければ閉じる
+  const afterDelete = useCallback(() => {
+    if (backTarget) back()
+    else close()
+  }, [backTarget, back, close])
+
+  // Inspector（右の 400px）
+  useEffect(() => {
+    if (!current) {
+      setInspector(null)
+      return
+    }
+
+    const nameOf = (ref: CrmRecordRef): string =>
+      (ref.kind === 'account' ? accounts.find((a) => a.id === ref.id)?.name : contacts.find((c) => c.id === ref.id)?.name) ?? ''
+    const backProp = backTarget ? { label: nameOf(backTarget), onBack: back } : undefined
+
+    if (current.kind === 'account') {
+      const account = accounts.find((a) => a.id === current.id)
+      if (!account) {
+        setInspector(null)
+        return
+      }
+      const id = account.id
+      setInspector(
+        <AccountInspector
+          key={`account:${id}`}
+          account={account}
+          owners={owners}
+          canEdit={canWrite}
+          canDelete={canWrite && canManage}
+          contacts={contacts.filter((c) => c.account_id === id)}
+          onOpenContact={(contactId) => go({ kind: 'contact', id: contactId })}
+          onCreateContact={async (lastName) => {
+            try {
+              // 取引先を引き継ぐ。担当は作った本人
+              const created = await createContact({ last_name: lastName, account_id: id, owner_id: meId })
+              go({ kind: 'contact', id: created.id })
+            } catch (err) {
+              toast.error(errorText(err, '責任者を作れませんでした'))
+            }
+          }}
+          back={backProp}
+          onUpdate={async (patch: CrmAccountUpdate) => {
+            try {
+              await updateAccount(id, patch)
+            } catch (err) {
+              toast.error(errorText(err, '保存できませんでした'))
+            }
+          }}
+          onArchive={async (archived) => {
+            try {
+              await archiveAccount(id, archived)
+            } catch (err) {
+              toast.error(errorText(err, 'アーカイブを変えられませんでした'))
+            }
+          }}
+          onDelete={async () => {
+            try {
+              await deleteAccount(id)
+              afterDelete()
+            } catch (err) {
+              toast.error(errorText(err, '削除できませんでした'))
+            }
+          }}
+          onClose={close}
+        />
+      )
+      return
+    }
+
+    const contact = contacts.find((c) => c.id === current.id)
+    if (!contact) {
+      setInspector(null)
+      return
+    }
+    const id = contact.id
+    setInspector(
+      <ContactInspector
+        key={`contact:${id}`}
+        contact={contact}
+        accounts={accounts}
+        owners={owners}
+        canEdit={canWrite}
+        back={backProp}
+        onOpenAccount={(accountId) => go({ kind: 'account', id: accountId })}
+        onUpdate={async (patch: CrmContactUpdate) => {
+          try {
+            await updateContact(id, patch)
+          } catch (err) {
+            toast.error(errorText(err, '保存できませんでした'))
+          }
+        }}
+        onDelete={async () => {
+          try {
+            await deleteContact(id)
+            afterDelete()
+          } catch (err) {
+            toast.error(errorText(err, '削除できませんでした'))
+          }
+        }}
+        onClose={close}
+      />
+    )
+    // current は currentKey で見る（同じ行の再描画で作り直さない）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    currentKey,
+    backTarget,
+    accounts,
+    contacts,
+    owners,
+    canWrite,
+    canManage,
+    meId,
+    go,
+    back,
+    close,
+    afterDelete,
+    createContact,
+    updateAccount,
+    archiveAccount,
+    deleteAccount,
+    updateContact,
+    deleteContact,
+    setInspector,
+  ])
+
+  useEffect(() => () => setInspector(null), [setInspector])
+}
