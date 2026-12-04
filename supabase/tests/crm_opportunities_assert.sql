@@ -364,6 +364,34 @@ select test.check('tr_other_column_keeps', test.as('authenticated', :'wr', forma
 select test.check('tr_other_column_keeps_state', test.opp_state(:'P3'), '再提案/false/false/77/Pipeline');
 select test.check('tr_same_stage_keeps', test.as('authenticated', :'wr', format(:'q_stage', '再提案', :'P3')), 'rows:1');
 select test.check('tr_same_stage_keeps_state', test.opp_state(:'P3'), '再提案/false/false/77/Pipeline');
+-- 前と同じ値を明示してフェーズを変えても、既定値で上書きしない（送ったかどうかで決める。値が同じかでは決めない）
+select test.check('tr_explicit_same_probability', test.as('authenticated', :'wr', format(
+  'update public.crm_opportunities set stage_name = %L, probability = 77 where id = %L', '見積提出', :'P3')), 'rows:1');
+select test.check('tr_explicit_same_probability_state', test.opp_state(:'P3'), '見積提出/false/false/77/Pipeline');
+select test.check('tr_explicit_same_forecast', test.as('authenticated', :'wr', format(
+  'update public.crm_opportunities set stage_name = %L, forecast_category = %L where id = %L', '失注', 'Pipeline', :'P3')), 'rows:1');
+select test.check('tr_explicit_same_forecast_state', test.opp_state(:'P3'), '失注/true/false/0/Pipeline');
+-- 確度だけ明示したら、売上予測分類は既定値に追従する（列ごとに見る）
+select test.check('tr_explicit_probability_only', test.as('authenticated', :'wr', format(
+  'update public.crm_opportunities set stage_name = %L, probability = 0 where id = %L', '受注', :'P3')), 'rows:1');
+select test.check('tr_explicit_probability_only_state', test.opp_state(:'P3'), '受注/true/true/0/Closed');
+-- 同じトランザクションの次の更新に「明示した」印が残らない
+do $$
+begin
+  update public.crm_opportunities set probability = 0 where id = 'd1000000-0000-0000-0000-000000000003';
+  update public.crm_opportunities set stage_name = '見積提出' where id = 'd1000000-0000-0000-0000-000000000003';
+end
+$$;
+select test.check('tr_explicit_mark_cleared', test.opp_state(:'P3'), '見積提出/false/false/50/Pipeline');
+-- 1 文で複数行を更新しても、行ごとに正しく効く
+select test.check('tr_explicit_multi_row', test.pg(format(
+  'update public.crm_opportunities set stage_name = %L, probability = 50 where id in (%L, %L)', '再提案', :'P3', 'd1000000-0000-0000-0000-000000000203')), 'rows:2');
+select test.check('tr_explicit_multi_row_state', test.opp_state(:'P3'), '再提案/false/false/50/Pipeline');
+select test.check('tr_explicit_multi_row_state_2', test.opp_state('d1000000-0000-0000-0000-000000000203'), '再提案/false/false/50/Pipeline');
+-- 後続の検査のために元の状態（再提案・77・Pipeline）へ戻す
+select test.check('tr_explicit_restore', test.as('authenticated', :'wr', format(
+  'update public.crm_opportunities set probability = 77 where id = %L', :'P3')), 'rows:1');
+select test.check('tr_explicit_restore_state', test.opp_state(:'P3'), '再提案/false/false/77/Pipeline');
 -- 派生列は画面（authenticated）から書けない
 select test.check('tr_is_closed_denied', test.as('authenticated', :'wr', format(
   'update public.crm_opportunities set is_closed = true where id = %L', :'P3')), 'error:42501');
@@ -591,6 +619,8 @@ select test.check('bf_before', test.pg(format('select count(*) from public.crm_o
 select test.check('bf_hand_edit_s1', test.pg(format(
   'update public.crm_opportunity_stages set default_probability = 33 where space_id = %L and api_name = %L', :'S1', '調査')), 'rows:1');
 \i :target_migration
+-- 本体を差し替えた後続の migration（20261205033000_crm_opp_explicit_probability.sql）も流し直す
+\i :fix_migration
 select test.check('bf_after', test.pg(format('select count(*) from public.crm_opportunity_stages where space_id = %L', :'S5')), '10');
 select test.check('bf_after_default', test.pg(format(
   'select api_name from public.crm_opportunity_stages where space_id = %L and is_default', :'S5')), '見積提出');
@@ -614,6 +644,10 @@ select test.check('fp_sync_authenticated', test.fn_priv('authenticated', 'public
 select test.check('fp_sync_service_role',  test.fn_priv('service_role', 'public.crm_opportunities_sync_stage()'), 'false');
 select test.check('fp_sync_anon',          test.fn_priv('anon', 'public.crm_opportunities_sync_stage()'), 'false');
 select test.check('fp_sync_public',        test.fn_public('public.crm_opportunities_sync_stage()'), 'false');
+select test.check('fp_mark_authenticated', test.fn_priv('authenticated', 'public.crm_opportunities_mark_explicit()'), 'false');
+select test.check('fp_mark_service_role',  test.fn_priv('service_role', 'public.crm_opportunities_mark_explicit()'), 'false');
+select test.check('fp_mark_anon',          test.fn_priv('anon', 'public.crm_opportunities_mark_explicit()'), 'false');
+select test.check('fp_mark_public',        test.fn_public('public.crm_opportunities_mark_explicit()'), 'false');
 select test.check('fp_enable_authenticated', test.fn_priv('authenticated', 'public.rpc_crm_enable_space(uuid)'), 'true');
 select test.check('fp_enable_service_role',  test.fn_priv('service_role', 'public.rpc_crm_enable_space(uuid)'), 'false');
 select test.check('fp_enable_anon',          test.fn_priv('anon', 'public.rpc_crm_enable_space(uuid)'), 'false');
@@ -688,10 +722,10 @@ select test.check('cat_opp_delete_policy_manage', (select (pg_get_expr(polqual, 
   from pg_policy where polrelid = to_regclass('public.crm_opportunities') and polname = 'crm_opportunities_delete'), 'true');
 select test.check('cat_stage_delete_policy_manage', (select (pg_get_expr(polqual, polrelid) like '%app_can_manage_crm%')::text
   from pg_policy where polrelid = to_regclass('public.crm_opportunity_stages') and polname = 'crm_opportunity_stages_delete'), 'true');
--- トリガー: 商談は crm_touch・change_log・フェーズの同期の 3 つ
+-- トリガー: 商談は crm_touch・change_log・取引先の追従・フェーズの同期と、確度・売上予測分類を明示した印の 2 つ
 select test.check('cat_opp_triggers', (select coalesce(string_agg(tgname, ',' order by tgname), '') from pg_trigger
   where tgrelid = to_regclass('public.crm_opportunities') and not tgisinternal),
-  'change_log_capture,crm_activities_follow_account,crm_opportunities_sync_stage,crm_touch');
+  'change_log_capture,crm_activities_follow_account,crm_opportunities_explicit_forecast,crm_opportunities_explicit_probability,crm_opportunities_sync_stage,crm_touch');
 -- 外部キー: 取引先は on delete なし（no action）・フェーズは on update cascade
 select test.check('cat_account_fk_no_action', (select confdeltype::text from pg_constraint
   where conrelid = to_regclass('public.crm_opportunities') and conname = 'crm_opportunities_account_fkey'), 'a');
