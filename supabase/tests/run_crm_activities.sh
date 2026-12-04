@@ -60,9 +60,23 @@ for f in $(ls "$MIG"/*.sql | sort); do
 done
 echo "   applied $n migrations"
 
+# 本 migration より後に CRM の migration があると、本 migration だけの流し直しは crm_assert_catalog で止まる
+#   （PR5 の確認: 本 migration の列の grant の付け直しで who_lead_id の grant が外れるため）。
+#   そのときは PR1 から最後の CRM の migration までを続けて流す（PR1 が確認の関数を戻し、最後の migration が付け直す）。
+RERUN="$WORK/rerun.sql"
+later=0
+for f in $(ls "$MIG"/*_crm_*.sql | sort); do
+  if [[ "$(basename "$f")" > "$(basename "$TARGET")" ]]; then later=1; fi
+done
+if [ "$later" = "1" ]; then
+  for f in $(ls "$MIG"/*_crm_*.sql | sort); do echo "\\i $f" >> "$RERUN"; done
+else
+  echo "\\i $TARGET" > "$RERUN"
+fi
+
 if [ "$RED" != "1" ]; then
-  echo "== target migration again (idempotent, one transaction): $(basename "$TARGET") =="
-  apply_tx "$TARGET"
+  echo "== target migration again (idempotent, one transaction): $(basename "$TARGET")$( [ "$later" = "1" ] && echo ' (PR1 から続けて)') =="
+  apply_tx "$RERUN"
 fi
 
 echo "== seed =="
@@ -72,7 +86,7 @@ echo "== checks: crm_activities_assert.sql =="
 OUT="$WORK/checks.out"
 set +e
 # assert 側が後追い投入の確認で本 migration をもう 1 回流す（\i）。RED のときは何も流さない
-ASSERT_TARGET="$TARGET"
+ASSERT_TARGET="$RERUN"
 if [ "$RED" = "1" ]; then ASSERT_TARGET="/dev/null"; fi
 PGOPTIONS='--client-min-messages=notice' psql "$conn" -v ON_ERROR_STOP=1 -v target_migration="$ASSERT_TARGET" -f "$TST/crm_activities_assert.sql" > "$OUT" 2>&1
 rc=$?

@@ -75,6 +75,32 @@ vi.mock('@/lib/hooks/useCrmTaskStatuses', () => ({
 vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({
   useCrmOpportunityStages: () => ({ stages: [], activeStages: [], isPending: false, isLoadingError: false, error: null }),
 }))
+// リード（Inspector がリードのパネルを出すときだけ使う。この画面の対象ではないので空で足りる）
+vi.mock('@/lib/hooks/useCrmLeads', () => ({
+  useCrmLeads: () => ({
+    leads: [],
+    convertedLeads: [],
+    isPending: false,
+    isLoadingError: false,
+    error: null,
+    truncated: false,
+    createLead: vi.fn(),
+    updateLead: vi.fn(),
+    deleteLead: vi.fn(),
+    convertLead: vi.fn(),
+  }),
+}))
+vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({
+  useCrmLeadStatuses: () => ({
+    statuses: [],
+    defaultStatus: null,
+    convertedStatus: null,
+    statusLabels: new Map(),
+    isPending: false,
+    isLoadingError: false,
+    error: null,
+  }),
+}))
 vi.mock('@/lib/hooks/useSpaceMembers', () => ({ useSpaceMembers: (...a: unknown[]) => mockMembers(...a) }))
 vi.mock('@/components/layout/AppShell', () => ({ useInspector: () => ({ setInspector }) }))
 vi.mock('next/navigation', () => ({ useSearchParams: () => new URLSearchParams() }))

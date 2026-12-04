@@ -626,7 +626,7 @@ select test.check('fp_authenticated_crm_functions', (
   select coalesce(string_agg(p.proname, ',' order by p.proname), '') from pg_proc p
    where p.pronamespace = 'public'::regnamespace and p.proname like '%crm%'
      and p.proname not like 'app\_can\_%'
-     and has_function_privilege('authenticated', p.oid, 'execute')), 'rpc_crm_enable_space');
+     and has_function_privilege('authenticated', p.oid, 'execute')), 'rpc_crm_enable_space,rpc_crm_lead_convert');
 select test.check('fp_trigger_fn_invoker', (select format('definer=%s lang=%s config=%s', p.prosecdef, l.lanname, array_to_string(p.proconfig, ';'))
   from pg_proc p join pg_language l on l.oid = p.prolang
   where p.oid = to_regprocedure('public.crm_opportunities_sync_stage()')), 'definer=f lang=plpgsql config=search_path=pg_catalog, public');
@@ -672,7 +672,7 @@ select test.check('tp_stage_service_role_writes', test.tbl_priv('service_role', 
 select test.check('cat_crm_tables', (
   select coalesce(string_agg(relname, ',' order by relname), '') from pg_class
    where relnamespace = 'public'::regnamespace and relkind in ('r', 'p') and relname like 'crm\_%'),
-  'crm_accounts,crm_activities,crm_contacts,crm_opportunities,crm_opportunity_stages,crm_space_access,crm_task_statuses');
+  'crm_accounts,crm_activities,crm_contacts,crm_lead_statuses,crm_leads,crm_opportunities,crm_opportunity_stages,crm_space_access,crm_task_statuses');
 select test.check('cat_opp_policies', (select coalesce(string_agg(policyname || '/' || permissive, ',' order by policyname), '')
   from pg_policies where tablename = 'crm_opportunities'),
   'crm_opportunities_delete/PERMISSIVE,crm_opportunities_insert/PERMISSIVE,crm_opportunities_select/PERMISSIVE,crm_opportunities_update/PERMISSIVE,mfa_required_when_enrolled/RESTRICTIVE');

@@ -1,0 +1,479 @@
+import React from 'react'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { render, screen, fireEvent, within, waitFor, act } from '@testing-library/react'
+import { LeadsClient } from '@/app/(internal)/[orgId]/project/[spaceId]/crm/leads/LeadsClient'
+import type { CrmAccount, CrmLead, CrmLeadStatus } from '@/types/database'
+
+/**
+ * リードタブ（一覧 + Inspector）。
+ * 列は 氏名 → 会社名 → 電話 → 状況 → 担当 → 作成日 → 注意。既定は未変換のリードだけ（「取引開始済みも」で足す）。
+ * 作成は上の 1 行（姓 + 会社名 を打って Enter）。未着手 3 日は既定の状況のまま 3 日を超えたリード。
+ */
+
+const ME = 'u-me'
+
+const mockPerms = vi.fn()
+const mockMine = vi.fn()
+const mockAccounts = vi.fn()
+const mockLeads = vi.fn()
+const mockLeadStatuses = vi.fn()
+const mockSpaceAccess = vi.fn()
+const mockMembers = vi.fn()
+const setInspector = vi.fn()
+const createLead = vi.fn()
+const updateLead = vi.fn()
+const deleteLead = vi.fn()
+const convertLead = vi.fn()
+const searchParamsRef = { current: new URLSearchParams() }
+
+vi.mock('@/lib/hooks/useCrmPermissions', () => ({ useCrmPermissions: (...a: unknown[]) => mockPerms(...a) }))
+vi.mock('@/lib/hooks/useCrmAccess', () => ({
+  useCrmAccessMine: (...a: unknown[]) => mockMine(...a),
+  useCrmSpaceAccess: (...a: unknown[]) => mockSpaceAccess(...a),
+  selectMyAccess: (rows: Array<{ space_id: string; can_write: boolean }>, spaceId: string) => {
+    const r = rows.find((x) => x.space_id === spaceId)
+    return { canRead: !!r, canWrite: !!r?.can_write }
+  },
+}))
+vi.mock('@/lib/hooks/useCrmAccounts', () => ({ useCrmAccounts: (...a: unknown[]) => mockAccounts(...a) }))
+vi.mock('@/lib/hooks/useCrmLeads', () => ({
+  useCrmLeads: (...a: unknown[]) => mockLeads(...a),
+  CRM_LEADS_MAX_ROWS: 5000,
+}))
+vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({ useCrmLeadStatuses: (...a: unknown[]) => mockLeadStatuses(...a) }))
+vi.mock('@/lib/hooks/useCrmContacts', () => ({
+  useCrmContacts: () => ({ contacts: [], isPending: false, isLoadingError: false, error: null, truncated: false, createContact: vi.fn(), updateContact: vi.fn(), deleteContact: vi.fn() }),
+  CRM_CONTACTS_MAX_ROWS: 10000,
+}))
+vi.mock('@/lib/hooks/useCrmOpportunities', () => ({
+  useCrmOpportunities: () => ({ opportunities: [], isPending: false, isLoadingError: false, error: null, truncated: false, createOpportunity: vi.fn(), updateOpportunity: vi.fn(), deleteOpportunity: vi.fn() }),
+}))
+const mockActivities = vi.fn()
+vi.mock('@/lib/hooks/useCrmActivities', () => ({
+  useCrmActivities: (...a: unknown[]) => (mockActivities(...a), { activities: [], openActivities: [], isPending: false, isLoadingError: false, error: null, truncated: false, createTodo: vi.fn(), updateActivity: vi.fn(), deleteActivity: vi.fn() }),
+}))
+vi.mock('@/lib/hooks/useCrmTaskStatuses', () => ({
+  useCrmTaskStatuses: () => ({ statuses: [], defaultStatus: null, closedStatus: null, statusLabels: new Map(), isPending: false, isLoadingError: false, error: null }),
+}))
+vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({
+  useCrmOpportunityStages: () => ({ stages: [], activeStages: [], isPending: false, isLoadingError: false, error: null }),
+}))
+vi.mock('@/lib/hooks/useSpaceMembers', () => ({ useSpaceMembers: (...a: unknown[]) => mockMembers(...a) }))
+vi.mock('@/components/layout/AppShell', () => ({ useInspector: () => ({ setInspector }) }))
+vi.mock('next/navigation', () => ({ useSearchParams: () => searchParamsRef.current }))
+vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
+// jsdom には高さが無く、仮想化すると 1 行も描かれない。ここでは全行を描く
+vi.mock('@tanstack/react-virtual', () => ({
+  useVirtualizer: ({ count }: { count: number }) => ({
+    getTotalSize: () => count * 44,
+    getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ key: index, index, start: index * 44, size: 44 })),
+    measure: () => {},
+  }),
+}))
+
+function status(api: string, sort: number, over: Partial<CrmLeadStatus> = {}): CrmLeadStatus {
+  return {
+    id: `ls-${api}`,
+    space_id: 's1',
+    org_id: 'o1',
+    created_by: null,
+    updated_by: null,
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+    api_name: api,
+    label: api,
+    sort_order: sort,
+    is_default: false,
+    is_converted: false,
+    ...over,
+  }
+}
+const STATUSES = [status('未対応', 1, { is_default: true }), status('対応中', 2), status('取引開始済み', 3, { is_converted: true })]
+
+function lead(over: Partial<CrmLead> & { id: string; name: string }): CrmLead {
+  return {
+    space_id: 's1',
+    org_id: 'o1',
+    sf_id: null,
+    custom_fields: {},
+    created_by: ME,
+    updated_by: null,
+    created_at: '2026-12-04T00:00:00+09:00',
+    updated_at: '2026-12-04T00:00:00+09:00',
+    last_name: over.name,
+    first_name: null,
+    last_name_kana: null,
+    first_name_kana: null,
+    company: '株式会社C',
+    company_kana: null,
+    title: null,
+    email: null,
+    phone: null,
+    mobile_phone: null,
+    phone_digits: ' ',
+    website: null,
+    status: '未対応',
+    lead_source: null,
+    industry: null,
+    rating: null,
+    annual_revenue: null,
+    number_of_employees: null,
+    postal_code: null,
+    state: null,
+    city: null,
+    street: null,
+    country: null,
+    description: '',
+    owner_id: null,
+    is_converted: false,
+    converted_date: null,
+    converted_account_id: null,
+    converted_contact_id: null,
+    converted_opportunity_id: null,
+    ...over,
+  }
+}
+
+const ACCOUNTS: CrmAccount[] = []
+const L1 = lead({ id: 'l1', name: '鈴木 一郎', company: '株式会社アルファ', phone: '03-1111-2222', owner_id: 'u-yamada', created_at: '2026-11-20T00:00:00+09:00', updated_at: '2026-12-03T00:00:00+09:00' })
+const L2 = lead({ id: 'l2', name: '佐藤 花子', company: 'ベータ商事', status: '対応中', owner_id: ME, created_at: '2026-11-10T00:00:00+09:00', updated_at: '2026-12-02T00:00:00+09:00' })
+const L3 = lead({ id: 'l3', name: '高橋', company: 'ガンマ', created_at: '2026-12-04T00:00:00+09:00', updated_at: '2026-12-04T00:00:00+09:00' })
+const CONVERTED = lead({ id: 'l9', name: '渡辺 九', company: 'イプシロン', status: '取引開始済み', is_converted: true, converted_date: '2026-12-01', converted_account_id: 'a1', converted_contact_id: 'c1', created_at: '2026-11-01T00:00:00+09:00', updated_at: '2026-12-01T00:00:00+09:00' })
+const OPEN = [L1, L2, L3]
+
+function setup(opts: { canWrite?: boolean; leads?: CrmLead[]; converted?: CrmLead[]; pending?: boolean; canManage?: boolean } = {}) {
+  const { canWrite = true, leads = OPEN, converted = [CONVERTED], pending = false, canManage = false } = opts
+  mockPerms.mockReturnValue({ enabledForOrg: true, canManage, meId: ME })
+  mockMine.mockReturnValue({ rows: [{ space_id: 's1', can_write: canWrite }], isPending: false, isLoadingError: false })
+  mockAccounts.mockReturnValue({ accounts: ACCOUNTS, isPending: false, isLoadingError: false, error: null, truncated: false, createAccount: vi.fn(), updateAccount: vi.fn(), archiveAccount: vi.fn(), deleteAccount: vi.fn() })
+  // 取引開始済みは、includeConverted のときだけ読む（本物のフックと同じ）
+  mockLeads.mockImplementation((o: { includeConverted?: boolean }) => ({
+    leads,
+    convertedLeads: o.includeConverted ? converted : [],
+    isPending: pending,
+    isLoadingError: false,
+    error: null,
+    truncated: false,
+    createLead,
+    updateLead,
+    deleteLead,
+    convertLead,
+  }))
+  mockLeadStatuses.mockReturnValue({
+    statuses: STATUSES,
+    defaultStatus: STATUSES[0],
+    convertedStatus: STATUSES[2],
+    statusLabels: new Map(STATUSES.map((s) => [s.api_name, s.label])),
+    isPending: false,
+    isLoadingError: false,
+    error: null,
+  })
+  mockSpaceAccess.mockReturnValue({
+    rows: [
+      { space_id: 's1', org_id: 'o1', user_id: ME, can_write: true },
+      { space_id: 's1', org_id: 'o1', user_id: 'u-yamada', can_write: false },
+    ],
+    isPending: false,
+  })
+  mockMembers.mockReturnValue({
+    members: [
+      { id: ME, displayName: '田中', avatarUrl: null, role: 'admin' },
+      { id: 'u-yamada', displayName: '山田', avatarUrl: null, role: 'editor' },
+    ],
+    isPending: false,
+  })
+  return render(<LeadsClient orgId="o1" spaceId="s1" />)
+}
+
+function lastInspector(): React.ReactNode {
+  const calls = setInspector.mock.calls
+  return calls[calls.length - 1]?.[0] ?? null
+}
+
+const rowIds = (all: CrmLead[]) => all.filter((l) => screen.queryByTestId(`crm-lead-row-${l.id}`)).map((l) => l.id)
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  // 「未着手 3 日」は今日の日付で決まるので、日付だけ固定する（タイマーは本物のまま）
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date('2026-12-05T12:00:00+09:00'))
+  searchParamsRef.current = new URLSearchParams()
+  createLead.mockImplementation(async () => L3)
+  updateLead.mockResolvedValue(undefined)
+  deleteLead.mockResolvedValue(undefined)
+  convertLead.mockResolvedValue({ account_id: 'a1', contact_id: 'c1', opportunity_id: null, account_created: true })
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+})
+
+describe('LeadsClient — 一覧', () => {
+  it('見出しは 氏名 → 会社名 → 電話 → 状況 → 担当 → 作成日 → 注意', () => {
+    setup()
+    const headers = within(screen.getByTestId('crm-leads-header')).getAllByText(/./).map((el) => el.textContent)
+    expect(headers).toEqual(['氏名', '会社名', '電話', '状況', '担当', '作成日', '注意'])
+  })
+
+  it('行に 氏名・会社名・電話・状況・担当・作成日（日本時間）を出す', () => {
+    setup()
+    const cells = within(screen.getByTestId('crm-lead-row-l1')).getAllByText(/./).map((el) => el.textContent)
+    expect(cells.slice(0, 6)).toEqual(['鈴木 一郎', '株式会社アルファ', '03-1111-2222', '未対応', '山田', '11/20'])
+  })
+
+  it('既定は未変換のリードだけ。件数を出す', () => {
+    setup()
+    expect(rowIds([...OPEN, CONVERTED])).toEqual(['l1', 'l2', 'l3'])
+    expect(screen.getByText('3 件')).toBeInTheDocument()
+  })
+
+  it('「取引開始済みも」を付けると、取引開始済みも並ぶ（URL に残る）。外すと消える', () => {
+    setup()
+    fireEvent.click(screen.getByRole('checkbox', { name: '取引開始済みも' }))
+    expect(rowIds([...OPEN, CONVERTED])).toEqual(['l1', 'l2', 'l3', 'l9'])
+    expect(mockLeads).toHaveBeenLastCalledWith(expect.objectContaining({ includeConverted: true }))
+    expect(window.location.search).toContain('converted=1')
+    fireEvent.click(screen.getByRole('checkbox', { name: '取引開始済みも' }))
+    expect(rowIds([...OPEN, CONVERTED])).toEqual(['l1', 'l2', 'l3'])
+    expect(window.location.search).not.toContain('converted')
+  })
+
+  it('状況の絞り込み: 未対応（既定の状況）・対応中・すべて', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '未対応' }))
+    expect(rowIds(OPEN)).toEqual(['l1', 'l3'])
+    fireEvent.click(screen.getByRole('button', { name: '対応中' }))
+    expect(rowIds(OPEN)).toEqual(['l2'])
+    fireEvent.click(screen.getByRole('button', { name: 'すべて' }))
+    expect(rowIds(OPEN)).toEqual(['l1', 'l2', 'l3'])
+  })
+
+  it('担当の絞り込み: 自分・全員・担当者', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '自分' }))
+    expect(rowIds(OPEN)).toEqual(['l2'])
+    fireEvent.click(screen.getByRole('button', { name: '全員' }))
+    expect(rowIds(OPEN)).toEqual(['l1', 'l2', 'l3'])
+    fireEvent.change(screen.getByRole('combobox', { name: '担当者を選ぶ' }), { target: { value: 'u-yamada' } })
+    expect(rowIds(OPEN)).toEqual(['l1'])
+  })
+
+  it('初めて読み込む間だけ骨組みを出す', () => {
+    const { unmount } = setup({ pending: true, leads: [] })
+    expect(screen.getByTestId('crm-leads-skeleton')).toBeInTheDocument()
+    unmount()
+    setup()
+    expect(screen.queryByTestId('crm-leads-skeleton')).toBeNull()
+  })
+
+  it('1 件も無いときは作り方を案内し、絞り込みで 0 件になったらそう伝える', () => {
+    const { unmount } = setup({ leads: [] })
+    expect(screen.getByText(/リードがまだありません/)).toBeInTheDocument()
+    unmount()
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '自分' }))
+    fireEvent.click(screen.getByRole('button', { name: '未対応' }))
+    expect(screen.getByText('条件に合うリードはありません')).toBeInTheDocument()
+  })
+})
+
+describe('LeadsClient — 未着手3日', () => {
+  it('既定の状況のまま 3 日を超えたリードにだけ「未着手3日」を出す', () => {
+    setup()
+    // l1: 11/20 作成・未対応のまま → 出る / l2: 古いが対応中 → 出ない / l3: 12/04 作成 → 出ない
+    expect(within(screen.getByTestId('crm-lead-row-l1')).getByText('未着手3日')).toBeInTheDocument()
+    expect(within(screen.getByTestId('crm-lead-row-l2')).queryByText('未着手3日')).toBeNull()
+    expect(within(screen.getByTestId('crm-lead-row-l3')).queryByText('未着手3日')).toBeNull()
+  })
+
+  it('取引開始済みのリードには出さない', () => {
+    setup()
+    fireEvent.click(screen.getByRole('checkbox', { name: '取引開始済みも' }))
+    expect(within(screen.getByTestId('crm-lead-row-l9')).queryByText('未着手3日')).toBeNull()
+  })
+})
+
+describe('LeadsClient — 作成（上の 1 行）', () => {
+  function fill(lastName: string, company: string) {
+    const last = screen.getByRole('textbox', { name: '姓を入力' })
+    const comp = screen.getByRole('textbox', { name: '会社名を入力' })
+    fireEvent.change(last, { target: { value: lastName } })
+    fireEvent.change(comp, { target: { value: company } })
+    return { last, comp }
+  }
+
+  it('姓と会社名を打って Enter で作る。担当は自分。入力欄は空に戻り、Inspector が開く', async () => {
+    setup()
+    const { last, comp } = fill('  山本  ', ' 株式会社D ')
+    await act(async () => {
+      fireEvent.keyDown(comp, { key: 'Enter' })
+    })
+    expect(createLead).toHaveBeenCalledWith({ last_name: '山本', company: '株式会社D', owner_id: ME })
+    expect(last).toHaveValue('')
+    expect(comp).toHaveValue('')
+    await waitFor(() => expect(lastInspector()).not.toBeNull())
+  })
+
+  it('姓の欄の Enter でも作れる', async () => {
+    setup()
+    const { last } = fill('山本', '株式会社D')
+    await act(async () => {
+      fireEvent.keyDown(last, { key: 'Enter' })
+    })
+    expect(createLead).toHaveBeenCalledTimes(1)
+  })
+
+  it('どちらかが空なら作らず、足りない欄へ進める', () => {
+    setup()
+    const { last, comp } = fill('山本', '')
+    fireEvent.keyDown(last, { key: 'Enter' })
+    expect(createLead).not.toHaveBeenCalled()
+    expect(comp).toHaveFocus()
+    fireEvent.change(last, { target: { value: '' } })
+    fireEvent.change(comp, { target: { value: '株式会社D' } })
+    fireEvent.keyDown(comp, { key: 'Enter' })
+    expect(createLead).not.toHaveBeenCalled()
+    expect(last).toHaveFocus()
+  })
+
+  it('日本語の変換を確定する Enter では作らない', () => {
+    setup()
+    const { last } = fill('やまもと', '株式会社D')
+    fireEvent.keyDown(last, { key: 'Enter', isComposing: true })
+    expect(createLead).not.toHaveBeenCalled()
+  })
+
+  it('作成に失敗したら、入力した姓と会社名を戻す', async () => {
+    createLead.mockRejectedValueOnce(new Error('boom'))
+    setup()
+    const { last, comp } = fill('失敗', '株式会社X')
+    await act(async () => {
+      fireEvent.keyDown(comp, { key: 'Enter' })
+    })
+    await waitFor(() => expect(last).toHaveValue('失敗'))
+    expect(comp).toHaveValue('株式会社X')
+  })
+})
+
+describe('LeadsClient — 見るだけの人', () => {
+  it('作成欄を出さない。案内も出さない', () => {
+    const { unmount } = setup({ canWrite: false })
+    expect(screen.queryByRole('textbox', { name: '姓を入力' })).toBeNull()
+    expect(screen.getByTestId('crm-lead-row-l1')).toBeInTheDocument()
+    unmount()
+    setup({ canWrite: false, leads: [] })
+    expect(screen.queryByText(/上の欄に姓と会社名/)).toBeNull()
+  })
+
+  it('行を押すと Inspector に出るが、入力欄・取引の開始は無い', () => {
+    setup({ canWrite: false })
+    fireEvent.click(screen.getByTestId('crm-lead-row-l1'))
+    render(<>{lastInspector()}</>)
+    expect(screen.getByTestId('crm-lead-inspector')).toBeInTheDocument()
+    expect(screen.queryByRole('textbox')).toBeNull()
+    expect(screen.queryByRole('button', { name: '取引を開始' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '削除' })).toBeNull()
+  })
+})
+
+describe('LeadsClient — Inspector', () => {
+  it('行を押すと、右の Inspector にそのリードが出る', () => {
+    setup()
+    expect(lastInspector()).toBeNull()
+    fireEvent.click(screen.getByTestId('crm-lead-row-l2'))
+    render(<>{lastInspector()}</>)
+    expect(screen.getByLabelText('姓')).toHaveValue('佐藤 花子')
+  })
+
+  it('Inspector で直すと updateLead を呼ぶ', () => {
+    setup()
+    fireEvent.click(screen.getByTestId('crm-lead-row-l2'))
+    render(<>{lastInspector()}</>)
+    const title = screen.getByLabelText('役職')
+    fireEvent.change(title, { target: { value: '課長' } })
+    fireEvent.blur(title)
+    expect(updateLead).toHaveBeenCalledWith('l2', { title: '課長' })
+  })
+
+  it('取引を開始すると convertLead を呼ぶ', async () => {
+    setup()
+    fireEvent.click(screen.getByTestId('crm-lead-row-l1'))
+    render(<>{lastInspector()}</>)
+    fireEvent.click(screen.getByRole('button', { name: '取引を開始' }))
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole('region', { name: '取引の開始' })).getByRole('button', { name: '取引を開始' }))
+    })
+    expect(convertLead).toHaveBeenCalledWith(
+      'l1',
+      expect.objectContaining({ accountId: null, accountName: '株式会社アルファ', createOpportunity: true, ownerId: 'u-yamada' })
+    )
+  })
+
+  it('取引の開始に失敗したら、原因ごとの文言で知らせ、パネルは閉じない', async () => {
+    const { toast } = await import('sonner')
+    convertLead.mockRejectedValueOnce(Object.assign(new Error('x'), { code: '42501' }))
+    setup()
+    fireEvent.click(screen.getByTestId('crm-lead-row-l1'))
+    render(<>{lastInspector()}</>)
+    fireEvent.click(screen.getByRole('button', { name: '取引を開始' }))
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole('region', { name: '取引の開始' })).getByRole('button', { name: '取引を開始' }))
+    })
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('権限'))
+    expect(screen.getByRole('region', { name: '取引の開始' })).toBeInTheDocument()
+  })
+
+  it('消せるのは管理者だけ。消したら Inspector を閉じる', async () => {
+    const first = setup({ canManage: false })
+    fireEvent.click(screen.getByTestId('crm-lead-row-l2'))
+    const view = render(<>{lastInspector()}</>)
+    expect(screen.queryByRole('button', { name: '削除' })).toBeNull()
+    view.unmount()
+    first.unmount()
+
+    setup({ canManage: true })
+    fireEvent.click(screen.getByTestId('crm-lead-row-l2'))
+    render(<>{lastInspector()}</>)
+    fireEvent.click(screen.getByRole('button', { name: '削除' }))
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '削除する' }))
+    })
+    expect(deleteLead).toHaveBeenCalledWith('l2')
+    await waitFor(() => expect(lastInspector()).toBeNull())
+  })
+
+  it('閉じるを押すと Inspector を閉じる。画面を離れると空にする', () => {
+    const { unmount } = setup()
+    fireEvent.click(screen.getByTestId('crm-lead-row-l2'))
+    render(<>{lastInspector()}</>)
+    fireEvent.click(screen.getByRole('button', { name: '閉じる' }))
+    expect(lastInspector()).toBeNull()
+    unmount()
+    expect(lastInspector()).toBeNull()
+  })
+
+  it('URL の ?lead= で開いた行を Inspector に出す', () => {
+    searchParamsRef.current = new URLSearchParams('lead=l1')
+    setup()
+    render(<>{lastInspector()}</>)
+    expect(screen.getByLabelText('姓')).toHaveValue('鈴木 一郎')
+  })
+
+  it('リードのパネルは活動を使わないので、活動（最大 10,000 件）を読まない', () => {
+    searchParamsRef.current = new URLSearchParams('lead=l1')
+    setup()
+    render(<>{lastInspector()}</>)
+    expect(mockActivities).toHaveBeenCalled()
+    for (const call of mockActivities.mock.calls) {
+      expect(call[0]).toMatchObject({ enabled: false })
+    }
+  })
+
+  it('取引開始済みのリードを開くと、読むだけで、取引先を開ける', () => {
+    searchParamsRef.current = new URLSearchParams('lead=l9&converted=1')
+    setup()
+    render(<>{lastInspector()}</>)
+    expect(screen.queryByLabelText('役職')).toBeNull()
+    expect(screen.getByRole('button', { name: '取引先を開く' })).toBeInTheDocument()
+  })
+})

@@ -546,8 +546,9 @@ select test.check('col_update_updated_by_denied', test.as('authenticated', :'wr'
   'update public.crm_activities set updated_by = %L where id = %L', :'own', :'T1')), 'error:42501');
 select test.check('col_update_id_denied', test.as('authenticated', :'wr', format(
   'update public.crm_activities set id = gen_random_uuid() where id = %L', :'T1')), 'error:42501');
+-- PR5（crm_leads）を流したあとは who_lead_id の列の grant があるので、無いリードは外部キーで断る
 select test.check('col_who_lead_denied', test.as('authenticated', :'wr', format(
-  'update public.crm_activities set who_lead_id = gen_random_uuid() where id = %L', :'T1')), 'error:42501');
+  'update public.crm_activities set who_lead_id = gen_random_uuid() where id = %L', :'T1')), 'error:23503');
 select test.check('col_insert_custom_fields', test.as('authenticated', :'wr', format(
   'insert into public.crm_activities (space_id, org_id, sobject, subject, status, custom_fields) values (%L, %L, %L, %L, %L, %L)', :'S1', :'O1', 'Task', 'カスタム', '未着手', '{"Foo__c": 1}')), 'rows:1');
 select test.check('change_log_written', test.pg(format(
@@ -721,7 +722,7 @@ select test.check('fp_authenticated_crm_functions', (
   select coalesce(string_agg(p.proname, ',' order by p.proname), '') from pg_proc p
    where p.pronamespace = 'public'::regnamespace and p.proname like '%crm%'
      and p.proname not like 'app\_can\_%'
-     and has_function_privilege('authenticated', p.oid, 'execute')), 'rpc_crm_enable_space');
+     and has_function_privilege('authenticated', p.oid, 'execute')), 'rpc_crm_enable_space,rpc_crm_lead_convert');
 select test.check('fp_derive_definer', (select format('definer=%s lang=%s config=%s', p.prosecdef, l.lanname, array_to_string(p.proconfig, ';'))
   from pg_proc p join pg_language l on l.oid = p.prolang
   where p.oid = to_regprocedure('public.crm_activities_derive()')), 'definer=t lang=plpgsql config=search_path=public');
@@ -745,7 +746,9 @@ select test.check('tp_insert_status',       test.col_priv('authenticated', 'publ
 select test.check('tp_insert_activity_date',test.col_priv('authenticated', 'public.crm_activities', 'activity_date', 'insert'), 'true');
 select test.check('tp_insert_what_opportunity_id', test.col_priv('authenticated', 'public.crm_activities', 'what_opportunity_id', 'insert'), 'true');
 select test.check('tp_insert_start_at',     test.col_priv('authenticated', 'public.crm_activities', 'start_at', 'insert'), 'true');
-select test.check('tp_insert_who_lead_id',  test.col_priv('authenticated', 'public.crm_activities', 'who_lead_id', 'insert'), 'false');
+-- who_lead_id の列の grant は PR5（*_crm_leads.sql）で付く。このハーネスは最後に PR4 の migration を流し直し（revoke all → 付け直し）、
+-- PR5 の grant が外れた形で確かめるので false のまま。PR5 を流した直後の true は crm_leads_assert.sql が確かめる
+select test.check('tp_insert_who_lead_id',  test.col_priv('authenticated', 'public.crm_activities', 'who_lead_id', 'insert'), 'true');  -- PR5 で付く
 select test.check('tp_insert_is_closed',    test.col_priv('authenticated', 'public.crm_activities', 'is_closed', 'insert'), 'false');
 select test.check('tp_insert_account_id',   test.col_priv('authenticated', 'public.crm_activities', 'account_id', 'insert'), 'false');
 select test.check('tp_insert_completed_at', test.col_priv('authenticated', 'public.crm_activities', 'completed_at', 'insert'), 'false');
@@ -755,7 +758,7 @@ select test.check('tp_update_subject',      test.col_priv('authenticated', 'publ
 select test.check('tp_update_status',       test.col_priv('authenticated', 'public.crm_activities', 'status', 'update'), 'true');
 select test.check('tp_update_owner_id',     test.col_priv('authenticated', 'public.crm_activities', 'owner_id', 'update'), 'true');
 select test.check('tp_update_activity_date',test.col_priv('authenticated', 'public.crm_activities', 'activity_date', 'update'), 'true');
-select test.check('tp_update_who_lead_id',  test.col_priv('authenticated', 'public.crm_activities', 'who_lead_id', 'update'), 'false');
+select test.check('tp_update_who_lead_id',  test.col_priv('authenticated', 'public.crm_activities', 'who_lead_id', 'update'), 'true');  -- PR5 で付く
 select test.check('tp_update_is_closed',    test.col_priv('authenticated', 'public.crm_activities', 'is_closed', 'update'), 'false');
 select test.check('tp_update_account_id',   test.col_priv('authenticated', 'public.crm_activities', 'account_id', 'update'), 'false');
 select test.check('tp_update_completed_at', test.col_priv('authenticated', 'public.crm_activities', 'completed_at', 'update'), 'false');
@@ -777,7 +780,7 @@ select test.check('tp_ts_service_role_writes', test.tbl_priv('service_role', 'pu
 select test.check('cat_crm_tables', (
   select coalesce(string_agg(relname, ',' order by relname), '') from pg_class
    where relnamespace = 'public'::regnamespace and relkind in ('r', 'p') and relname like 'crm\_%'),
-  'crm_accounts,crm_activities,crm_contacts,crm_opportunities,crm_opportunity_stages,crm_space_access,crm_task_statuses');
+  'crm_accounts,crm_activities,crm_contacts,crm_lead_statuses,crm_leads,crm_opportunities,crm_opportunity_stages,crm_space_access,crm_task_statuses');
 select test.check('cat_act_policies', (select coalesce(string_agg(policyname || '/' || permissive, ',' order by policyname), '')
   from pg_policies where tablename = 'crm_activities'),
   'crm_activities_delete/PERMISSIVE,crm_activities_insert/PERMISSIVE,crm_activities_select/PERMISSIVE,crm_activities_update/PERMISSIVE,mfa_required_when_enrolled/RESTRICTIVE');
@@ -796,7 +799,7 @@ select test.check('cat_ts_delete_policy_manage', (select (pg_get_expr(polqual, p
 -- トリガー
 select test.check('cat_act_triggers', (select coalesce(string_agg(tgname, ',' order by tgname), '') from pg_trigger
   where tgrelid = to_regclass('public.crm_activities') and not tgisinternal),
-  'change_log_capture,crm_activities_derive,crm_touch');
+  'change_log_capture,crm_activities_derive,crm_activities_lead_open,crm_touch');  -- lead_open は PR5
 select test.check('cat_opp_triggers', (select coalesce(string_agg(tgname, ',' order by tgname), '') from pg_trigger
   where tgrelid = to_regclass('public.crm_opportunities') and not tgisinternal),
   'change_log_capture,crm_activities_follow_account,crm_opportunities_sync_stage,crm_touch');

@@ -5,6 +5,7 @@ import { toast } from 'sonner'
 import { useInspector } from '@/components/layout/AppShell'
 import { AccountInspector } from '@/components/crm/AccountInspector'
 import { ContactInspector } from '@/components/crm/ContactInspector'
+import { LeadInspector } from '@/components/crm/LeadInspector'
 import { OpportunityInspector } from '@/components/crm/OpportunityInspector'
 import { ActivityInspector, type ActivityRelated } from '@/components/crm/ActivityInspector'
 import type { ActivitySectionData } from '@/components/crm/ActivitySection'
@@ -14,13 +15,16 @@ import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
 import { useCrmActivities } from '@/lib/hooks/useCrmActivities'
 import { useCrmTaskStatuses } from '@/lib/hooks/useCrmTaskStatuses'
 import { useCrmContacts } from '@/lib/hooks/useCrmContacts'
+import { useCrmLeads } from '@/lib/hooks/useCrmLeads'
+import { useCrmLeadStatuses } from '@/lib/hooks/useCrmLeadStatuses'
+import { convertErrorMessage } from '@/lib/crm/leadFields'
 import { useCrmOpportunities } from '@/lib/hooks/useCrmOpportunities'
 import { useCrmOpportunityStages } from '@/lib/hooks/useCrmOpportunityStages'
 import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
-import type { CrmActivityUpdate, CrmAccountUpdate, CrmContactUpdate, CrmOpportunityUpdate } from '@/types/database'
+import type { CrmActivityUpdate, CrmAccountUpdate, CrmContactUpdate, CrmLeadUpdate, CrmOpportunityUpdate } from '@/types/database'
 
 export interface CrmRecordRef {
-  kind: 'account' | 'contact' | 'opportunity' | 'activity'
+  kind: 'account' | 'contact' | 'opportunity' | 'activity' | 'lead'
   id: string
 }
 
@@ -50,6 +54,8 @@ interface Params {
   selection: CrmRecordRef | null
   /** Inspector を閉じる（一覧の選択を外す） */
   onClose: () => void
+  /** リードの画面で「取引開始済みも」を付けているとき true（取引開始済みのリードも読んで、Inspector で開けるようにする） */
+  includeConvertedLeads?: boolean
 }
 
 /**
@@ -60,7 +66,7 @@ interface Params {
  *   何も選んでいない間は責任者・商談・活動を読まない（取引先ページを開いただけで全件を取りに行かない）
  * - 画面を離れるときは Inspector を空にする
  */
-export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onClose: onCloseProp }: Params) {
+export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onClose: onCloseProp, includeConvertedLeads = false }: Params) {
   const { setInspector } = useInspector()
 
   // 呼び出し側が毎回新しい値を渡しても、Inspector を作り直さないよう、中身が同じなら同じ参照にする
@@ -88,7 +94,10 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
   // 責任者のパネルで商談の全件を、商談のパネルで責任者の全件を取りに行かない
   const shownKinds = new Set<CrmRecordRef['kind']>([...(current ? [current.kind] : []), ...trail.map((r) => r.kind)])
   // 活動のパネルは関連先（商談・取引先・責任者）の名前を出すので、その全件も読む
-  const needActivities = shownKinds.size > 0
+  // リードのパネルは活動を使わない（活動の欄を付けるときに lead を足す）
+  const needActivities =
+    shownKinds.has('account') || shownKinds.has('contact') || shownKinds.has('opportunity') || shownKinds.has('activity')
+  const needLeads = shownKinds.has('lead')
   const needContacts = shownKinds.has('account') || shownKinds.has('contact') || shownKinds.has('activity')
   const needOpportunities = shownKinds.has('account') || shownKinds.has('opportunity') || shownKinds.has('activity')
   const { accounts, updateAccount, archiveAccount, deleteAccount } = useCrmAccounts({ spaceId, orgId, meId })
@@ -101,6 +110,15 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
   })
   // 商談の更新（フェーズを変えたときの確度）は、フェーズ一覧を手元のキャッシュから読む。先に読み込んでおく
   const { stages } = useCrmOpportunityStages({ spaceId, enabled: needOpportunities })
+  // リードのパネルを出すときだけ、リードとリード状況を読む（一覧が読んでいれば同じキャッシュで、取り直さない）
+  const { leads, convertedLeads, updateLead, deleteLead, convertLead } = useCrmLeads({
+    spaceId,
+    orgId,
+    meId,
+    enabled: needLeads,
+    includeConverted: includeConvertedLeads,
+  })
+  const { statuses: leadStatuses } = useCrmLeadStatuses({ spaceId, enabled: needLeads })
   const stageLabels = useMemo(() => new Map(stages.map((s) => [s.api_name, s.label])), [stages])
   // 活動のパネルを出すときは、未完了の一覧も読む（全件は作った新しい順 10,000 件までなので、古い未完了の ToDo を開けるように。
   // ToDo タブが読んでいれば同じキャッシュで、取り直さない）
@@ -165,7 +183,9 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
           ? contacts.find((c) => c.id === ref.id)?.name
           : ref.kind === 'activity'
             ? (activities.find((a) => a.id === ref.id) ?? openActivities.find((a) => a.id === ref.id))?.subject
-            : opportunities.find((o) => o.id === ref.id)?.name) ?? ''
+            : ref.kind === 'lead'
+              ? (leads.find((l) => l.id === ref.id) ?? convertedLeads.find((l) => l.id === ref.id))?.name
+              : opportunities.find((o) => o.id === ref.id)?.name) ?? ''
     const backProp = backTarget ? { label: nameOf(backTarget), onBack: back } : undefined
     // 「活動」の節: 関連先の活動を手元の全件から絞り、「＋」で作った ToDo はそのまま開く
     const activitySectionFor = (
@@ -343,6 +363,58 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
       return
     }
 
+    if (current.kind === 'lead') {
+      const lead = leads.find((l) => l.id === current.id) ?? convertedLeads.find((l) => l.id === current.id)
+      if (!lead) {
+        setInspector(null)
+        return
+      }
+      const id = lead.id
+      setInspector(
+        <LeadInspector
+          key={`lead:${id}`}
+          lead={lead}
+          statuses={leadStatuses}
+          accounts={accounts}
+          owners={owners}
+          meId={meId}
+          canEdit={canWrite}
+          canDelete={canWrite && canManage}
+          back={backProp}
+          onOpenAccount={(accountId) => go({ kind: 'account', id: accountId })}
+          onOpenContact={(contactId) => go({ kind: 'contact', id: contactId })}
+          onOpenOpportunity={(opportunityId) => go({ kind: 'opportunity', id: opportunityId })}
+          onUpdate={async (patch: CrmLeadUpdate) => {
+            try {
+              await updateLead(id, patch)
+            } catch (err) {
+              toast.error(errorText(err, '保存できませんでした'))
+            }
+          }}
+          onConvert={async (input) => {
+            try {
+              await convertLead(id, input)
+              toast.success('取引を開始しました')
+              return true
+            } catch (err) {
+              toast.error(convertErrorMessage(err))
+              return false
+            }
+          }}
+          onDelete={async () => {
+            try {
+              await deleteLead(id)
+              afterDelete()
+            } catch (err) {
+              toast.error(errorText(err, '削除できませんでした'))
+            }
+          }}
+          onClose={close}
+        />
+      )
+      return
+    }
+
     const contact = contacts.find((c) => c.id === current.id)
     if (!contact) {
       setInspector(null)
@@ -385,6 +457,9 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     accounts,
     contacts,
     opportunities,
+    leads,
+    convertedLeads,
+    leadStatuses,
     activities,
     openActivities,
     taskStatuses,
@@ -406,6 +481,9 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     deleteActivity,
     updateOpportunity,
     deleteOpportunity,
+    updateLead,
+    deleteLead,
+    convertLead,
     updateAccount,
     archiveAccount,
     deleteAccount,
