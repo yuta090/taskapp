@@ -1591,6 +1591,127 @@ export interface Database {
           owner_id?: string | null
         }
       }
+      crm_opportunity_stages: {
+        Row: {
+          id: string
+          space_id: string
+          org_id: string
+          created_by: string | null
+          updated_by: string | null
+          created_at: string
+          updated_at: string
+          /** 商談の stage_name が指す値（日本語。判定には使わず、下の属性で判定する） */
+          api_name: string
+          /** 表示名。画面には必ずこちらを出す */
+          label: string
+          sort_order: number
+          is_active: boolean
+          is_closed: boolean
+          is_won: boolean
+          /** 受注後の手続き中（未完了のまま売上は立っている） */
+          is_post_win: boolean
+          /** 新規の商談の既定のフェーズ（space に 1 つ） */
+          is_default: boolean
+          default_probability: number
+          forecast_category: string
+        }
+        // クライアントは読むだけ（設定画面は PR13）。書けるのは service_role だけ
+        Insert: {
+          id?: string
+          space_id: string
+          org_id: string
+          api_name: string
+          label: string
+          sort_order: number
+          is_active?: boolean
+          is_closed?: boolean
+          is_won?: boolean
+          is_post_win?: boolean
+          is_default?: boolean
+          default_probability: number
+          forecast_category?: string
+        }
+        Update: {
+          api_name?: string
+          label?: string
+          sort_order?: number
+          is_active?: boolean
+          is_closed?: boolean
+          is_won?: boolean
+          is_post_win?: boolean
+          is_default?: boolean
+          default_probability?: number
+          forecast_category?: string
+        }
+      }
+      crm_opportunities: {
+        Row: {
+          id: string
+          space_id: string
+          org_id: string
+          sf_id: string | null
+          custom_fields: Json
+          created_by: string | null
+          updated_by: string | null
+          created_at: string
+          updated_at: string
+          /** 取引先（同じ space の crm_accounts の id）。商談のある取引先は消せない */
+          account_id: string | null
+          name: string
+          /** フェーズ（crm_opportunity_stages の api_name） */
+          stage_name: string
+          amount: number | null
+          /** 完了予定日（YYYY-MM-DD） */
+          close_date: string
+          probability: number | null
+          forecast_category: string | null
+          /** フェーズから DB のトリガーが写す（書けない） */
+          is_closed: boolean
+          /** 同上 */
+          is_won: boolean
+          type: string | null
+          lead_source: string | null
+          next_step: string | null
+          description: string
+          owner_id: string | null
+        }
+        // クライアントが書けない列: created_by / updated_by / created_at / updated_at / is_closed / is_won（DB が入れる）
+        Insert: {
+          id?: string
+          space_id: string
+          org_id: string
+          sf_id?: string | null
+          custom_fields?: Json
+          account_id?: string | null
+          name: string
+          stage_name?: string
+          amount?: number | null
+          close_date?: string
+          probability?: number | null
+          forecast_category?: string | null
+          type?: string | null
+          lead_source?: string | null
+          next_step?: string | null
+          description?: string
+          owner_id?: string | null
+        }
+        Update: {
+          sf_id?: string | null
+          custom_fields?: Json
+          account_id?: string | null
+          name?: string
+          stage_name?: string
+          amount?: number | null
+          close_date?: string
+          probability?: number | null
+          forecast_category?: string | null
+          type?: string | null
+          lead_source?: string | null
+          next_step?: string | null
+          description?: string
+          owner_id?: string | null
+        }
+      }
     }
     Functions: {
       rpc_pass_ball: {
@@ -1769,6 +1890,10 @@ export type CrmAccountUpdate = Tables['crm_accounts']['Update']
 export type CrmContact = Tables['crm_contacts']['Row']
 export type CrmContactInsert = Tables['crm_contacts']['Insert']
 export type CrmContactUpdate = Tables['crm_contacts']['Update']
+export type CrmOpportunityStage = Tables['crm_opportunity_stages']['Row']
+export type CrmOpportunity = Tables['crm_opportunities']['Row']
+export type CrmOpportunityInsert = Tables['crm_opportunities']['Insert']
+export type CrmOpportunityUpdate = Tables['crm_opportunities']['Update']
 export type SpaceGroup = Tables['space_groups']['Row']
 export type SpaceGroupInsert = Tables['space_groups']['Insert']
 export type SpaceGroupUpdate = Tables['space_groups']['Update']
