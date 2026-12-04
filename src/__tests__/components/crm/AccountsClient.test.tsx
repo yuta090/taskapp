@@ -1,6 +1,7 @@
 import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, within, waitFor, act } from '@testing-library/react'
+import { toast } from 'sonner'
 import { AccountsClient } from '@/app/(internal)/[orgId]/project/[spaceId]/crm/accounts/AccountsClient'
 import type { CrmAccount } from '@/types/database'
 
@@ -35,6 +36,22 @@ vi.mock('@/lib/hooks/useCrmAccess', () => ({
 }))
 vi.mock('@/lib/hooks/useCrmAccounts', () => ({ useCrmAccounts: (...a: unknown[]) => mockAccounts(...a) }))
 vi.mock('@/lib/hooks/useCrmContacts', () => ({ useCrmContacts: (...a: unknown[]) => mockContacts(...a) }))
+// 商談（Inspector が取引先の「商談」の節に使う。この画面の対象ではないので空で足りる）
+vi.mock('@/lib/hooks/useCrmOpportunities', () => ({
+  useCrmOpportunities: () => ({
+    opportunities: [],
+    isPending: false,
+    isLoadingError: false,
+    error: null,
+    truncated: false,
+    createOpportunity: vi.fn(),
+    updateOpportunity: vi.fn(),
+    deleteOpportunity: vi.fn(),
+  }),
+}))
+vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({
+  useCrmOpportunityStages: () => ({ stages: [], activeStages: [], isPending: false, isLoadingError: false, error: null }),
+}))
 vi.mock('@/lib/hooks/useSpaceMembers', () => ({ useSpaceMembers: (...a: unknown[]) => mockMembers(...a) }))
 vi.mock('@/components/layout/AppShell', () => ({ useInspector: () => ({ setInspector }) }))
 vi.mock('next/navigation', () => ({ useSearchParams: () => new URLSearchParams() }))
@@ -334,6 +351,20 @@ describe('AccountsClient — Inspector', () => {
     })
     expect(deleteAccount).toHaveBeenCalledWith('a2')
     await waitFor(() => expect(lastInspector()).toBeNull())
+  })
+
+  it('商談がある取引先を消そうとして DB に断られたら（外部キー違反）、理由が分かる言葉で伝え、Inspector は開いたまま', async () => {
+    // 手元の商談の読み込みが間に合わず、画面側の「削除できません」を通り抜けた場合
+    deleteAccount.mockRejectedValueOnce(Object.assign(new Error('violates foreign key constraint'), { code: '23503' }))
+    setup({ canManage: true })
+    fireEvent.click(screen.getByTestId('crm-account-row-a2'))
+    render(<>{lastInspector()}</>)
+    fireEvent.click(screen.getByRole('button', { name: '削除' }))
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '削除する' }))
+    })
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('商談がある取引先は削除できません'))
+    expect(lastInspector()).not.toBeNull()
   })
 
   it('編集できても付けられない人には、削除が出ない', () => {

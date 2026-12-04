@@ -19,7 +19,7 @@ interface CrmShellProps {
 // （後の PR で true にするだけで、並びは変わらない）
 const TABS = [
   { key: 'todos', label: 'ToDo', implemented: false },
-  { key: 'opportunities', label: '商談', implemented: false },
+  { key: 'opportunities', label: '商談', implemented: true },
   { key: 'leads', label: 'リード', implemented: false },
   { key: 'accounts', label: '取引先', implemented: true },
   { key: 'contacts', label: '責任者', implemented: true },

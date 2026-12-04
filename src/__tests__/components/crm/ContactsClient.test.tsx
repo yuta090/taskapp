@@ -40,6 +40,22 @@ vi.mock('@/lib/hooks/useCrmContacts', () => ({
   useCrmContacts: (...a: unknown[]) => mockContacts(...a),
   CRM_CONTACTS_MAX_ROWS: 10000,
 }))
+// 商談（Inspector が取引先の「商談」の節に使う。この画面の対象ではないので空で足りる）
+vi.mock('@/lib/hooks/useCrmOpportunities', () => ({
+  useCrmOpportunities: () => ({
+    opportunities: [],
+    isPending: false,
+    isLoadingError: false,
+    error: null,
+    truncated: false,
+    createOpportunity: vi.fn(),
+    updateOpportunity: vi.fn(),
+    deleteOpportunity: vi.fn(),
+  }),
+}))
+vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({
+  useCrmOpportunityStages: () => ({ stages: [], activeStages: [], isPending: false, isLoadingError: false, error: null }),
+}))
 vi.mock('@/lib/hooks/useSpaceMembers', () => ({ useSpaceMembers: (...a: unknown[]) => mockMembers(...a) }))
 vi.mock('@/components/layout/AppShell', () => ({ useInspector: () => ({ setInspector }) }))
 vi.mock('next/navigation', () => ({ useSearchParams: () => searchParamsRef.current }))

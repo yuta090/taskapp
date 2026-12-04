@@ -3,7 +3,7 @@
 import { useState } from 'react'
 
 export const INPUT_CLASS =
-  'w-full h-8 px-2 text-[13px] text-gray-900 bg-surface border border-gray-200 rounded-md hover:border-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500'
+  'w-full h-8 px-2 text-sm text-gray-900 bg-surface border border-gray-200 rounded-md hover:border-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500'
 export const LABEL_CLASS = 'block text-2xs font-medium text-gray-500 mb-1'
 
 /** 編集できる人には入力欄、見るだけの人には文字で値を見せる 1 項目 */
@@ -41,7 +41,7 @@ export function Field({
     return (
       <div>
         <span className={LABEL_CLASS}>{label}</span>
-        <p className="text-[13px] text-gray-900 whitespace-pre-wrap break-words min-h-5">
+        <p className="text-sm text-gray-900 whitespace-pre-wrap break-words min-h-5">
           {value !== '' ? value : <span className="text-gray-400">未入力</span>}
         </p>
       </div>
@@ -81,7 +81,7 @@ export function Field({
             rows={4}
             onChange={(e) => setDraft(e.target.value)}
             onBlur={commit}
-            className="mt-1 w-full px-2 py-1.5 text-[13px] text-gray-900 bg-surface border border-gray-200 rounded-md hover:border-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500 font-normal"
+            className="mt-1 w-full px-2 py-1.5 text-sm text-gray-900 bg-surface border border-gray-200 rounded-md hover:border-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500 font-normal"
           />
         ) : (
           <input

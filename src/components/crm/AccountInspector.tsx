@@ -3,7 +3,8 @@
 import { useState } from 'react'
 import { Plus, X as XIcon } from '@phosphor-icons/react'
 import { Field, INPUT_CLASS, LABEL_CLASS } from '@/components/crm/InspectorField'
-import type { CrmAccount, CrmAccountUpdate, CrmContact } from '@/types/database'
+import { formatAmountYen } from '@/lib/crm/opportunityFields'
+import type { CrmAccount, CrmAccountUpdate, CrmContact, CrmOpportunity } from '@/types/database'
 
 export interface AccountOwnerOption {
   id: string
@@ -28,11 +29,21 @@ interface AccountInspectorProps {
   onOpenContact?: (contactId: string) => void
   /** 「＋」で姓を入れて作る。作る責任者は、この取引先の責任者になる */
   onCreateContact?: (lastName: string) => Promise<void> | void
-  /** 別の画面（責任者の Inspector）から開いたときの戻り先 */
+  /** この取引先の商談（手元の全件から、呼び出し側が絞って渡す。取引先ごとに取りに行かない） */
+  opportunities?: readonly CrmOpportunity[]
+  /** フェーズの api_name → 表示名（商談の行に出す）。無ければ api_name のまま出す */
+  stageLabels?: ReadonlyMap<string, string>
+  /** 商談の行を押したとき */
+  onOpenOpportunity?: (opportunityId: string) => void
+  /** 「＋」で商談名を入れて作る。作る商談は、この取引先の商談になる */
+  onCreateOpportunity?: (name: string) => Promise<void> | void
+  /** 別の画面（責任者・商談の Inspector）から開いたときの戻り先 */
   back?: { label: string; onBack: () => void }
 }
 
 const NO_CONTACTS: readonly CrmContact[] = []
+const NO_OPPORTUNITIES: readonly CrmOpportunity[] = []
+const NO_STAGE_LABELS: ReadonlyMap<string, string> = new Map()
 
 const CORPORATE_NUMBER_PATTERN = /^[0-9]{13}$/
 
@@ -52,7 +63,7 @@ type TextField =
 
 /**
  * 取引先の Inspector（右の 400px）。基本情報をその場で直す（保存ボタンは無く、外れたら保存）。
- * 関連（責任者・商談・ToDo）は後の PR で足す。
+ * 関連は責任者・商談の節（ToDo は後の PR で足す）。
  * 取引先が切り替わったときの入力・削除確認の状態は、呼び出し側が key={account.id} で作り直して捨てる。
  */
 export function AccountInspector({
@@ -67,11 +78,17 @@ export function AccountInspector({
   contacts = NO_CONTACTS,
   onOpenContact,
   onCreateContact,
+  opportunities = NO_OPPORTUNITIES,
+  stageLabels = NO_STAGE_LABELS,
+  onOpenOpportunity,
+  onCreateOpportunity,
   back,
 }: AccountInspectorProps) {
   const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [addingContact, setAddingContact] = useState(false)
   const [contactDraft, setContactDraft] = useState('')
+  const [addingOpportunity, setAddingOpportunity] = useState(false)
+  const [opportunityDraft, setOpportunityDraft] = useState('')
 
   const submitContact = () => {
     const lastName = contactDraft.trim()
@@ -79,6 +96,14 @@ export function AccountInspector({
     setContactDraft('')
     setAddingContact(false)
     void onCreateContact(lastName)
+  }
+
+  const submitOpportunity = () => {
+    const name = opportunityDraft.trim()
+    if (name === '' || !onCreateOpportunity) return
+    setOpportunityDraft('')
+    setAddingOpportunity(false)
+    void onCreateOpportunity(name)
   }
 
   const text = (field: TextField, label: string, opts: { required?: boolean; multiline?: boolean; validate?: (v: string) => string | null } = {}) => (
@@ -161,7 +186,7 @@ export function AccountInspector({
           ) : (
             <div>
               <span className={LABEL_CLASS}>担当</span>
-              <p className="text-[13px] text-gray-900 min-h-5">
+              <p className="text-sm text-gray-900 min-h-5">
                 {ownerName !== '' ? ownerName : <span className="text-gray-400">未設定</span>}
               </p>
             </div>
@@ -232,10 +257,72 @@ export function AccountInspector({
                   <button
                     type="button"
                     onClick={() => onOpenContact?.(c.id)}
-                    className="w-full flex items-center gap-3 px-2 py-1.5 rounded-md text-left text-[13px] hover:bg-gray-50 transition-colors"
+                    className="w-full flex items-center gap-3 px-2 py-1.5 rounded-md text-left text-sm hover:bg-gray-50 transition-colors"
                   >
                     <span className="text-gray-900 truncate">{c.name}</span>
                     <span className="ml-auto text-xs text-gray-500 truncate flex-shrink-0 max-w-[40%]">{c.title ?? ''}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        <section aria-label="商談" className="space-y-2">
+          <div className="flex items-center gap-2">
+            <h3 className="text-xs font-semibold text-gray-700">{`商談 (${opportunities.length})`}</h3>
+            {canEdit && onCreateOpportunity && (
+              <button
+                type="button"
+                aria-label="商談を追加"
+                onClick={() => setAddingOpportunity(true)}
+                className="ml-auto p-1 rounded text-gray-500 hover:text-gray-900 hover:bg-gray-100 transition-colors"
+              >
+                <Plus />
+              </button>
+            )}
+          </div>
+          {addingOpportunity && (
+            <input
+              type="text"
+              autoFocus
+              aria-label="商談名"
+              placeholder="商談名を入力して Enter"
+              value={opportunityDraft}
+              onChange={(e) => setOpportunityDraft(e.target.value)}
+              onKeyDown={(e) => {
+                // 日本語の変換を確定する Enter では作らない
+                if (e.nativeEvent.isComposing) return
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  submitOpportunity()
+                } else if (e.key === 'Escape') {
+                  e.preventDefault()
+                  setAddingOpportunity(false)
+                  setOpportunityDraft('')
+                }
+              }}
+              className={`${INPUT_CLASS} border-dashed`}
+            />
+          )}
+          {opportunities.length === 0 ? (
+            <p className="text-xs text-gray-400">商談はまだありません</p>
+          ) : (
+            <ul className="-mx-2">
+              {opportunities.map((o) => (
+                <li key={o.id}>
+                  <button
+                    type="button"
+                    onClick={() => onOpenOpportunity?.(o.id)}
+                    className="w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-left text-sm hover:bg-gray-50 transition-colors"
+                  >
+                    <span className="text-gray-900 truncate min-w-0">{o.name}</span>
+                    <span className="ml-auto flex-shrink-0 text-2xs text-gray-600 border border-gray-200 rounded px-1.5 py-0.5 whitespace-nowrap">
+                      {stageLabels.get(o.stage_name) ?? o.stage_name}
+                    </span>
+                    <span className="flex-shrink-0 w-24 text-right text-xs text-gray-500 tabular-nums truncate">
+                      {formatAmountYen(o.amount)}
+                    </span>
                   </button>
                 </li>
               ))}
@@ -265,17 +352,25 @@ export function AccountInspector({
             </div>
             {canDelete && confirmingDelete && (
               <div className="rounded-md border border-red-100 bg-red-50 px-3 py-2">
-                <p className="text-xs text-gray-700">
-                  この取引先を削除します。{contacts.length > 0 && `責任者 ${contacts.length} 人も一緒に消えます。`}元に戻せません。使わなくなっただけなら、アーカイブにしてください。
-                </p>
+                {opportunities.length > 0 ? (
+                  <p className="text-xs text-gray-700">
+                    商談が {opportunities.length} 件あるため削除できません。先に商談を消すか、別の取引先へ付け替えてください。使わなくなっただけなら、アーカイブにしてください。
+                  </p>
+                ) : (
+                  <p className="text-xs text-gray-700">
+                    この取引先を削除します。{contacts.length > 0 && `責任者 ${contacts.length} 人も一緒に消えます。`}元に戻せません。使わなくなっただけなら、アーカイブにしてください。
+                  </p>
+                )}
                 <div className="mt-2 flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void onDelete()}
-                    className="h-7 rounded-md px-2.5 text-xs font-medium bg-red-600 text-white hover:bg-red-500 transition-colors"
-                  >
-                    削除する
-                  </button>
+                  {opportunities.length === 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void onDelete()}
+                      className="h-7 rounded-md px-2.5 text-xs font-medium bg-red-600 text-white hover:bg-red-500 transition-colors"
+                    >
+                      削除する
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setConfirmingDelete(false)}

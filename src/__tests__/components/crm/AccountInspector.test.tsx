@@ -2,7 +2,7 @@ import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, within } from '@testing-library/react'
 import { AccountInspector } from '@/components/crm/AccountInspector'
-import type { CrmAccount, CrmContact } from '@/types/database'
+import type { CrmAccount, CrmContact, CrmOpportunity } from '@/types/database'
 
 /**
  * 取引先の Inspector。編集できる人は項目をその場で直す（保存ボタンは無い・外れたら保存）。
@@ -330,6 +330,119 @@ describe('AccountInspector — 責任者の節', () => {
     setup({ contacts: [], canDelete: true, ...contactHandlers })
     fireEvent.click(screen.getByRole('button', { name: '削除' }))
     expect(screen.queryByText(/一緒に消えます/)).toBeNull()
+  })
+})
+
+function opp(over: Partial<CrmOpportunity> & { id: string; name: string }): CrmOpportunity {
+  return {
+    space_id: 's1',
+    org_id: 'o1',
+    sf_id: null,
+    custom_fields: {},
+    created_by: 'u1',
+    updated_by: 'u1',
+    created_at: '2026-11-01T00:00:00Z',
+    updated_at: '2026-12-01T00:00:00Z',
+    account_id: 'a1',
+    stage_name: 'quote',
+    amount: null,
+    close_date: '2026-12-20',
+    probability: 50,
+    forecast_category: 'Pipeline',
+    is_closed: false,
+    is_won: false,
+    type: null,
+    lead_source: null,
+    next_step: null,
+    description: '',
+    owner_id: null,
+    ...over,
+  }
+}
+
+const oppHandlers = { onOpenOpportunity: vi.fn(), onCreateOpportunity: vi.fn() }
+const stageLabels = new Map([['quote', '見積提出']])
+
+describe('AccountInspector — 商談の節', () => {
+  beforeEach(() => {
+    oppHandlers.onOpenOpportunity.mockReset()
+    oppHandlers.onCreateOpportunity.mockReset().mockResolvedValue(undefined)
+  })
+
+  const withOpps = (over: Partial<React.ComponentProps<typeof AccountInspector>> = {}) =>
+    setup({
+      opportunities: [opp({ id: 'p1', name: '基幹刷新', amount: 3000000 }), opp({ id: 'p2', name: '保守契約', stage_name: 'unknown' })],
+      stageLabels,
+      ...oppHandlers,
+      ...over,
+    })
+
+  it('「商談 (N)」の見出しと、行（商談名・フェーズ・金額）を出す。フェーズは表示名で出す', () => {
+    withOpps()
+    const section = screen.getByRole('region', { name: '商談' })
+    expect(within(section).getByText('商談 (2)')).toBeInTheDocument()
+    const row = within(section).getByRole('button', { name: /基幹刷新/ })
+    expect(row).toHaveTextContent('見積提出')
+    expect(row).toHaveTextContent('¥3,000,000')
+    // 表示名が分からないフェーズは、そのままの名前で出す
+    expect(within(section).getByRole('button', { name: /保守契約/ })).toHaveTextContent('unknown')
+  })
+
+  it('商談がなくても節は出る（0 件）', () => {
+    setup({ opportunities: [], ...oppHandlers })
+    expect(screen.getByText('商談 (0)')).toBeInTheDocument()
+    expect(screen.getByText('商談はまだありません')).toBeInTheDocument()
+  })
+
+  it('行を押すと、その商談へ移る', () => {
+    withOpps()
+    fireEvent.click(screen.getByRole('button', { name: /保守契約/ }))
+    expect(oppHandlers.onOpenOpportunity).toHaveBeenCalledWith('p2')
+  })
+
+  it('[+] を押すと、商談名を入れる 1 行が出る。Enter でこの取引先の商談として作る', () => {
+    withOpps()
+    fireEvent.click(screen.getByRole('button', { name: '商談を追加' }))
+    const input = screen.getByRole('textbox', { name: '商談名' })
+    fireEvent.change(input, { target: { value: '  新規の商談 ' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(oppHandlers.onCreateOpportunity).toHaveBeenCalledWith('新規の商談')
+    expect(screen.queryByRole('textbox', { name: '商談名' })).toBeNull()
+  })
+
+  it('空のまま Enter・日本語の変換確定の Enter では作らない。Escape で閉じる', () => {
+    withOpps()
+    fireEvent.click(screen.getByRole('button', { name: '商談を追加' }))
+    const input = screen.getByRole('textbox', { name: '商談名' })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    fireEvent.change(input, { target: { value: 'しょうだん' } })
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true })
+    expect(oppHandlers.onCreateOpportunity).not.toHaveBeenCalled()
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(screen.queryByRole('textbox', { name: '商談名' })).toBeNull()
+  })
+
+  it('見るだけの人には [+] を出さない（行は押せる）', () => {
+    withOpps({ canEdit: false })
+    expect(screen.queryByRole('button', { name: '商談を追加' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /基幹刷新/ }))
+    expect(oppHandlers.onOpenOpportunity).toHaveBeenCalledWith('p1')
+  })
+
+  it('商談がある取引先は消せない。理由を伝え、「削除する」は出さない', () => {
+    withOpps({ canDelete: true })
+    fireEvent.click(screen.getByRole('button', { name: '削除' }))
+    expect(screen.getByText(/商談が 2 件あるため削除できません/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '削除する' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'やめる' })).toBeInTheDocument()
+  })
+
+  it('商談が無ければ、これまでどおり削除できる', () => {
+    setup({ opportunities: [], canDelete: true, ...oppHandlers })
+    fireEvent.click(screen.getByRole('button', { name: '削除' }))
+    expect(screen.queryByText(/削除できません/)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '削除する' }))
+    expect(handlers.onDelete).toHaveBeenCalled()
   })
 })
 
