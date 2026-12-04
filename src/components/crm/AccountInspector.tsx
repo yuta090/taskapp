@@ -120,7 +120,7 @@ export function AccountInspector({
         <span className="text-xs text-gray-500 flex-shrink-0">取引先</span>
         <h2 className="flex-1 min-w-0 truncate text-sm font-semibold text-gray-900">{account.name}</h2>
         {account.archived_at && (
-          <span className="text-[11px] text-gray-500 border border-gray-200 rounded px-1.5 py-0.5 flex-shrink-0">アーカイブ済み</span>
+          <span className="text-2xs text-gray-500 border border-gray-200 rounded px-1.5 py-0.5 flex-shrink-0">アーカイブ済み</span>
         )}
         <button
           type="button"
@@ -264,7 +264,7 @@ export function AccountInspector({
               )}
             </div>
             {canDelete && confirmingDelete && (
-              <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2">
+              <div className="rounded-md border border-red-100 bg-red-50 px-3 py-2">
                 <p className="text-xs text-gray-700">
                   この取引先を削除します。{contacts.length > 0 && `責任者 ${contacts.length} 人も一緒に消えます。`}元に戻せません。使わなくなっただけなら、アーカイブにしてください。
                 </p>

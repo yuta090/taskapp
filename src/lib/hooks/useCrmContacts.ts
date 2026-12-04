@@ -90,6 +90,8 @@ export interface UseCrmContactsOptions {
   orgId: string
   /** 作った人（楽観的な行の created_by に入れる） */
   meId?: string | null
+  /** false の間は取りに行かない（取引先ページで Inspector を開くまで待つ）。既定 true */
+  enabled?: boolean
 }
 
 export interface UseCrmContactsResult {
@@ -112,7 +114,7 @@ export interface UseCrmContactsResult {
  * - 取引先の Inspector の「責任者」の節も、この全件から取引先ごとに絞る（取引先ごとに取り直さない）
  * - 作る・直す・消すはすべて楽観的（通信の前に画面へ反映し、失敗したらその分だけ戻す）
  */
-export function useCrmContacts({ spaceId, orgId, meId = null }: UseCrmContactsOptions): UseCrmContactsResult {
+export function useCrmContacts({ spaceId, orgId, meId = null, enabled = true }: UseCrmContactsOptions): UseCrmContactsResult {
   const queryClient = useQueryClient()
 
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null)
@@ -124,7 +126,7 @@ export function useCrmContacts({ spaceId, orgId, meId = null }: UseCrmContactsOp
   const { data, isPending, isLoadingError, error } = useQuery<CrmContact[]>({
     queryKey,
     queryFn: () => fetchContacts(supabase, spaceId),
-    enabled: !!spaceId,
+    enabled: enabled && !!spaceId,
     // staleTime は既定（2 分）。タブを切り替えても取り直さない
   })
 

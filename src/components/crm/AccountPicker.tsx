@@ -125,7 +125,7 @@ export const AccountPicker = forwardRef<HTMLInputElement, AccountPickerProps>(fu
           id={listId}
           role="listbox"
           aria-label={`${ariaLabel}の候補`}
-          className="absolute z-20 left-0 right-0 mt-1 max-h-64 overflow-y-auto rounded-md border border-gray-200 bg-surface shadow-md py-1"
+          className="absolute z-20 left-0 right-0 mt-1 max-h-64 overflow-y-auto rounded-md border border-gray-200 bg-surface shadow-popover py-1"
         >
           {options.length === 0 ? (
             <li className="px-3 py-2 text-xs text-gray-500">該当する取引先がありません</li>

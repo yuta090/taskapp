@@ -44,7 +44,8 @@ interface Params {
  * 営業の右の Inspector（400px）を、取引先・責任者の画面で共通に出す。
  * - 一覧で選んだ行を出す。取引先 ⇄ 責任者の行き来は、画面を移らずに Inspector の中身だけ切り替える
  *   （戻り先は自分で持つ。history.back() には頼らない）
- * - 取引先の「責任者」の節は、責任者の全件キャッシュから絞る（取引先ごとに取りに行かない）
+ * - 取引先の「責任者」の節は、責任者の全件キャッシュから絞る（取引先ごとに取りに行かない）。
+ *   何も選んでいない間は責任者を読まない（取引先ページを開いただけで全件を取りに行かない）
  * - 画面を離れるときは Inspector を空にする
  */
 export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onClose: onCloseProp }: Params) {
@@ -64,7 +65,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
   const { rows: mineRows } = useCrmAccessMine(orgId)
   const { canWrite } = selectMyAccess(mineRows, spaceId)
   const { accounts, updateAccount, archiveAccount, deleteAccount } = useCrmAccounts({ spaceId, orgId, meId })
-  const { contacts, createContact, updateContact, deleteContact } = useCrmContacts({ spaceId, orgId, meId })
+  const { contacts, createContact, updateContact, deleteContact } = useCrmContacts({ spaceId, orgId, meId, enabled: selection != null })
   const { owners } = useCrmOwners({ spaceId, orgId, meId })
 
   const baseKey = keyOf(selection)

@@ -4,7 +4,7 @@ import { useState } from 'react'
 
 export const INPUT_CLASS =
   'w-full h-8 px-2 text-[13px] text-gray-900 bg-surface border border-gray-200 rounded-md hover:border-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500'
-export const LABEL_CLASS = 'block text-[11px] font-medium text-gray-500 mb-1'
+export const LABEL_CLASS = 'block text-2xs font-medium text-gray-500 mb-1'
 
 /** 編集できる人には入力欄、見るだけの人には文字で値を見せる 1 項目 */
 export function Field({
@@ -98,7 +98,7 @@ export function Field({
           />
         )}
       </label>
-      {error && <p className="mt-1 text-[11px] text-red-600">{error}</p>}
+      {error && <p className="mt-1 text-2xs text-red-600">{error}</p>}
     </div>
   )
 }

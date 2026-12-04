@@ -171,7 +171,7 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
   const ownerSelectValue = ownerFilter === 'me' || ownerFilter === 'all' ? '' : ownerFilter
   const toggleClass = (active: boolean) =>
     `h-7 px-2.5 text-xs font-medium rounded-md border transition-colors ${
-      active ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-surface text-gray-600 border-gray-200 hover:bg-gray-50'
+      active ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-surface text-gray-700 border-gray-200 hover:bg-gray-50'
     }`
 
   const showSkeleton = isPending && contacts.length === 0
@@ -252,9 +252,9 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
               placeholder="取引先を選んで Enter"
             />
           </div>
-          {needAccount && <p className="mt-1.5 text-[11px] text-red-600">取引先を選んでください</p>}
+          {needAccount && <p className="mt-1.5 text-2xs text-red-600">取引先を選んでください</p>}
           {noAccountsYet && (
-            <p className="mt-1.5 text-[11px] text-gray-500">責任者は取引先につけて作ります。先に「取引先」タブで取引先を作ってください。</p>
+            <p className="mt-1.5 text-2xs text-gray-500">責任者は取引先につけて作ります。先に「取引先」タブで取引先を作ってください。</p>
           )}
         </div>
       )}
@@ -262,7 +262,7 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
       {/* 一覧のヘッダー */}
       <div
         data-testid="crm-contacts-header"
-        className={`${GRID} h-8 border-b border-gray-200 bg-gray-50 text-[11px] font-medium text-gray-500`}
+        className={`${GRID} h-8 border-b border-gray-200 bg-gray-50 text-2xs font-medium text-gray-500`}
       >
         <span>名前</span>
         <span className={WIDE_ONLY}>フリガナ</span>
