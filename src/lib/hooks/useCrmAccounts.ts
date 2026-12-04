@@ -6,8 +6,9 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { syncActivitiesAfterAccountDelete } from '@/lib/crm/activityCache'
 import { localTimestamp } from '@/lib/crm/time'
-import type { CrmAccount, CrmAccountInsert, CrmAccountUpdate } from '@/types/database'
+import type { CrmAccount, CrmAccountInsert, CrmAccountUpdate, CrmContact } from '@/types/database'
 
 /**
  * 取引先を読む上限。5,000 件までを手元に持ち、検索・絞り込みは手元の全件に対して行う。
@@ -257,6 +258,20 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '削除できませんでした')
       }
 
+      // DB は取引先を消すと責任者も一緒に消す（on delete cascade）。手元の責任者の全件からも外す
+      // （まだ読んでいなければ何もしない。setQueryData に関数を渡すと、無い値から配列を作らない）
+      const cachedContacts = queryClient.getQueryData<CrmContact[]>(crmQueryKeys.contacts(spaceId))
+      queryClient.setQueryData<CrmContact[] | undefined>(crmQueryKeys.contacts(spaceId), (old) =>
+        old ? old.filter((c) => c.account_id !== id) : old
+      )
+      // 取引先・その商談・その責任者につく活動も、DB が一緒に消す。消えた責任者を持つ残りの活動は、責任者だけ外れる
+      // （責任者の一覧を読んでいなくて分からないときは undefined を渡し、活動の一覧を取り直す印を付ける）
+      syncActivitiesAfterAccountDelete(
+        queryClient,
+        spaceId,
+        id,
+        cachedContacts ? cachedContacts.filter((c) => c.account_id === id).map((c) => c.id) : undefined
+      )
       void markListStale(neverLoaded)
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps

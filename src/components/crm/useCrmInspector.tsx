@@ -1,0 +1,418 @@
+'use client'
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { toast } from 'sonner'
+import { useInspector } from '@/components/layout/AppShell'
+import { AccountInspector } from '@/components/crm/AccountInspector'
+import { ContactInspector } from '@/components/crm/ContactInspector'
+import { OpportunityInspector } from '@/components/crm/OpportunityInspector'
+import { ActivityInspector, type ActivityRelated } from '@/components/crm/ActivityInspector'
+import type { ActivitySectionData } from '@/components/crm/ActivitySection'
+import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
+import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
+import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
+import { useCrmActivities } from '@/lib/hooks/useCrmActivities'
+import { useCrmTaskStatuses } from '@/lib/hooks/useCrmTaskStatuses'
+import { useCrmContacts } from '@/lib/hooks/useCrmContacts'
+import { useCrmOpportunities } from '@/lib/hooks/useCrmOpportunities'
+import { useCrmOpportunityStages } from '@/lib/hooks/useCrmOpportunityStages'
+import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
+import type { CrmActivityUpdate, CrmAccountUpdate, CrmContactUpdate, CrmOpportunityUpdate } from '@/types/database'
+
+export interface CrmRecordRef {
+  kind: 'account' | 'contact' | 'opportunity' | 'activity'
+  id: string
+}
+
+const keyOf = (ref: CrmRecordRef | null) => (ref ? `${ref.kind}:${ref.id}` : '')
+
+function errorText(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message ? err.message : fallback
+}
+
+/** 商談がある取引先を消そうとしたときの DB の拒否（外部キー違反） */
+function isForeignKeyViolation(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as { code?: unknown }).code === '23503'
+}
+
+interface Nav {
+  /** 一覧で選ばれている行（keyOf）。別の行が選ばれたら、この移動の記録は捨てる */
+  base: string
+  /** 戻り先（古い順）。いちばん後ろが「← 〇〇」の行き先 */
+  trail: CrmRecordRef[]
+  current: CrmRecordRef
+}
+
+interface Params {
+  orgId: string
+  spaceId: string
+  /** 一覧で選ばれている行 */
+  selection: CrmRecordRef | null
+  /** Inspector を閉じる（一覧の選択を外す） */
+  onClose: () => void
+}
+
+/**
+ * 営業の右の Inspector（400px）を、取引先・責任者・商談・ToDo の画面で共通に出す。
+ * - 一覧で選んだ行を出す。取引先 ⇄ 責任者・商談の行き来は、画面を移らずに Inspector の中身だけ切り替える
+ *   （戻り先は自分で持つ。history.back() には頼らない）
+ * - 取引先の「責任者」「商談」と、取引先・責任者・商談の「活動」の節は、それぞれの全件キャッシュから絞る（行ごとに取りに行かない）。
+ *   何も選んでいない間は責任者・商談・活動を読まない（取引先ページを開いただけで全件を取りに行かない）
+ * - 画面を離れるときは Inspector を空にする
+ */
+export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onClose: onCloseProp }: Params) {
+  const { setInspector } = useInspector()
+
+  // 呼び出し側が毎回新しい値を渡しても、Inspector を作り直さないよう、中身が同じなら同じ参照にする
+  const selKind = selectionProp?.kind
+  const selId = selectionProp?.id
+  const selection = useMemo<CrmRecordRef | null>(() => (selKind && selId ? { kind: selKind, id: selId } : null), [selKind, selId])
+  const onCloseRef = useRef(onCloseProp)
+  useEffect(() => {
+    onCloseRef.current = onCloseProp
+  })
+  const onClose = useCallback(() => onCloseRef.current(), [])
+
+  const { meId, canManage } = useCrmPermissions(orgId, spaceId)
+  const { rows: mineRows } = useCrmAccessMine(orgId)
+  const { canWrite } = selectMyAccess(mineRows, spaceId)
+  const baseKey = keyOf(selection)
+  const [nav, setNav] = useState<Nav | null>(null)
+  // 別の行が選ばれたら、移動の記録を捨てる（描画中に直す定石。effect は使わない）
+  if (nav && nav.base !== baseKey) setNav(null)
+
+  const current = nav ? nav.current : selection
+  const trail = nav ? nav.trail : []
+
+  // 今出しているパネルと、通ってきたパネル（戻るボタンの名前に使う）の種類だけ読む。
+  // 責任者のパネルで商談の全件を、商談のパネルで責任者の全件を取りに行かない
+  const shownKinds = new Set<CrmRecordRef['kind']>([...(current ? [current.kind] : []), ...trail.map((r) => r.kind)])
+  // 活動のパネルは関連先（商談・取引先・責任者）の名前を出すので、その全件も読む
+  const needActivities = shownKinds.size > 0
+  const needContacts = shownKinds.has('account') || shownKinds.has('contact') || shownKinds.has('activity')
+  const needOpportunities = shownKinds.has('account') || shownKinds.has('opportunity') || shownKinds.has('activity')
+  const { accounts, updateAccount, archiveAccount, deleteAccount } = useCrmAccounts({ spaceId, orgId, meId })
+  const { contacts, createContact, updateContact, deleteContact } = useCrmContacts({ spaceId, orgId, meId, enabled: needContacts })
+  const { opportunities, createOpportunity, updateOpportunity, deleteOpportunity } = useCrmOpportunities({
+    spaceId,
+    orgId,
+    meId,
+    enabled: needOpportunities,
+  })
+  // 商談の更新（フェーズを変えたときの確度）は、フェーズ一覧を手元のキャッシュから読む。先に読み込んでおく
+  const { stages } = useCrmOpportunityStages({ spaceId, enabled: needOpportunities })
+  const stageLabels = useMemo(() => new Map(stages.map((s) => [s.api_name, s.label])), [stages])
+  // 活動のパネルを出すときは、未完了の一覧も読む（全件は作った新しい順 10,000 件までなので、古い未完了の ToDo を開けるように。
+  // ToDo タブが読んでいれば同じキャッシュで、取り直さない）
+  const { activities, openActivities, createTodo, updateActivity, deleteActivity } = useCrmActivities({
+    spaceId,
+    orgId,
+    meId,
+    enabled: needActivities,
+    withOpen: shownKinds.has('activity'),
+  })
+  const { statuses: taskStatuses, statusLabels: taskStatusLabels } = useCrmTaskStatuses({ spaceId, enabled: needActivities })
+  const { owners } = useCrmOwners({ spaceId, orgId, meId })
+
+  const currentKey = keyOf(current)
+  const backTarget = trail.length > 0 ? trail[trail.length - 1] : null
+
+  const go = useCallback(
+    (target: CrmRecordRef) => {
+      if (!selection) return
+      setNav((prev) => {
+        const base = keyOf(selection)
+        const live = prev && prev.base === base ? prev : { base, trail: [], current: selection }
+        // すでに通ってきた画面へ行くときは、積まずにそこへ戻る（取引先 → 責任者 → 同じ取引先、で往復を積まない）
+        const seen = live.trail.findIndex((r) => keyOf(r) === keyOf(target))
+        if (seen >= 0) return { base, trail: live.trail.slice(0, seen), current: live.trail[seen] }
+        if (keyOf(live.current) === keyOf(target)) return live
+        return { base, trail: [...live.trail, live.current], current: target }
+      })
+    },
+    [selection]
+  )
+
+  const back = useCallback(() => {
+    setNav((prev) => {
+      if (!prev || prev.trail.length === 0) return prev
+      return { ...prev, trail: prev.trail.slice(0, -1), current: prev.trail[prev.trail.length - 1] }
+    })
+  }, [])
+
+  const close = useCallback(() => {
+    setNav(null)
+    onClose()
+  }, [onClose])
+
+  // 削除のあと: 戻り先があればそこへ、無ければ閉じる
+  const afterDelete = useCallback(() => {
+    if (backTarget) back()
+    else close()
+  }, [backTarget, back, close])
+
+  // Inspector（右の 400px）
+  useEffect(() => {
+    if (!current) {
+      setInspector(null)
+      return
+    }
+
+    const nameOf = (ref: CrmRecordRef): string =>
+      (ref.kind === 'account'
+        ? accounts.find((a) => a.id === ref.id)?.name
+        : ref.kind === 'contact'
+          ? contacts.find((c) => c.id === ref.id)?.name
+          : ref.kind === 'activity'
+            ? (activities.find((a) => a.id === ref.id) ?? openActivities.find((a) => a.id === ref.id))?.subject
+            : opportunities.find((o) => o.id === ref.id)?.name) ?? ''
+    const backProp = backTarget ? { label: nameOf(backTarget), onBack: back } : undefined
+    // 「活動」の節: 関連先の活動を手元の全件から絞り、「＋」で作った ToDo はそのまま開く
+    const activitySectionFor = (
+      matches: (a: (typeof activities)[number]) => boolean,
+      relation: { what_account_id?: string; what_opportunity_id?: string; who_contact_id?: string }
+    ): ActivitySectionData => ({
+      activities: activities.filter(matches),
+      statusLabels: taskStatusLabels,
+      onOpen: (activityId) => go({ kind: 'activity', id: activityId }),
+      onCreate: async (subject) => {
+        try {
+          const created = await createTodo({ subject, owner_id: meId, ...relation })
+          go({ kind: 'activity', id: created.id })
+        } catch (err) {
+          toast.error(errorText(err, 'ToDo を作れませんでした'))
+        }
+      },
+    })
+
+    if (current.kind === 'account') {
+      const account = accounts.find((a) => a.id === current.id)
+      if (!account) {
+        setInspector(null)
+        return
+      }
+      const id = account.id
+      setInspector(
+        <AccountInspector
+          key={`account:${id}`}
+          account={account}
+          owners={owners}
+          canEdit={canWrite}
+          canDelete={canWrite && canManage}
+          contacts={contacts.filter((c) => c.account_id === id)}
+          onOpenContact={(contactId) => go({ kind: 'contact', id: contactId })}
+          opportunities={opportunities.filter((o) => o.account_id === id)}
+          activitySection={activitySectionFor((a) => a.account_id === id, { what_account_id: id })}
+          stageLabels={stageLabels}
+          onOpenOpportunity={(opportunityId) => go({ kind: 'opportunity', id: opportunityId })}
+          onCreateOpportunity={async (name) => {
+            try {
+              // 取引先を引き継ぐ。担当は作った本人。フェーズ・完了予定日は既定
+              const created = await createOpportunity({ name, account_id: id, owner_id: meId })
+              go({ kind: 'opportunity', id: created.id })
+            } catch (err) {
+              toast.error(errorText(err, '商談を作れませんでした'))
+            }
+          }}
+          onCreateContact={async (lastName) => {
+            try {
+              // 取引先を引き継ぐ。担当は作った本人
+              const created = await createContact({ last_name: lastName, account_id: id, owner_id: meId })
+              go({ kind: 'contact', id: created.id })
+            } catch (err) {
+              toast.error(errorText(err, '責任者を作れませんでした'))
+            }
+          }}
+          back={backProp}
+          onUpdate={async (patch: CrmAccountUpdate) => {
+            try {
+              await updateAccount(id, patch)
+            } catch (err) {
+              toast.error(errorText(err, '保存できませんでした'))
+            }
+          }}
+          onArchive={async (archived) => {
+            try {
+              await archiveAccount(id, archived)
+            } catch (err) {
+              toast.error(errorText(err, 'アーカイブを変えられませんでした'))
+            }
+          }}
+          onDelete={async () => {
+            try {
+              await deleteAccount(id)
+              afterDelete()
+            } catch (err) {
+              toast.error(
+                isForeignKeyViolation(err)
+                  ? '商談がある取引先は削除できません。先に商談を消すか、別の取引先へ付け替えてください'
+                  : errorText(err, '削除できませんでした')
+              )
+            }
+          }}
+          onClose={close}
+        />
+      )
+      return
+    }
+
+    if (current.kind === 'opportunity') {
+      const opportunity = opportunities.find((o) => o.id === current.id)
+      if (!opportunity) {
+        setInspector(null)
+        return
+      }
+      const id = opportunity.id
+      setInspector(
+        <OpportunityInspector
+          key={`opportunity:${id}`}
+          opportunity={opportunity}
+          stages={stages}
+          accounts={accounts}
+          owners={owners}
+          canEdit={canWrite}
+          canDelete={canWrite && canManage}
+          activitySection={activitySectionFor((a) => a.what_opportunity_id === id, { what_opportunity_id: id })}
+          back={backProp}
+          onOpenAccount={(accountId) => go({ kind: 'account', id: accountId })}
+          onUpdate={async (patch: CrmOpportunityUpdate) => {
+            try {
+              await updateOpportunity(id, patch)
+            } catch (err) {
+              toast.error(errorText(err, '保存できませんでした'))
+            }
+          }}
+          onDelete={async () => {
+            try {
+              await deleteOpportunity(id)
+              afterDelete()
+            } catch (err) {
+              toast.error(errorText(err, '削除できませんでした'))
+            }
+          }}
+          onClose={close}
+        />
+      )
+      return
+    }
+
+    if (current.kind === 'activity') {
+      const activity = activities.find((a) => a.id === current.id) ?? openActivities.find((a) => a.id === current.id)
+      if (!activity) {
+        setInspector(null)
+        return
+      }
+      const id = activity.id
+      const related: ActivityRelated[] = []
+      const relatedOpportunity = activity.what_opportunity_id ? opportunities.find((o) => o.id === activity.what_opportunity_id) : undefined
+      if (relatedOpportunity) related.push({ kind: 'opportunity', id: relatedOpportunity.id, name: relatedOpportunity.name })
+      // 取引先は、商談・責任者から DB が決めた取引先（account_id）も含めて出す
+      const relatedAccount = activity.account_id ? accounts.find((a) => a.id === activity.account_id) : undefined
+      if (relatedAccount) related.push({ kind: 'account', id: relatedAccount.id, name: relatedAccount.name })
+      const relatedContact = activity.who_contact_id ? contacts.find((c) => c.id === activity.who_contact_id) : undefined
+      if (relatedContact) related.push({ kind: 'contact', id: relatedContact.id, name: relatedContact.name })
+      setInspector(
+        <ActivityInspector
+          key={`activity:${id}`}
+          activity={activity}
+          statuses={taskStatuses}
+          owners={owners}
+          related={related}
+          canEdit={canWrite}
+          canDelete={canWrite}
+          back={backProp}
+          onOpenRelated={(target) => go(target)}
+          onUpdate={async (patch: CrmActivityUpdate) => {
+            try {
+              await updateActivity(id, patch)
+            } catch (err) {
+              toast.error(errorText(err, '保存できませんでした'))
+            }
+          }}
+          onDelete={async () => {
+            try {
+              await deleteActivity(id)
+              afterDelete()
+            } catch (err) {
+              toast.error(errorText(err, '削除できませんでした'))
+            }
+          }}
+          onClose={close}
+        />
+      )
+      return
+    }
+
+    const contact = contacts.find((c) => c.id === current.id)
+    if (!contact) {
+      setInspector(null)
+      return
+    }
+    const id = contact.id
+    setInspector(
+      <ContactInspector
+        key={`contact:${id}`}
+        contact={contact}
+        accounts={accounts}
+        owners={owners}
+        canEdit={canWrite}
+        activitySection={activitySectionFor((a) => a.who_contact_id === id, { who_contact_id: contact.id })}
+        back={backProp}
+        onOpenAccount={(accountId) => go({ kind: 'account', id: accountId })}
+        onUpdate={async (patch: CrmContactUpdate) => {
+          try {
+            await updateContact(id, patch)
+          } catch (err) {
+            toast.error(errorText(err, '保存できませんでした'))
+          }
+        }}
+        onDelete={async () => {
+          try {
+            await deleteContact(id)
+            afterDelete()
+          } catch (err) {
+            toast.error(errorText(err, '削除できませんでした'))
+          }
+        }}
+        onClose={close}
+      />
+    )
+    // current は currentKey で見る（同じ行の再描画で作り直さない）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    currentKey,
+    backTarget,
+    accounts,
+    contacts,
+    opportunities,
+    activities,
+    openActivities,
+    taskStatuses,
+    taskStatusLabels,
+    stages,
+    stageLabels,
+    owners,
+    canWrite,
+    canManage,
+    meId,
+    go,
+    back,
+    close,
+    afterDelete,
+    createContact,
+    createOpportunity,
+    createTodo,
+    updateActivity,
+    deleteActivity,
+    updateOpportunity,
+    deleteOpportunity,
+    updateAccount,
+    archiveAccount,
+    deleteAccount,
+    updateContact,
+    deleteContact,
+    setInspector,
+  ])
+
+  useEffect(() => () => setInspector(null), [setInspector])
+}

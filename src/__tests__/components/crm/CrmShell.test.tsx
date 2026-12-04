@@ -1,6 +1,6 @@
 import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import { CrmShell } from '@/components/crm/CrmShell'
 
 /**
@@ -39,13 +39,22 @@ beforeEach(() => {
 })
 
 describe('CrmShell', () => {
-  it('見出し「営業」と、タブ「取引先」（PR1 はこれだけ）を出す', () => {
+  it('見出し「営業」と、作ってあるタブ（ToDo・商談・取引先・責任者）を Portal の並びで出す。まだ無いタブ（リード）は出さない', () => {
     setup()
     expect(screen.getByRole('heading', { name: '営業' })).toBeInTheDocument()
     const tab = screen.getByRole('link', { name: '取引先' })
     expect(tab).toHaveAttribute('href', '/o1/project/s1/crm/accounts')
     expect(tab).toHaveAttribute('aria-current', 'page')
-    expect(screen.queryByRole('link', { name: '商談' })).toBeNull()
+    const contacts = screen.getByRole('link', { name: '責任者' })
+    expect(contacts).toHaveAttribute('href', '/o1/project/s1/crm/contacts')
+    expect(contacts).not.toHaveAttribute('aria-current')
+    const labels = within(screen.getByRole('navigation', { name: '営業のタブ' }))
+      .getAllByRole('link')
+      .map((a) => a.textContent)
+    expect(labels).toEqual(['ToDo', '商談', '取引先', '責任者'])
+    expect(screen.getByRole('link', { name: 'ToDo' })).toHaveAttribute('href', '/o1/project/s1/crm/todos')
+    expect(screen.getByRole('link', { name: '商談' })).toHaveAttribute('href', '/o1/project/s1/crm/opportunities')
+    expect(screen.queryByRole('link', { name: 'リード' })).toBeNull()
   })
 
   it('チェックがあれば中身を出す', () => {

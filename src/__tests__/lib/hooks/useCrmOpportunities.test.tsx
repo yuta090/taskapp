@@ -1,0 +1,425 @@
+import React from 'react'
+import { describe, it, expect, vi } from 'vitest'
+import { renderHook, waitFor, act } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
+import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import type { CrmOpportunity, CrmOpportunityStage } from '@/types/database'
+
+const mocks = vi.hoisted(() => ({ client: null as unknown }))
+
+vi.mock('@/lib/supabase/client', () => ({
+  createClient: () => mocks.client,
+}))
+
+import { useCrmOpportunities } from '@/lib/hooks/useCrmOpportunities'
+
+const SPACE = 'space-1'
+const ORG = 'org-1'
+
+function stage(over: Partial<CrmOpportunityStage> & { api_name: string; sort_order: number }): CrmOpportunityStage {
+  return {
+    id: `st-${over.api_name}`,
+    space_id: SPACE,
+    org_id: ORG,
+    created_by: null,
+    updated_by: null,
+    created_at: '2026-01-01T00:00:00+09:00',
+    updated_at: '2026-01-01T00:00:00+09:00',
+    label: over.api_name,
+    is_active: true,
+    is_closed: false,
+    is_won: false,
+    is_post_win: false,
+    is_default: false,
+    default_probability: 20,
+    forecast_category: 'Pipeline',
+    ...over,
+  }
+}
+
+const STAGES: CrmOpportunityStage[] = [
+  stage({ api_name: '対応待ち', sort_order: 10, default_probability: 20 }),
+  stage({ api_name: '見積提出', sort_order: 40, is_default: true, default_probability: 50 }),
+  stage({ api_name: '受注', sort_order: 100, is_closed: true, is_won: true, default_probability: 100, forecast_category: 'Closed' }),
+  stage({ api_name: '失注', sort_order: 90, is_closed: true, default_probability: 0, forecast_category: 'Omitted' }),
+]
+
+function opp(over: Partial<CrmOpportunity> & { id: string }): CrmOpportunity {
+  return {
+    space_id: SPACE,
+    org_id: ORG,
+    sf_id: null,
+    custom_fields: {},
+    created_by: 'user-me',
+    updated_by: null,
+    created_at: '2026-01-01T00:00:00+09:00',
+    updated_at: '2026-01-01T00:00:00+09:00',
+    account_id: null,
+    name: '商談',
+    stage_name: '見積提出',
+    amount: null,
+    close_date: '2026-12-31',
+    probability: 50,
+    forecast_category: 'Pipeline',
+    is_closed: false,
+    is_won: false,
+    type: null,
+    lead_source: null,
+    next_step: null,
+    description: '',
+    owner_id: null,
+    ...over,
+  }
+}
+
+function makeRows(n: number, from = 0): CrmOpportunity[] {
+  return Array.from({ length: n }, (_, i) => opp({ id: `opp-${from + i}`, name: `商談${from + i}` }))
+}
+
+function newClient(withStages = true) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  if (withStages) qc.setQueryData(crmQueryKeys.opportunityStages(SPACE), STAGES)
+  return qc
+}
+
+function wrap(qc: QueryClient) {
+  return function Wrapper({ children }: { children: React.ReactNode }) {
+    return <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+  }
+}
+
+type Result = { data: unknown; error: unknown }
+
+function deferred() {
+  let resolve: (v: Result) => void = () => {}
+  const promise = new Promise<Result>((r) => { resolve = r })
+  return { promise, resolve }
+}
+
+function setup(handler: (call: RecordedCall) => Result | Promise<Result>) {
+  const mock = makeSupabaseMock(handler)
+  mocks.client = mock.client
+  return mock
+}
+
+const render = (qc: QueryClient, spaceId = SPACE) =>
+  renderHook(() => useCrmOpportunities({ spaceId, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+
+describe('useCrmOpportunities — 読み込み', () => {
+  it('1000 件ずつ range で読み、全件をつなげる（updated_at の新しい順）', async () => {
+    const pages = [makeRows(1000, 0), makeRows(1000, 1000), makeRows(10, 2000)]
+    const mock = setup((call) => {
+      const range = opArgs(call, 'range') as [number, number]
+      return { data: pages[range[0] / 1000], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(2010))
+    expect(mock.calls).toHaveLength(3)
+    expect(mock.calls[0].table).toBe('crm_opportunities')
+    expect(opArgs(mock.calls[0], 'eq')).toEqual(['space_id', SPACE])
+    expect(opArgs(mock.calls[0], 'range')).toEqual([0, 999])
+    expect(mock.calls[0].ops.filter((o) => o.op === 'order').map((o) => o.args[0])).toEqual(['updated_at', 'id'])
+  })
+
+  it('10,000 件で打ち切る（それ以上は取りに行かない）', async () => {
+    const mock = setup((call) => {
+      const range = opArgs(call, 'range') as [number, number]
+      return { data: makeRows(1000, range[0]), error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(10000))
+    expect(mock.calls).toHaveLength(10)
+    expect(result.current.truncated).toBe(true)
+  })
+
+  it('キャッシュがあれば、読み込み中の表示にせず、すぐ返す', () => {
+    setup(() => new Promise(() => {}))
+    const qc = newClient()
+    qc.setQueryData(crmQueryKeys.opportunities(SPACE), [opp({ id: 'cached' })])
+    const { result } = render(qc)
+    expect(result.current.isPending).toBe(false)
+    expect(result.current.opportunities.map((c) => c.id)).toEqual(['cached'])
+  })
+
+  it('キャッシュが無い最初の 1 回だけ isPending になる', () => {
+    setup(() => new Promise(() => {}))
+    const { result } = render(newClient())
+    expect(result.current.isPending).toBe(true)
+    expect(result.current.opportunities).toEqual([])
+  })
+
+  it('space が無いとき・enabled が false のときは取りに行かない', () => {
+    const mock = setup(() => ({ data: [], error: null }))
+    render(newClient(), '')
+    renderHook(() => useCrmOpportunities({ spaceId: SPACE, orgId: ORG, enabled: false }), { wrapper: wrap(newClient()) })
+    expect(mock.calls).toHaveLength(0)
+  })
+
+  it('読み込み中に毎回新しい空配列を返さない（参照が変わらない）', () => {
+    setup(() => new Promise(() => {}))
+    const { result, rerender } = render(newClient())
+    const first = result.current.opportunities
+    rerender()
+    expect(result.current.opportunities).toBe(first)
+  })
+})
+
+describe('useCrmOpportunities — 作る（楽観的）', () => {
+  it('通信の前に先頭へ出る。フェーズは既定、確度・予想区分はフェーズの既定、完了予定日は 30 日後で作る', async () => {
+    let release: (v: Result) => void = () => {}
+    const mock = setup((call) => {
+      if (hasOp(call, 'insert')) return new Promise((resolve) => { release = resolve })
+      return { data: [opp({ id: 'old', name: '既存' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+
+    let promise: Promise<CrmOpportunity> | undefined
+    act(() => {
+      promise = result.current.createOpportunity({ name: '新規の商談', account_id: 'acc-1', owner_id: 'user-me' })
+    })
+    await waitFor(() => expect(result.current.opportunities.map((c) => c.name)).toEqual(['新規の商談', '既存']))
+    const created = result.current.opportunities[0]
+    expect(created).toMatchObject({
+      account_id: 'acc-1',
+      owner_id: 'user-me',
+      created_by: 'user-me',
+      stage_name: '見積提出',
+      probability: 50,
+      forecast_category: 'Pipeline',
+      is_closed: false,
+      is_won: false,
+    })
+    expect(created.close_date).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+
+    await waitFor(() => expect(mock.calls.some((c) => hasOp(c, 'insert'))).toBe(true))
+    const payload = opArgs(mock.calls.find((c) => hasOp(c, 'insert'))!, 'insert')![0] as Record<string, unknown>
+    expect(payload).toMatchObject({ id: created.id, space_id: SPACE, org_id: ORG, name: '新規の商談', stage_name: '見積提出', close_date: created.close_date })
+    // 書けない列は送らない（is_closed / is_won は DB のトリガーが作る）
+    for (const key of ['is_closed', 'is_won', 'created_by', 'updated_at', 'probability', 'forecast_category']) expect(payload).not.toHaveProperty(key)
+
+    release({ data: { ...created, updated_at: '2030-01-01T00:00:00+09:00' }, error: null })
+    await act(async () => { await promise })
+    await waitFor(() => expect(result.current.opportunities[0]).toMatchObject({ id: created.id, updated_at: '2030-01-01T00:00:00+09:00' }))
+  })
+
+  it('フェーズを選んで作ると、そのフェーズの属性（受注なら完了・受注）で手元の行を作る', async () => {
+    // 返事は DB のトリガーが決めた値（受注なら完了・受注）
+    setup((call) => (hasOp(call, 'insert') ? { data: opp({ id: 'x', stage_name: '受注', is_closed: true, is_won: true }), error: null } : { data: [], error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    act(() => { void result.current.createOpportunity({ name: '済み', stage_name: '受注' }).catch(() => {}) })
+    await waitFor(() => expect(result.current.opportunities[0]).toMatchObject({ stage_name: '受注', is_closed: true, is_won: true, probability: 100, forecast_category: 'Closed' }))
+  })
+
+  it('空白だけの項目は null にして送り、名前は前後の空白を取る', async () => {
+    const mock = setup((call) => (hasOp(call, 'insert') ? { data: opp({ id: 'x' }), error: null } : { data: [], error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    await act(async () => { await result.current.createOpportunity({ name: ' 商談 ', next_step: '  ', type: ' 新規 ' }) })
+    const payload = opArgs(mock.calls.find((c) => hasOp(c, 'insert'))!, 'insert')![0] as Record<string, unknown>
+    expect(payload.name).toBe('商談')
+    expect(payload.next_step).toBeNull()
+    expect(payload.type).toBe('新規')
+  })
+
+  it('失敗したら一覧から取り除き、エラーを投げる', async () => {
+    setup((call) => (hasOp(call, 'insert') ? { data: null, error: new Error('rls') } : { data: [opp({ id: 'old' })], error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+    await act(async () => {
+      await expect(result.current.createOpportunity({ name: 'だめ' })).rejects.toThrow('rls')
+    })
+    expect(result.current.opportunities.map((c) => c.id)).toEqual(['old'])
+  })
+
+  it('商談名が空なら通信せず断る', async () => {
+    const mock = setup(() => ({ data: [], error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    await act(async () => {
+      await expect(result.current.createOpportunity({ name: '   ' })).rejects.toThrow()
+    })
+    expect(mock.calls.some((c) => hasOp(c, 'insert'))).toBe(false)
+  })
+
+  it('フェーズが指定されず、既定のフェーズも分からないときは通信せず断る', async () => {
+    const mock = setup(() => ({ data: [], error: null }))
+    const { result } = render(newClient(false))
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    await act(async () => {
+      await expect(result.current.createOpportunity({ name: '商談' })).rejects.toThrow()
+    })
+    expect(mock.calls.some((c) => hasOp(c, 'insert'))).toBe(false)
+  })
+})
+
+describe('useCrmOpportunities — 直す・消す（楽観的）', () => {
+  it('直した値が通信の前に出る。失敗したら、その項目だけ元に戻る', async () => {
+    const d = deferred()
+    setup((call) => {
+      if (hasOp(call, 'update')) return d.promise
+      return { data: [opp({ id: 'a', next_step: '連絡', amount: 100 }), opp({ id: 'b' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(2))
+
+    let promise: Promise<void> | undefined
+    act(() => {
+      promise = result.current.updateOpportunity('a', { next_step: '見積を送る' })
+      promise.catch(() => {})
+    })
+    await waitFor(() => expect(result.current.opportunities.find((x) => x.id === 'a')?.next_step).toBe('見積を送る'))
+    expect(result.current.opportunities[0].id).toBe('a')
+
+    d.resolve({ data: null, error: new Error('boom') })
+    await act(async () => { await expect(promise).rejects.toThrow('boom') })
+    await waitFor(() => expect(result.current.opportunities.find((x) => x.id === 'a')?.next_step).toBe('連絡'))
+    expect(result.current.opportunities.find((x) => x.id === 'a')?.amount).toBe(100)
+  })
+
+  it('フェーズを変えると、完了・受注・確度・予想区分も手元ですぐ変わる。失敗したらまとめて戻る', async () => {
+    const d = deferred()
+    setup((call) => {
+      if (hasOp(call, 'update')) return d.promise
+      return { data: [opp({ id: 'a', stage_name: '見積提出', probability: 50 })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+    let promise: Promise<void> | undefined
+    act(() => {
+      promise = result.current.updateOpportunity('a', { stage_name: '受注' })
+      promise.catch(() => {})
+    })
+    await waitFor(() =>
+      expect(result.current.opportunities[0]).toMatchObject({ stage_name: '受注', is_closed: true, is_won: true, probability: 100, forecast_category: 'Closed' })
+    )
+    d.resolve({ data: null, error: new Error('boom') })
+    await act(async () => { await expect(promise).rejects.toThrow('boom') })
+    await waitFor(() =>
+      expect(result.current.opportunities[0]).toMatchObject({ stage_name: '見積提出', is_closed: false, is_won: false, probability: 50, forecast_category: 'Pipeline' })
+    )
+  })
+
+  it('フェーズと確度を一緒に直すときは、確度は直した値のまま（フェーズの既定で上書きしない）', async () => {
+    setup((call) => (hasOp(call, 'update') ? new Promise(() => {}) : { data: [opp({ id: 'a' })], error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+    act(() => { void result.current.updateOpportunity('a', { stage_name: '対応待ち', probability: 35 }).catch(() => {}) })
+    await waitFor(() => expect(result.current.opportunities[0]).toMatchObject({ stage_name: '対応待ち', probability: 35 }))
+  })
+
+  it('同じフェーズを選び直しても確度は変えない', async () => {
+    setup((call) => (hasOp(call, 'update') ? new Promise(() => {}) : { data: [opp({ id: 'a', probability: 65 })], error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+    act(() => { void result.current.updateOpportunity('a', { stage_name: '見積提出' }).catch(() => {}) })
+    await waitFor(() => expect(result.current.opportunities[0].stage_name).toBe('見積提出'))
+    expect(result.current.opportunities[0].probability).toBe(65)
+  })
+
+  it('送るのは直した項目だけ（is_closed / is_won は送らない）', async () => {
+    const mock = setup((call) => (hasOp(call, 'update') ? { data: opp({ id: 'a' }), error: null } : { data: [opp({ id: 'a' })], error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+    await act(async () => { await result.current.updateOpportunity('a', { stage_name: '受注' }) })
+    const payload = opArgs(mock.calls.find((c) => hasOp(c, 'update'))!, 'update')![0] as Record<string, unknown>
+    expect(payload).toEqual({ stage_name: '受注' })
+  })
+
+  it('商談名を空にする更新は通信せず断る', async () => {
+    const mock = setup(() => ({ data: [opp({ id: 'a' })], error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+    await act(async () => { await expect(result.current.updateOpportunity('a', { name: '  ' })).rejects.toThrow() })
+    expect(mock.calls.some((c) => hasOp(c, 'update'))).toBe(false)
+  })
+
+  it('成功したら、DB が決める値（更新時刻・完了・受注）だけ取り込み、通信中に直した別の項目は消さない', async () => {
+    const resolvers: Array<(v: Result) => void> = []
+    setup((call) => {
+      if (hasOp(call, 'update')) return new Promise((resolve) => { resolvers.push(resolve) })
+      return { data: [opp({ id: 'a' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+
+    let p1: Promise<void> | undefined
+    let p2: Promise<void> | undefined
+    act(() => {
+      p1 = result.current.updateOpportunity('a', { stage_name: '受注' })
+      p2 = result.current.updateOpportunity('a', { next_step: '請求' })
+    })
+    await waitFor(() => expect(resolvers).toHaveLength(2))
+    resolvers[0]({ data: opp({ id: 'a', stage_name: '受注', is_closed: true, is_won: true, next_step: null, updated_at: '2031-01-01T00:00:00+09:00' }), error: null })
+    await act(async () => { await p1 })
+    await waitFor(() => expect(result.current.opportunities[0].updated_at).toBe('2031-01-01T00:00:00+09:00'))
+    expect(result.current.opportunities[0]).toMatchObject({ next_step: '請求', is_closed: true, is_won: true })
+    resolvers[1]({ data: opp({ id: 'a', next_step: '請求' }), error: null })
+    await act(async () => { await p2 })
+  })
+
+  it('消すと通信の前に一覧から消える。失敗したら元の位置に戻る', async () => {
+    const d = deferred()
+    setup((call) => {
+      if (hasOp(call, 'delete')) return d.promise
+      return { data: [opp({ id: 'a' }), opp({ id: 'b' }), opp({ id: 'c' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(3))
+    let p: Promise<void> | undefined
+    act(() => {
+      p = result.current.deleteOpportunity('b')
+      p.catch(() => {})
+    })
+    await waitFor(() => expect(result.current.opportunities.map((c) => c.id)).toEqual(['a', 'c']))
+    d.resolve({ data: null, error: new Error('forbidden') })
+    await act(async () => { await expect(p).rejects.toThrow('forbidden') })
+    await waitFor(() => expect(result.current.opportunities.map((c) => c.id)).toEqual(['a', 'b', 'c']))
+  })
+})
+
+describe('useCrmOpportunities — 取得中に書いたとき、遅れて届いた取得結果で戻さない', () => {
+  it('取得中に削除しても、遅れて届いた取得結果で行が戻らない', async () => {
+    const list = deferred()
+    const mock = setup((call) => (hasOp(call, 'delete') ? { data: null, error: null } : list.promise))
+    const qc = newClient()
+    qc.setQueryData(crmQueryKeys.opportunities(SPACE), [opp({ id: 'a' }), opp({ id: 'b' })])
+    void qc.invalidateQueries({ queryKey: crmQueryKeys.opportunities(SPACE), refetchType: 'none' })
+    const { result } = render(qc)
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    await act(async () => { await result.current.deleteOpportunity('b') })
+    await waitFor(() => expect(result.current.opportunities.map((c) => c.id)).toEqual(['a']))
+    await act(async () => { list.resolve({ data: [opp({ id: 'a' }), opp({ id: 'b' })], error: null }) })
+    await new Promise((r) => setTimeout(r, 50))
+    expect(result.current.opportunities.map((c) => c.id)).toEqual(['a'])
+  })
+
+  it('成功後は「古い」印だけ付け、全件の取り直しは走らせない', async () => {
+    const mock = setup((call) => (hasOp(call, 'delete') ? { data: null, error: null } : { data: [opp({ id: 'a' }), opp({ id: 'b' })], error: null }))
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(2))
+    const before = mock.calls.length
+    await act(async () => { await result.current.deleteOpportunity('b') })
+    expect(mock.calls.length).toBe(before + 1)
+    expect(qc.getQueryState(crmQueryKeys.opportunities(SPACE))?.isInvalidated).toBe(true)
+  })
+
+  it('最初の読み込み中に作ったときは、書いたあとに取り直す（一覧が作った行だけのまま残らない）', async () => {
+    let listCalls = 0
+    const first = deferred()
+    const mock = setup((call) => {
+      if (hasOp(call, 'insert')) return { data: opp({ id: 'new' }), error: null }
+      listCalls += 1
+      if (listCalls === 1) return first.promise
+      return { data: [opp({ id: 'new' }), opp({ id: 'a' }), opp({ id: 'b' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    await act(async () => { await result.current.createOpportunity({ name: '新規' }) })
+    await waitFor(() => expect(result.current.opportunities.map((c) => c.id)).toEqual(['new', 'a', 'b']))
+    expect(listCalls).toBe(2)
+  })
+})
