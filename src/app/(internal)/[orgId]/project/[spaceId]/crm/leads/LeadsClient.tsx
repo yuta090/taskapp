@@ -1,0 +1,354 @@
+'use client'
+
+import { useCallback, useMemo, useRef, useState } from 'react'
+import { useSearchParams } from 'next/navigation'
+import { useVirtualizer } from '@tanstack/react-virtual'
+import { CircleDashed } from '@phosphor-icons/react'
+import { toast } from 'sonner'
+import { useCrmInspector } from '@/components/crm/useCrmInspector'
+import { replaceQuery } from '@/components/crm/replaceQuery'
+import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
+import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
+import { useCrmLeads, CRM_LEADS_MAX_ROWS } from '@/lib/hooks/useCrmLeads'
+import { useCrmLeadStatuses } from '@/lib/hooks/useCrmLeadStatuses'
+import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
+import type { OwnerFilter } from '@/lib/crm/accountSearch'
+import { isLeadUntouched, LEAD_UNTOUCHED_LABEL } from '@/lib/crm/followUp'
+import { filterLeads, LEAD_STATUS_VIEWS, type LeadStatusView } from '@/lib/crm/leadSearch'
+import { formatMonthDayJst } from '@/lib/crm/time'
+import type { CrmLead } from '@/types/database'
+
+interface LeadsClientProps {
+  orgId: string
+  spaceId: string
+}
+
+const ROW_HEIGHT = 44
+const SKELETON_ROWS = 8
+// 列の幅（ヘッダーと行で同じにする）。列は 氏名 → 会社名 → 電話 → 状況 → 担当 → 作成日 → 注意。
+// 右に Inspector（400px）が開くと本体が狭くなるので、広い画面（2xl）だけ全列を出し、
+// md〜は 氏名・会社名・状況・注意、スマホは 氏名・状況 に絞る
+const GRID =
+  'grid grid-cols-[minmax(0,1fr)_88px] md:grid-cols-[minmax(0,1.2fr)_minmax(0,1.2fr)_88px_104px] 2xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1.2fr)_120px_88px_72px_56px_104px] items-center gap-3 px-4'
+const MD_ONLY = 'hidden md:block 2xl:block'
+const WIDE_ONLY = 'hidden 2xl:block'
+
+function errorText(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message ? err.message : fallback
+}
+
+function LeadRowView({
+  lead,
+  statusLabel,
+  ownerName,
+  untouched,
+  selected,
+  onSelect,
+  top,
+}: {
+  lead: CrmLead
+  statusLabel: string
+  ownerName: string
+  untouched: boolean
+  selected: boolean
+  onSelect: (id: string) => void
+  top: number
+}) {
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      aria-pressed={selected}
+      data-testid={`crm-lead-row-${lead.id}`}
+      onClick={() => onSelect(lead.id)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          onSelect(lead.id)
+        }
+      }}
+      style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: ROW_HEIGHT, transform: `translateY(${top}px)` }}
+      className={`${GRID} border-b border-gray-100 cursor-pointer text-sm text-gray-900 transition-colors ${
+        selected ? 'bg-gray-100' : 'hover:bg-gray-50'
+      }`}
+    >
+      <span className="truncate font-medium">{lead.name}</span>
+      <span className={`text-gray-500 truncate ${MD_ONLY}`}>{lead.company}</span>
+      <span className={`text-gray-500 truncate ${WIDE_ONLY}`}>{lead.phone ?? lead.mobile_phone ?? ''}</span>
+      <span className="text-gray-500 truncate">{statusLabel}</span>
+      <span className={`text-gray-500 truncate ${WIDE_ONLY}`}>{ownerName}</span>
+      <span className={`text-gray-400 text-xs tabular-nums ${WIDE_ONLY}`}>{formatMonthDayJst(lead.created_at)}</span>
+      <span className={`min-w-0 ${MD_ONLY}`}>
+        {untouched && (
+          // 色だけに頼らず、アイコンと文言を併記する
+          <span
+            title={LEAD_UNTOUCHED_LABEL}
+            className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-orange-100 bg-orange-50 px-2 py-0.5 text-2xs font-medium text-orange-ink"
+          >
+            <CircleDashed aria-hidden />
+            {LEAD_UNTOUCHED_LABEL}
+          </span>
+        )}
+      </span>
+    </div>
+  )
+}
+
+export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
+  const searchParams = useSearchParams()
+
+  // 絞り込みと選択（URL に残す。入口の既定は「全員」・状況は「すべて」・取引開始済みは出さない）
+  const initialOwner = searchParams.get('owner')
+  const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>(initialOwner && initialOwner !== '' ? initialOwner : 'all')
+  const [statusView, setStatusView] = useState<LeadStatusView>('all')
+  const [includeConverted, setIncludeConverted] = useState(searchParams.get('converted') === '1')
+  const [selectedId, setSelectedId] = useState<string | null>(searchParams.get('lead'))
+
+  // リードの読み込みは自分のチェックの確認を待たない（権限が無ければ RLS が 0 件を返す）。同じ階層で並べて始める
+  const { meId } = useCrmPermissions(orgId, spaceId)
+  const { rows: mineRows } = useCrmAccessMine(orgId)
+  const { canWrite } = selectMyAccess(mineRows, spaceId)
+  const { leads, convertedLeads, isPending, isLoadingError, truncated, createLead } = useCrmLeads({
+    spaceId,
+    orgId,
+    meId,
+    includeConverted,
+  })
+  const { defaultStatus, statusLabels } = useCrmLeadStatuses({ spaceId })
+  const { ownerNameById, owners } = useCrmOwners({ spaceId, orgId, meId })
+  const defaultStatusName = defaultStatus?.api_name ?? null
+
+  const [draftLastName, setDraftLastName] = useState('')
+  const [draftCompany, setDraftCompany] = useState('')
+  const lastNameRef = useRef<HTMLInputElement>(null)
+  const companyRef = useRef<HTMLInputElement>(null)
+
+  const changeOwnerFilter = useCallback((next: OwnerFilter) => {
+    setOwnerFilter(next)
+    replaceQuery('owner', next === 'all' ? null : next)
+  }, [])
+
+  const changeIncludeConverted = useCallback((next: boolean) => {
+    setIncludeConverted(next)
+    replaceQuery('converted', next ? '1' : null)
+  }, [])
+
+  const select = useCallback((id: string | null) => {
+    setSelectedId(id)
+    replaceQuery('lead', id)
+  }, [])
+
+  // 未変換 + （チェックを付けたとき）取引開始済み。変換の直後は同じ行が両方に入りうるので、id で 1 件にして更新の新しい順に並べる
+  const rows = useMemo(() => {
+    if (!includeConverted) return leads
+    const seen = new Set<string>()
+    const merged: CrmLead[] = []
+    for (const lead of [...leads, ...convertedLeads]) {
+      if (seen.has(lead.id)) continue
+      seen.add(lead.id)
+      merged.push(lead)
+    }
+    return merged.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
+  }, [leads, convertedLeads, includeConverted])
+
+  const visible = useMemo(
+    () => filterLeads(rows, { ownerFilter, meId, statusView, includeConverted, defaultStatus: defaultStatusName }),
+    [rows, ownerFilter, meId, statusView, includeConverted, defaultStatusName]
+  )
+
+  // 右の Inspector（取引の開始のパネルもここ）
+  useCrmInspector({
+    orgId,
+    spaceId,
+    selection: selectedId ? { kind: 'lead', id: selectedId } : null,
+    onClose: () => select(null),
+    includeConvertedLeads: includeConverted,
+  })
+
+  const submitCreate = useCallback(() => {
+    if (!canWrite) return
+    const lastName = draftLastName.trim()
+    const company = draftCompany.trim()
+    // 姓と会社名はどちらも要る。足りない方の欄へ進める
+    if (lastName === '') {
+      lastNameRef.current?.focus()
+      return
+    }
+    if (company === '') {
+      companyRef.current?.focus()
+      return
+    }
+    setDraftLastName('')
+    setDraftCompany('')
+    createLead({ last_name: lastName, company, owner_id: meId })
+      .then((created) => select(created.id))
+      .catch((err) => {
+        // 失敗したら、打った内容を入力欄へ戻す
+        setDraftLastName((current) => (current === '' ? lastName : current))
+        setDraftCompany((current) => (current === '' ? company : current))
+        toast.error(errorText(err, 'リードを作れませんでした'))
+      })
+  }, [draftLastName, draftCompany, canWrite, createLead, meId, select])
+
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const virtualizer = useVirtualizer({
+    count: visible.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => ROW_HEIGHT,
+    overscan: 12,
+    getItemKey: (index) => visible[index]?.id ?? index,
+  })
+
+  const ownerSelectValue = ownerFilter === 'me' || ownerFilter === 'all' ? '' : ownerFilter
+  const toggleClass = (active: boolean) =>
+    `h-7 px-2.5 text-xs font-medium rounded-md border transition-colors ${
+      active ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-surface text-gray-700 border-gray-200 hover:bg-gray-50'
+    }`
+  const createInputClass =
+    'w-full h-8 px-3 text-sm text-gray-900 bg-surface border border-dashed border-gray-300 rounded-md hover:border-gray-400 focus:outline-none focus:border-solid focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500'
+
+  const showSkeleton = isPending && rows.length === 0
+  const now = new Date()
+
+  return (
+    <div className="flex-1 min-h-0 flex flex-col bg-surface">
+      {/* 絞り込み */}
+      <div className="flex flex-wrap items-center gap-2 px-4 py-2 border-b border-gray-100">
+        <span className="text-xs text-gray-500">担当</span>
+        <button type="button" aria-pressed={ownerFilter === 'me'} onClick={() => changeOwnerFilter('me')} className={toggleClass(ownerFilter === 'me')}>
+          自分
+        </button>
+        <button type="button" aria-pressed={ownerFilter === 'all'} onClick={() => changeOwnerFilter('all')} className={toggleClass(ownerFilter === 'all')}>
+          全員
+        </button>
+        <select
+          aria-label="担当者を選ぶ"
+          value={ownerSelectValue}
+          onChange={(e) => changeOwnerFilter(e.target.value === '' ? 'all' : e.target.value)}
+          className="h-7 px-2 text-xs text-gray-700 bg-surface border border-gray-200 rounded-md"
+        >
+          <option value="">担当者</option>
+          {owners.map((o) => (
+            <option key={o.id} value={o.id}>
+              {o.name}
+            </option>
+          ))}
+        </select>
+
+        <span className="ml-2 text-xs text-gray-500">状況</span>
+        {LEAD_STATUS_VIEWS.map((view) => (
+          <button
+            key={view.id}
+            type="button"
+            aria-pressed={statusView === view.id}
+            onClick={() => setStatusView(view.id)}
+            className={toggleClass(statusView === view.id)}
+          >
+            {view.label}
+          </button>
+        ))}
+
+        <label className="ml-2 flex items-center gap-1.5 text-xs text-gray-700">
+          <input type="checkbox" checked={includeConverted} onChange={(e) => changeIncludeConverted(e.target.checked)} />
+          取引開始済みも
+        </label>
+      </div>
+
+      <div className="flex items-center gap-4 px-4 py-1.5 border-b border-gray-100 text-xs text-gray-500">
+        <span className="tabular-nums">{visible.length} 件</span>
+      </div>
+
+      {/* 作成の 1 行（編集できる人だけ）: 姓 + 会社名を打って Enter */}
+      {canWrite && (
+        <div
+          className="flex flex-col gap-2 px-4 py-2 border-b border-gray-100 md:flex-row"
+          onKeyDown={(e) => {
+            // 日本語の変換を確定する Enter では作らない
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              e.preventDefault()
+              submitCreate()
+            }
+          }}
+        >
+          <input
+            ref={lastNameRef}
+            type="text"
+            aria-label="姓を入力"
+            placeholder="姓を入力"
+            value={draftLastName}
+            onChange={(e) => setDraftLastName(e.target.value)}
+            className={`md:w-48 ${createInputClass}`}
+          />
+          <input
+            ref={companyRef}
+            type="text"
+            aria-label="会社名を入力"
+            placeholder="会社名を入力して Enter"
+            value={draftCompany}
+            onChange={(e) => setDraftCompany(e.target.value)}
+            className={`flex-1 min-w-0 ${createInputClass}`}
+          />
+        </div>
+      )}
+
+      {/* 一覧のヘッダー */}
+      <div
+        data-testid="crm-leads-header"
+        className={`${GRID} h-8 border-b border-gray-200 bg-gray-50 text-2xs font-medium text-gray-500`}
+      >
+        <span>氏名</span>
+        <span className={MD_ONLY}>会社名</span>
+        <span className={WIDE_ONLY}>電話</span>
+        <span>状況</span>
+        <span className={WIDE_ONLY}>担当</span>
+        <span className={WIDE_ONLY}>作成日</span>
+        <span className={MD_ONLY}>注意</span>
+      </div>
+
+      {/* 一覧（仮想化。5,000 件でも描くのは見える分だけ） */}
+      <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto">
+        {showSkeleton ? (
+          <div data-testid="crm-leads-skeleton" aria-hidden>
+            {Array.from({ length: SKELETON_ROWS }, (_, i) => (
+              <div key={i} className="h-11 border-b border-gray-100 px-4 flex items-center">
+                <div className="h-3 w-48 rounded bg-gray-100" />
+              </div>
+            ))}
+          </div>
+        ) : isLoadingError && rows.length === 0 ? (
+          <p className="px-4 py-8 text-sm text-gray-500">リードを読み込めませんでした。画面を開き直してください。</p>
+        ) : rows.length === 0 ? (
+          <p className="px-4 py-8 text-sm text-gray-500">
+            リードがまだありません。{canWrite && '上の欄に姓と会社名を入れ、Enter を押すと作れます。'}
+          </p>
+        ) : visible.length === 0 ? (
+          <p className="px-4 py-8 text-sm text-gray-500">条件に合うリードはありません</p>
+        ) : (
+          <div style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
+            {virtualizer.getVirtualItems().map((vItem) => {
+              const lead = visible[vItem.index]
+              if (!lead) return null
+              return (
+                <LeadRowView
+                  key={lead.id}
+                  lead={lead}
+                  statusLabel={statusLabels.get(lead.status) ?? lead.status}
+                  ownerName={lead.owner_id ? (ownerNameById.get(lead.owner_id) ?? '') : ''}
+                  untouched={isLeadUntouched(lead, defaultStatusName, now)}
+                  selected={lead.id === selectedId}
+                  onSelect={select}
+                  top={vItem.start}
+                />
+              )
+            })}
+          </div>
+        )}
+        {truncated && (
+          <p className="px-4 py-3 text-xs text-gray-500">
+            更新の新しい {CRM_LEADS_MAX_ROWS.toLocaleString('ja-JP')} 件までを表示しています。
+          </p>
+        )}
+      </div>
+    </div>
+  )
+}
