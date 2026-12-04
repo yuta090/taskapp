@@ -139,7 +139,7 @@ export function nextOpenTodo<T extends FollowUpTask>(tasks: readonly T[]): T | n
   return best
 }
 
-/** リードの「未着手」とみなす日数（これを超えたら注意）。Portal と同じ 3 日 */
+/** リードの「未着手」とみなす日数（この日数がたったら注意）。Portal と同じ 3 日 */
 export const UNTOUCHED_LEAD_DAYS = 3
 
 /** リードの注意バッジの文言 */
@@ -153,7 +153,7 @@ function daysBetweenYmd(fromYmd: string, toYmd: string): number {
 }
 
 /**
- * リードが「未着手 3 日超」か。状況が既定のまま（手を付けていない）で、作成から 3 日を超えたもの。
+ * リードが「未着手 3 日」か。状況が既定のまま（手を付けていない）で、作成から 3 日以上たったもの。
  * 日数は日本の日付で数える（作成日の翌日が 1 日目）。取引開始済みは対象外。
  *
  * @param defaultStatus 既定の状況（is_default）の api_name。読めていなければ null（判定しない）
@@ -166,5 +166,5 @@ export function isLeadUntouched(
   if (lead.is_converted || defaultStatus == null || lead.status !== defaultStatus) return false
   const created = new Date(lead.created_at)
   if (Number.isNaN(created.getTime())) return false
-  return daysBetweenYmd(todayJstYmd(created), todayJstYmd(now)) > UNTOUCHED_LEAD_DAYS
+  return daysBetweenYmd(todayJstYmd(created), todayJstYmd(now)) >= UNTOUCHED_LEAD_DAYS
 }
