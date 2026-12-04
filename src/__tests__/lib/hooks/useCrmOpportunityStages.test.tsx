@@ -2,7 +2,7 @@ import React from 'react'
 import { describe, it, expect, vi } from 'vitest'
 import { renderHook, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { makeSupabaseMock, opArgs, type RecordedCall } from './crmSupabaseMock'
+import { makeSupabaseMock, opArgs, type MockHandler } from './crmSupabaseMock'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
 import type { CrmOpportunityStage } from '@/types/database'
 
@@ -39,7 +39,7 @@ function stage(api: string, sort: number, over: Partial<CrmOpportunityStage> = {
   }
 }
 
-function setup(handler: (call: RecordedCall) => { data: unknown; error: unknown }) {
+function setup(handler: MockHandler) {
   const mock = makeSupabaseMock(handler)
   mocks.client = mock.client
   return mock
