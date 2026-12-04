@@ -115,6 +115,23 @@ commit;
 SQL
 A_PID=$!
 sleep 0.7
+# C: 変換の途中で、同じリードに活動を付ける → 変換の完了を待ってから 22023
+psql "$conn" -qtA -v ON_ERROR_STOP=1 > "$WORK/conc_c.out" 2>&1 <<SQL &
+begin;
+set local role authenticated;
+select set_config('request.jwt.claims', '$CLAIMS', true);
+do \$\$
+declare t0 timestamptz := clock_timestamp();
+begin
+  insert into public.crm_activities (space_id, org_id, sobject, subject, who_lead_id)
+  values ('$S1', 'a1000000-0000-0000-0000-000000000001', 'Task', '変換中の電話', '$L9');
+  raise notice 'c=ok waited=%', (clock_timestamp() - t0 > interval '0.5 second')::text;
+exception when others then
+  raise notice 'c=% waited=%', sqlstate, (clock_timestamp() - t0 > interval '0.5 second')::text;
+end \$\$;
+commit;
+SQL
+C_PID=$!
 psql "$conn" -qtA -v ON_ERROR_STOP=1 > "$WORK/conc_b.out" 2>&1 <<SQL || true
 begin;
 set local role authenticated;
@@ -130,6 +147,9 @@ end \$\$;
 commit;
 SQL
 wait "$A_PID" || true
+wait "$C_PID" || true
+C_LINE="$(grep -m1 -o 'c=.*' "$WORK/conc_c.out" || true)"
+if [ "$C_LINE" = "c=22023 waited=true" ]; then record "PASS[conc_activity_waits_then_22023]: $C_LINE"; else record "FAIL[conc_activity_waits_then_22023]: got ${C_LINE:-<none>}"; fi
 A_LINE="$(grep -m1 '^a=' "$WORK/conc_a.out" || true)"
 if [ "$A_LINE" = "a=true" ]; then record "PASS[conc_first_converts]: $A_LINE"; else record "FAIL[conc_first_converts]: got ${A_LINE:-<none>} $(head -3 "$WORK/conc_a.out")"; fi
 B_LINE="$(grep -m1 -o 'b=.*' "$WORK/conc_b.out" || true)"

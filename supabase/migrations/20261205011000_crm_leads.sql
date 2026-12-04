@@ -292,7 +292,46 @@ create index if not exists crm_activities_who_lead_idx
 
 grant insert (who_lead_id), update (who_lead_id) on table public.crm_activities to authenticated;
 
--- ロールバック（節 5）: revoke insert (who_lead_id), update (who_lead_id) on table public.crm_activities from authenticated;
+-- 変換済みのリードには活動を付けさせない（画面・service role・取り込みとも 22023）。
+--   リードを for share で読むので、変換の途中（リードを for update で押さえている間）に足した活動は、変換の完了を待ってから断られる。
+--   ロックなしの確認では、待ったあとに古い行を見て通ってしまう。who_lead_id を変えたときだけ見る（空にするのは変換の付け替え）。
+--   definer: for share には update の権限が要り、RLS の update のポリシー（not is_converted）にも阻まれるため。実行権は誰にも付けない。
+create or replace function public.crm_activities_lead_open()
+  returns trigger
+  language plpgsql
+  security definer
+  set search_path = public
+as $$
+declare
+  v_converted boolean;
+begin
+  if new.who_lead_id is null
+     or (tg_op = 'UPDATE' and new.who_lead_id is not distinct from old.who_lead_id) then
+    return new;
+  end if;
+  select l.is_converted into v_converted
+    from public.crm_leads l
+   where l.id = new.who_lead_id and l.space_id = new.space_id
+     for share;
+  if coalesce(v_converted, false) then
+    raise exception 'lead already converted' using errcode = '22023';
+  end if;
+  return new;
+end;
+$$;
+
+comment on function public.crm_activities_lead_open() is
+  'トリガー（crm_activities・before insert or update of who_lead_id）: 変換済みのリードに活動を付けようとしたら 22023。リードを for share で読み、変換と競合したら完了を待つ';
+
+revoke all on function public.crm_activities_lead_open() from public, anon, authenticated, service_role;
+
+create or replace trigger crm_activities_lead_open
+  before insert or update of who_lead_id on public.crm_activities
+  for each row execute function public.crm_activities_lead_open();
+
+-- ロールバック（節 5）: drop trigger if exists crm_activities_lead_open on public.crm_activities;
+--   drop function if exists public.crm_activities_lead_open();
+--   revoke insert (who_lead_id), update (who_lead_id) on table public.crm_activities from authenticated;
 --   drop index if exists public.crm_activities_who_lead_idx;
 --   alter table public.crm_activities drop constraint if exists crm_activities_who_lead_fkey;
 
@@ -479,7 +518,8 @@ begin
 
   if p_owner_id is not null
      and not exists (select 1 from public.crm_space_access a
-                      where a.space_id = v_lead.space_id and a.org_id = v_lead.org_id and a.user_id = p_owner_id) then
+                      where a.space_id = v_lead.space_id and a.org_id = v_lead.org_id and a.user_id = p_owner_id
+                        and public._actor_is_space_internal(p_owner_id, v_lead.space_id, v_lead.org_id)) then
     raise exception 'owner has no crm access in this space' using errcode = '22023';
   end if;
   v_owner := coalesce(p_owner_id, v_lead.owner_id, p_actor);
@@ -654,6 +694,97 @@ grant execute on function public.rpc_crm_lead_convert_as(uuid, uuid, uuid, text,
 -- 節 9: カタログの確認（public.crm_% の全表。1 つでも欠ければ migration ごと止める）
 -- =============================================================================
 
+-- PR1 の crm_assert_catalog に、活動の who_lead_id の列の grant の確認を 1 つ足して置き換える。
+--   PR4（20261204125500）だけを流し直すと、PR4 の列の grant の付け直しで who_lead_id が外れる。
+--   PR4 の最後でもこの関数が呼ばれるので、そこで止まって気づける。それ以外の確認は PR1 と同じ。
+create or replace function public.crm_assert_catalog()
+  returns void
+  language plpgsql
+  set search_path = pg_catalog, public
+as $$
+declare
+  v_bad text;
+begin
+  with t as (
+    select c.oid, c.relname, c.relrowsecurity, c.relacl
+      from pg_class c
+     where c.relnamespace = 'public'::regnamespace and c.relkind in ('r', 'p') and c.relname like 'crm\_%'
+  ), pol_fn as (
+    select p.oid as pol_oid, f.proname
+      from pg_policy p
+      join pg_depend d on d.classid = 'pg_policy'::regclass and d.objid = p.oid and d.refclassid = 'pg_proc'::regclass
+      join pg_proc f on f.oid = d.refobjid and f.pronamespace = 'public'::regnamespace
+     where p.polpermissive
+  ), bad as (
+    select t.relname || ':RLS が無効' as v from t where not t.relrowsecurity
+    union all
+    select t.relname || ':mfa_required_when_enrolled が無い' from t
+     where not exists (
+       select 1 from pg_policy p
+        where p.polrelid = t.oid and p.polname = 'mfa_required_when_enrolled' and not p.polpermissive and p.polcmd = '*'
+          and pg_get_expr(p.polqual, p.polrelid) like '%mfa_satisfied()%'
+          and pg_get_expr(p.polwithcheck, p.polrelid) like '%mfa_satisfied()%')
+    union all
+    select t.relname || ':ポリシー ' || p.polname || ' が 3 関数だけで判定していない' from t join pg_policy p on p.polrelid = t.oid
+     where p.polpermissive
+       and (not exists (select 1 from pol_fn x where x.pol_oid = p.oid
+                         and x.proname in ('app_can_read_crm', 'app_can_write_crm', 'app_can_manage_crm'))
+            or exists (select 1 from pol_fn x where x.pol_oid = p.oid
+                         and x.proname not in ('app_can_read_crm', 'app_can_write_crm', 'app_can_manage_crm')))
+    union all
+    select t.relname || ':anon か PUBLIC に権限がある' from t
+     where exists (select 1 from aclexplode(t.relacl) a where a.grantee in (0, 'anon'::regrole))
+        or exists (select 1 from pg_attribute at, aclexplode(at.attacl) x
+                    where at.attrelid = t.oid and at.attnum > 0 and not at.attisdropped
+                      and x.grantee in (0, 'anon'::regrole))
+    union all
+    select t.relname || ':spaces (id, org_id) への外部キーが無い' from t
+     where not exists (
+       select 1 from pg_constraint k
+        where k.conrelid = t.oid and k.contype = 'f' and k.confrelid = 'public.spaces'::regclass
+          and k.conkey = array[(select attnum from pg_attribute where attrelid = t.oid and attname = 'space_id'),
+                               (select attnum from pg_attribute where attrelid = t.oid and attname = 'org_id')]::int2[]
+          and k.confkey = array[(select attnum from pg_attribute where attrelid = 'public.spaces'::regclass and attname = 'id'),
+                                (select attnum from pg_attribute where attrelid = 'public.spaces'::regclass and attname = 'org_id')]::int2[])
+    union all
+    select t.relname || ':change_log_capture のトリガーが無い' from t
+     where not exists (select 1 from pg_trigger g join pg_proc f on f.oid = g.tgfoid
+                        where g.tgrelid = t.oid and not g.tgisinternal and f.proname = 'change_log_capture'
+                          and f.pronamespace = 'public'::regnamespace)
+    union all
+    select t.relname || ':crm_touch のトリガーが無い' from t
+     where t.relname <> 'crm_space_access'
+       and not exists (select 1 from pg_trigger g join pg_proc f on f.oid = g.tgfoid
+                        where g.tgrelid = t.oid and not g.tgisinternal and f.proname = 'crm_touch'
+                          and f.pronamespace = 'public'::regnamespace)
+    union all
+    select t.relname || ':authenticated に表単位の insert / update がある（列の grant にする）' from t
+     where has_table_privilege('authenticated', t.oid, 'insert') or has_table_privilege('authenticated', t.oid, 'update')
+    union all
+    select t.relname || ':この表を読むビュー・マテビューがある（RLS を素通りしうる）' from t
+     where exists (select 1 from pg_depend d join pg_rewrite r on r.oid = d.objid
+                    where d.classid = 'pg_rewrite'::regclass and d.refclassid = 'pg_class'::regclass
+                      and d.refobjid = t.oid and r.ev_class <> t.oid)
+    union all
+    select 'crm_activities:who_lead_id の列の grant（insert / update）が authenticated に無い（PR4 だけ流し直した？ PR5 も流す）'
+     where exists (select 1 from pg_constraint k
+                    where k.conrelid = to_regclass('public.crm_activities') and k.conname = 'crm_activities_who_lead_fkey')
+       and not (has_column_privilege('authenticated', 'public.crm_activities', 'who_lead_id', 'insert')
+                and has_column_privilege('authenticated', 'public.crm_activities', 'who_lead_id', 'update'))
+  )
+  select string_agg(v, ', ' order by v) into v_bad from bad;
+
+  if v_bad is not null then
+    raise exception 'crm catalog check: %', v_bad;
+  end if;
+end;
+$$;
+
+comment on function public.crm_assert_catalog() is
+  'migration 専用: public.crm_% の全表の RLS・mfa・ポリシーの関数・権限・外部キー・トリガー・ビューと、活動の who_lead_id の列の grant を確かめ、欠けがあれば例外';
+
+revoke all on function public.crm_assert_catalog() from public, anon, authenticated, service_role;
+
 select public.crm_assert_catalog();
 
 
@@ -664,6 +795,9 @@ select public.crm_assert_catalog();
 --   drop function if exists public.rpc_crm_lead_convert(uuid, uuid, text, boolean, text, uuid);
 --   drop function if exists public._crm_lead_convert_impl(uuid, uuid, uuid, text, boolean, text, uuid);
 --   drop function if exists public._actor_can_write_crm(uuid, uuid, uuid);
+--   drop trigger if exists crm_activities_lead_open on public.crm_activities;
+--   drop function if exists public.crm_activities_lead_open();
+--   crm_assert_catalog は 20261203130323_crm_access_accounts.sql の定義で create or replace し直す
 --   revoke insert (who_lead_id), update (who_lead_id) on table public.crm_activities from authenticated;
 --   alter table public.crm_activities drop constraint if exists crm_activities_who_lead_fkey;
 --   drop index if exists public.crm_activities_who_lead_idx;

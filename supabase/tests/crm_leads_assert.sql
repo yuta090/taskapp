@@ -380,6 +380,12 @@ select test.check('c_other_org_account', test.as('authenticated', :'wr', test.q_
 select test.check('c_missing_account', test.as('authenticated', :'wr', test.q_conv(:'L2', 'e1000000-0000-0000-0000-0000000000ff')), 'error:23503');
 -- 担当がこの space でチェックの無い人なら断る
 select test.check('c_owner_without_access', test.as('authenticated', :'wr', test.q_conv(:'L2', null, null, true, null, :'mem')), 'error:22023');
+-- チェックの行が残ったまま相手先（space の client）になった人も担当にできない（トリガーを止めて行を残す）
+select test.pg(format('alter table public.crm_space_access disable trigger user'));
+select test.pg(format('insert into public.crm_space_access (space_id, org_id, user_id, can_write) values (%L, %L, %L, false)', :'S1', :'O1', :'cl'));
+select test.pg(format('alter table public.crm_space_access enable trigger user'));
+select test.check('c_owner_client_with_stale_access', test.as('authenticated', :'wr', test.q_conv(:'L2', null, null, true, null, :'cl')), 'error:22023');
+select test.pg(format('delete from public.crm_space_access where space_id = %L and user_id = %L', :'S1', :'cl'));
 select test.check('c_failed_leaves_nothing', test.s1_counts(), '1/0/0');
 select test.check('c_failed_lead_untouched', test.lead_state(:'L2'), 'false/未対応/-/false/false/false');
 select test.check('c_failed_activity_untouched', test.pg(format(
@@ -414,6 +420,18 @@ select test.check('c_lead_updated_by', test.pg(format('select updated_by::text f
 -- 2 回目は 22023。何も増えない
 select test.check('c_second_time', test.as('authenticated', :'wr', test.q_conv(:'L1')), 'error:22023');
 select test.check('c_second_time_counts', test.s1_counts(), '2/1/1');
+-- 変換済みのリードには活動を付けられない（画面・service role とも 22023）
+select test.check('c_converted_activity_insert', test.as('authenticated', :'wr', format(
+  'insert into public.crm_activities (space_id, org_id, sobject, subject, who_lead_id) values (%L,%L,%L,%L,%L)',
+  :'S1', :'O1', 'Task', '変換後の電話', :'L1')), 'error:22023');
+select test.check('c_converted_activity_update', test.as('authenticated', :'wr', format(
+  'update public.crm_activities set who_lead_id = %L where id = %L', :'L1', :'T3')), 'error:22023');
+select test.check('c_converted_activity_service_role', test.as('service_role', null, format(
+  'insert into public.crm_activities (space_id, org_id, sobject, subject, who_lead_id) values (%L,%L,%L,%L,%L)',
+  :'S1', :'O1', 'Task', '取り込み', :'L1')), 'error:22023');
+-- 未変換のリードの活動は、ほかの列を直しても通る
+select test.check('c_unconverted_activity_other_col', test.as('authenticated', :'wr', format(
+  'update public.crm_activities set subject = %L where id = %L', '別のリード（直した）', :'T3')), 'rows:1');
 -- 変換済みは画面から更新できない（RLS で 0 行）
 select test.check('c_converted_update', test.as('authenticated', :'wr', format(
   'update public.crm_leads set description = %L where id = %L', '書き換え', :'L1')), 'rows:0');
@@ -632,6 +650,12 @@ select test.check('cat_lead_no_violations', test.table_violations('crm_leads'), 
 select test.check('cat_ls_no_violations', test.table_violations('crm_lead_statuses'), '');
 select test.check('cat_act_no_violations', test.table_violations('crm_activities'), '');
 select test.check('cat_assert_fn_ok', test.pg('select public.crm_assert_catalog()::text'), '');
+-- PR4 だけ流し直して who_lead_id の列の grant が外れたら、カタログの確認で止まる（例外なら revoke も巻き戻る）
+select test.check('cat_assert_catches_who_lead_grant', test.pg(
+  'do $d$ begin revoke insert (who_lead_id), update (who_lead_id) on table public.crm_activities from authenticated; perform public.crm_assert_catalog(); end $d$'),
+  'error:P0001');
+select test.pg('grant insert (who_lead_id), update (who_lead_id) on table public.crm_activities to authenticated');
+select test.check('cat_who_lead_grant_kept', test.col_priv('authenticated', 'public.crm_activities', 'who_lead_id', 'insert'), 'true');
 select test.check('cat_lead_triggers', (select coalesce(string_agg(tgname, ',' order by tgname), '') from pg_trigger
   where tgrelid = to_regclass('public.crm_leads') and not tgisinternal),
   'change_log_capture,crm_leads_sync_status,crm_touch');
