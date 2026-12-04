@@ -184,19 +184,23 @@ describe('isLeadUntouched（リードの未着手 3 日超）', () => {
     expect(LEAD_UNTOUCHED_LABEL).toBe('未着手3日')
   })
 
-  it('状況が既定のまま、作成から 3 日を超えたら true（日本の日付で数える）', () => {
+  it('状況が既定のまま、作成から 3 日以上たったら true（日本の日付で数える）', () => {
     expect(isLeadUntouched(lead(), '未対応', NOW)).toBe(true) // 12/01 → 12/05 = 4 日
   })
 
-  it('ちょうど 3 日はまだ false（超えていない）', () => {
-    expect(isLeadUntouched(lead({ created_at: '2026-12-02T01:00:00Z' }), '未対応', NOW)).toBe(false)
+  it('ちょうど 3 日で true（Portal と同じく 3 日目から印を出す）', () => {
+    expect(isLeadUntouched(lead({ created_at: '2026-12-02T01:00:00Z' }), '未対応', NOW)).toBe(true)
+  })
+
+  it('2 日はまだ false', () => {
+    expect(isLeadUntouched(lead({ created_at: '2026-12-03T01:00:00Z' }), '未対応', NOW)).toBe(false)
   })
 
   it('日付の境目は日本時間で見る（UTC の 14:59 はまだ同じ日）', () => {
-    // JST 12/01 23:59 作成 → 12/05 まで 4 日
-    expect(isLeadUntouched(lead({ created_at: '2026-12-01T14:59:59Z' }), '未対応', NOW)).toBe(true)
-    // JST 12/02 00:00 作成 → 12/05 まで 3 日
-    expect(isLeadUntouched(lead({ created_at: '2026-12-01T15:00:00Z' }), '未対応', NOW)).toBe(false)
+    // JST 12/02 23:59 作成 → 12/05 まで 3 日
+    expect(isLeadUntouched(lead({ created_at: '2026-12-02T14:59:59Z' }), '未対応', NOW)).toBe(true)
+    // JST 12/03 00:00 作成 → 12/05 まで 2 日
+    expect(isLeadUntouched(lead({ created_at: '2026-12-02T15:00:00Z' }), '未対応', NOW)).toBe(false)
   })
 
   it('状況を変えたリードは対象外', () => {
