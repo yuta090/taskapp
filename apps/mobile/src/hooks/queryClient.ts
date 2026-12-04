@@ -8,7 +8,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage'
 import { createAsyncStoragePersister } from '@tanstack/query-async-storage-persister'
 import { focusManager, QueryClient } from '@tanstack/react-query'
 import { AppState } from 'react-native'
-import { shouldPersistQuery } from '~/lib/persistPolicy'
+import { markRestoredQueriesStale, shouldPersistQuery } from '~/lib/persistPolicy'
 
 export const queryClient = new QueryClient({
   defaultOptions: {
@@ -27,10 +27,16 @@ focusManager.setEventListener((handleFocus) => {
   return () => subscription.remove()
 })
 
-export const persister = createAsyncStoragePersister({
+const storagePersister = createAsyncStoragePersister({
   storage: AsyncStorage,
   key: 'agentpm-query-cache',
 })
+
+/** 戻した一覧は先に出しつつ、必ず 1 回読み直す（理由は markRestoredQueriesStale） */
+export const persister = {
+  ...storagePersister,
+  restoreClient: async () => markRestoredQueriesStale(await storagePersister.restoreClient()),
+}
 
 /** 端末に書くものの条件（本文つきの Wiki ページは書かない。理由は persistPolicy.ts） */
 export const dehydrateOptions = { shouldDehydrateQuery: shouldPersistQuery }
