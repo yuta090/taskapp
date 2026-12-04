@@ -1,7 +1,7 @@
 import React, { useEffect, useReducer } from 'react'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, waitFor, act } from '@testing-library/react'
-import { useQueryClient, dehydrate, QueryClient as RQQueryClient, type QueryClient } from '@tanstack/react-query'
+import { useQueryClient, useQuery, dehydrate, QueryClient as RQQueryClient, type QueryClient } from '@tanstack/react-query'
 import type { PersistedClient } from '@tanstack/react-query-persist-client'
 import { QueryProvider, PERSIST_BUSTER } from '@/components/providers/QueryProvider'
 
@@ -1357,5 +1357,110 @@ describe('QueryProvider — 永続化の間引き(1秒デバウンス)と粘着�
     })
 
     expect(idbDel).toHaveBeenCalledWith(scopedKey('user-A'))
+  })
+})
+
+describe('QueryProvider — 復元したキャッシュは表示したあと取り直す', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    idbGet.mockResolvedValue(undefined)
+    idbKeys.mockResolvedValue([])
+    mockGetSession.mockResolvedValue({ data: { session: sessionFor('user-A') } })
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  function restoreFrom(entries: Array<{ queryKey: unknown[]; data: unknown }>) {
+    const persisted = buildPersistedClient(entries)
+    idbGet.mockImplementation(async (key: string) => (key === scopedKey('user-A') ? persisted : undefined))
+  }
+
+  function Reader({
+    queryKey,
+    queryFn,
+    staleTime,
+  }: {
+    queryKey: unknown[]
+    queryFn: () => Promise<unknown>
+    staleTime?: number
+  }) {
+    // staleTime: undefined を明示すると QueryProvider の既定(2分)を上書きして 0 になるため、指定があるときだけ渡す
+    const { data } = useQuery({ queryKey, queryFn, retry: false, ...(staleTime !== undefined ? { staleTime } : {}) })
+    return <div data-testid="rows">{data === undefined ? 'none' : JSON.stringify(data)}</div>
+  }
+
+  function renderReader(props: React.ComponentProps<typeof Reader>) {
+    return render(
+      <QueryProvider>
+        <Reader {...props} />
+      </QueryProvider>
+    )
+  }
+
+  it('staleTime 内の保存でも、先に保存の内容を出し、1回取り直して新しい内容に置き換える', async () => {
+    restoreFrom([{ queryKey: ['rows', 'a'], data: ['old'] }])
+    let resolveFetch!: (v: string[]) => void
+    const queryFn = vi.fn(() => new Promise<string[]>((resolve) => { resolveFetch = resolve }))
+
+    const { getByTestId } = renderReader({ queryKey: ['rows', 'a'], queryFn })
+
+    // 取り直しが返る前は、保存の内容が出ている
+    await waitFor(() => expect(queryFn).toHaveBeenCalledTimes(1))
+    expect(getByTestId('rows').textContent).toBe('["old"]')
+
+    await act(async () => { resolveFetch(['new']) })
+    await waitFor(() => expect(getByTestId('rows').textContent).toBe('["new"]'))
+    expect(queryFn).toHaveBeenCalledTimes(1)
+  })
+
+  it('自前で staleTime 5分を持つクエリでも取り直す', async () => {
+    restoreFrom([{ queryKey: ['rows', 'long'], data: ['old'] }])
+    const queryFn = vi.fn(async () => ['new'])
+
+    const { getByTestId } = renderReader({ queryKey: ['rows', 'long'], queryFn, staleTime: 5 * 60_000 })
+
+    await waitFor(() => expect(getByTestId('rows').textContent).toBe('["new"]'))
+    expect(queryFn).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['Notion のマッピング提案', ['notionMappingProposal', 'org', 'conn', 'db']],
+    ['kintone のマッピング提案', ['kintoneMappingProposal', 'org', 'conn', 'app']],
+    ['チャンネルの履歴', ['channelMessages', 'org', 'space']],
+  ])('除外リストの %s は取り直さない', async (_label, queryKey) => {
+    restoreFrom([{ queryKey, data: ['old'] }])
+    const queryFn = vi.fn(async () => ['new'])
+
+    const { getByTestId } = renderReader({ queryKey, queryFn, staleTime: 5 * 60_000 })
+
+    await waitFor(() => expect(getByTestId('rows').textContent).toBe('["old"]'))
+    // 取り直しが走る余地を与えてから確かめる
+    await new Promise((r) => setTimeout(r, 50))
+    expect(queryFn).not.toHaveBeenCalled()
+    expect(getByTestId('rows').textContent).toBe('["old"]')
+  })
+
+  it('currentUser は取り直さない', async () => {
+    const queryFn = vi.fn(async () => ({ id: 'other' }))
+
+    const { getByTestId } = renderReader({ queryKey: ['currentUser'], queryFn })
+
+    // restoreClient が getSession() の結果を入れる
+    await waitFor(() => expect(getByTestId('rows').textContent).toContain('user-A'))
+    await new Promise((r) => setTimeout(r, 50))
+    expect(queryFn).not.toHaveBeenCalled()
+  })
+
+  it('取り直しが失敗しても、保存の内容は表示に残る', async () => {
+    restoreFrom([{ queryKey: ['rows', 'fail'], data: ['old'] }])
+    const queryFn = vi.fn(async (): Promise<string[]> => { throw new Error('offline') })
+
+    const { getByTestId } = renderReader({ queryKey: ['rows', 'fail'], queryFn })
+
+    await waitFor(() => expect(queryFn).toHaveBeenCalledTimes(1))
+    await new Promise((r) => setTimeout(r, 50))
+    expect(getByTestId('rows').textContent).toBe('["old"]')
   })
 })
