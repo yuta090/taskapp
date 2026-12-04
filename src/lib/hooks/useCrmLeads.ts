@@ -293,13 +293,19 @@ export function useCrmLeads({ spaceId, orgId, meId = null, enabled = true, inclu
       const neverLoaded = await cancelInFlightList()
       // 取引開始済みのリードは未変換の一覧に無い。DB も更新を断る（読むだけ）
       const current = queryClient.getQueryData<CrmLead[]>(queryKey)?.find((r) => r.id === id)
-      if (!current || current.is_converted) throw new Error('取引開始済みのリードは更新できません')
+      if (!current || current.is_converted) {
+        // 読み込み中の取得を止めたので、断るときも古い印を付ける（初回なら取り直す）
+        void markListStale(neverLoaded)
+        throw new Error('取引開始済みのリードは更新できません')
+      }
       // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）。
       // 表示名・電話の数字も、直した項目から作り直した分だけ一緒に戻す
       const previous: Partial<CrmLead> = {}
       for (const key of keys) (previous as Record<string, unknown>)[key] = current[key as keyof CrmLead]
       if ('last_name' in patch || 'first_name' in patch) previous.name = current.name
       if ('phone' in patch || 'mobile_phone' in patch) previous.phone_digits = current.phone_digits
+      // 先頭へ出すために書き換える更新日時も、失敗したら戻す
+      previous.updated_at = current.updated_at
 
       const now = localTimestamp()
       // 直した行は先頭へ（読み込みの並び＝updated_at の新しい順に合わせる）

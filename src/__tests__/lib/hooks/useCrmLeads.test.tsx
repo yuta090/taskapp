@@ -262,6 +262,7 @@ describe('useCrmLeads — 直す・消す（楽観的）', () => {
     })
     const { result } = render(newClient())
     await waitFor(() => expect(result.current.leads).toHaveLength(2))
+    const beforeUpdatedAt = result.current.leads.find((x) => x.id === 'a')?.updated_at
 
     let promise: Promise<void> | undefined
     act(() => {
@@ -275,6 +276,8 @@ describe('useCrmLeads — 直す・消す（楽観的）', () => {
     await act(async () => { await expect(promise).rejects.toThrow('boom') })
     await waitFor(() => expect(result.current.leads.find((x) => x.id === 'a')?.title).toBe('部長'))
     expect(result.current.leads.find((x) => x.id === 'a')?.phone).toBe('03')
+    // 先頭へ出すために書き換えた更新日時も戻す
+    expect(result.current.leads.find((x) => x.id === 'a')?.updated_at).toBe(beforeUpdatedAt)
   })
 
   it('姓・名を直すと表示名も、電話を直すと電話の数字も、手元ですぐ作り直す', async () => {
@@ -311,12 +314,17 @@ describe('useCrmLeads — 直す・消す（楽観的）', () => {
 
   it('取引開始済みのリード（未変換の一覧に無い行）は更新しない', async () => {
     const mock = setup(() => ({ data: [lead({ id: 'a' })], error: null }))
-    const { result } = render(newClient())
+    const qc = newClient()
+    const { result } = render(qc)
     await waitFor(() => expect(result.current.leads).toHaveLength(1))
+    const spy = vi.spyOn(qc, 'invalidateQueries')
     await act(async () => {
       await expect(result.current.updateLead('gone', { title: 'x' })).rejects.toThrow()
     })
     expect(mock.calls.some((c) => hasOp(c, 'update'))).toBe(false)
+    // 読み込み中の取得を止めたので、断るときも古い印を付ける（初回なら取り直す）
+    const keys = spy.mock.calls.map((c) => JSON.stringify((c[0] as { queryKey: unknown }).queryKey))
+    expect(keys).toContain(JSON.stringify(crmQueryKeys.leads(SPACE)))
   })
 
   it('消すと通信の前に消える。失敗したら元の位置へ戻る', async () => {
