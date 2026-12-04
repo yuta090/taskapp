@@ -15,6 +15,7 @@ const ME = 'u-me'
 const mockPerms = vi.fn()
 const mockMine = vi.fn()
 const mockAccounts = vi.fn()
+const mockContacts = vi.fn()
 const mockSpaceAccess = vi.fn()
 const mockMembers = vi.fn()
 const setInspector = vi.fn()
@@ -33,6 +34,7 @@ vi.mock('@/lib/hooks/useCrmAccess', () => ({
   },
 }))
 vi.mock('@/lib/hooks/useCrmAccounts', () => ({ useCrmAccounts: (...a: unknown[]) => mockAccounts(...a) }))
+vi.mock('@/lib/hooks/useCrmContacts', () => ({ useCrmContacts: (...a: unknown[]) => mockContacts(...a) }))
 vi.mock('@/lib/hooks/useSpaceMembers', () => ({ useSpaceMembers: (...a: unknown[]) => mockMembers(...a) }))
 vi.mock('@/components/layout/AppShell', () => ({ useInspector: () => ({ setInspector }) }))
 vi.mock('next/navigation', () => ({ useSearchParams: () => new URLSearchParams() }))
@@ -108,6 +110,16 @@ function setup(opts: { canWrite?: boolean; canRead?: boolean; canManage?: boolea
     updateAccount,
     archiveAccount,
     deleteAccount,
+  })
+  mockContacts.mockReturnValue({
+    contacts: [],
+    isPending: false,
+    isLoadingError: false,
+    error: null,
+    truncated: false,
+    createContact: vi.fn(),
+    updateContact: vi.fn(),
+    deleteContact: vi.fn(),
   })
   mockSpaceAccess.mockReturnValue({
     rows: [

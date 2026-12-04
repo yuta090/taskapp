@@ -15,8 +15,16 @@ interface CrmShellProps {
   children: ReactNode
 }
 
-// PR1 は「取引先」だけ。商談・リード・ToDo・責任者は後の PR で足す
-const TABS = [{ key: 'accounts', label: '取引先' }] as const
+// タブの並びは Portal と同じ（ToDo / 商談 / リード / 取引先 / 責任者）。まだ作っていないタブは implemented を false にして出さない
+// （後の PR で true にするだけで、並びは変わらない）
+const TABS = [
+  { key: 'todos', label: 'ToDo', implemented: false },
+  { key: 'opportunities', label: '商談', implemented: false },
+  { key: 'leads', label: 'リード', implemented: false },
+  { key: 'accounts', label: '取引先', implemented: true },
+  { key: 'contacts', label: '責任者', implemented: true },
+] as const
+const VISIBLE_TABS = TABS.filter((tab) => tab.implemented)
 
 const NO_ACCESS_MESSAGE = '権限がありません（組織の管理者に依頼してください）'
 
@@ -52,7 +60,7 @@ export function CrmShell({ orgId, spaceId, children }: CrmShellProps) {
 
       {!denied && (
         <nav aria-label="営業のタブ" className="flex items-center gap-1 px-4 pt-2 bg-surface border-b border-gray-200 flex-shrink-0">
-          {TABS.map((tab) => {
+          {VISIBLE_TABS.map((tab) => {
             const href = `${basePath}/crm/${tab.key}`
             const active = pathname.startsWith(href)
             return (

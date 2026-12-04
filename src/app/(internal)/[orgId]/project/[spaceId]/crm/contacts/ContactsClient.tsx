@@ -1,0 +1,323 @@
+'use client'
+
+import { useCallback, useMemo, useRef, useState } from 'react'
+import { useSearchParams } from 'next/navigation'
+import { useVirtualizer } from '@tanstack/react-virtual'
+import { MagnifyingGlass } from '@phosphor-icons/react'
+import { toast } from 'sonner'
+import { AccountPicker } from '@/components/crm/AccountPicker'
+import { useCrmInspector } from '@/components/crm/useCrmInspector'
+import { replaceQuery } from '@/components/crm/replaceQuery'
+import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
+import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
+import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
+import { useCrmContacts, CRM_CONTACTS_MAX_ROWS } from '@/lib/hooks/useCrmContacts'
+import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
+import type { OwnerFilter } from '@/lib/crm/accountSearch'
+import { filterContacts, kanaOf } from '@/lib/crm/contactSearch'
+import { formatMonthDayJst } from '@/lib/crm/time'
+import type { CrmContact } from '@/types/database'
+
+interface ContactsClientProps {
+  orgId: string
+  spaceId: string
+}
+
+const ROW_HEIGHT = 44
+const SKELETON_ROWS = 8
+// 列の幅（ヘッダーと行で同じにする）。列の並びは Portal の責任者の一覧（名前 → フリガナ → 取引先 → 役職 → 電話 → メール）に合わせ、
+// そのあとに 担当・更新。右に Inspector（400px）が開くと本体が狭くなるので、広い画面（2xl）だけ全列を出し、
+// md〜は 名前・取引先・電話・担当、スマホは 名前・担当 に絞る
+const GRID =
+  'grid grid-cols-[minmax(0,1fr)_72px] md:grid-cols-[minmax(0,1.2fr)_minmax(0,1.2fr)_120px_72px] 2xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1.2fr)_96px_120px_minmax(0,1.4fr)_72px_56px] items-center gap-3 px-4'
+const MD_ONLY = 'hidden md:block 2xl:block'
+const WIDE_ONLY = 'hidden 2xl:block'
+
+function errorText(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message ? err.message : fallback
+}
+
+function ContactRowView({
+  contact,
+  kana,
+  accountName,
+  ownerName,
+  selected,
+  onSelect,
+  top,
+}: {
+  contact: CrmContact
+  kana: string
+  accountName: string
+  ownerName: string
+  selected: boolean
+  onSelect: (id: string) => void
+  top: number
+}) {
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      aria-pressed={selected}
+      data-testid={`crm-contact-row-${contact.id}`}
+      onClick={() => onSelect(contact.id)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          onSelect(contact.id)
+        }
+      }}
+      style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: ROW_HEIGHT, transform: `translateY(${top}px)` }}
+      className={`${GRID} border-b border-gray-100 cursor-pointer text-[13px] text-gray-900 transition-colors ${
+        selected ? 'bg-gray-100' : 'hover:bg-gray-50'
+      }`}
+    >
+      <span className="truncate font-medium">{contact.name}</span>
+      <span className={`text-gray-500 truncate ${WIDE_ONLY}`}>{kana}</span>
+      <span className={`text-gray-500 truncate ${MD_ONLY}`}>{accountName}</span>
+      <span className={`text-gray-500 truncate ${WIDE_ONLY}`}>{contact.title ?? ''}</span>
+      <span className={`text-gray-500 truncate ${MD_ONLY}`}>{contact.phone ?? contact.mobile_phone ?? ''}</span>
+      <span className={`text-gray-500 truncate ${WIDE_ONLY}`}>{contact.email ?? ''}</span>
+      <span className="text-gray-500 truncate">{ownerName}</span>
+      <span className={`text-gray-400 text-xs tabular-nums ${WIDE_ONLY}`}>{formatMonthDayJst(contact.updated_at)}</span>
+    </div>
+  )
+}
+
+export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
+  const searchParams = useSearchParams()
+
+  // 責任者の読み込みは自分のチェックの確認を待たない（権限が無ければ RLS が 0 件を返す）。同じ階層で並べて始める
+  const { meId } = useCrmPermissions(orgId, spaceId)
+  const { rows: mineRows } = useCrmAccessMine(orgId)
+  const { canWrite } = selectMyAccess(mineRows, spaceId)
+  const { contacts, isPending, isLoadingError, truncated, createContact } = useCrmContacts({ spaceId, orgId, meId })
+  // 取引先の名前の表示・検索・作成の取引先の選択に使う（キャッシュがあればすぐ出る）
+  const { accounts, isPending: accountsPending } = useCrmAccounts({ spaceId, orgId, meId })
+  const { owners, ownerNameById } = useCrmOwners({ spaceId, orgId, meId })
+
+  const accountNameById = useMemo(() => new Map(accounts.map((a) => [a.id, a.name])), [accounts])
+  const accountNameOf = useCallback(
+    (accountId: string | null) => (accountId ? (accountNameById.get(accountId) ?? '') : ''),
+    [accountNameById]
+  )
+
+  // 絞り込みと選択（URL に残す。入口の既定は「全員」）
+  const initialOwner = searchParams.get('owner')
+  const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>(initialOwner && initialOwner !== '' ? initialOwner : 'all')
+  const [query, setQuery] = useState('')
+  const [selectedId, setSelectedId] = useState<string | null>(searchParams.get('contact'))
+
+  const [draftLastName, setDraftLastName] = useState('')
+  const [draftAccountId, setDraftAccountId] = useState<string | null>(null)
+  const [needAccount, setNeedAccount] = useState(false)
+  const pickerRef = useRef<HTMLInputElement>(null)
+
+  const changeOwnerFilter = useCallback((next: OwnerFilter) => {
+    setOwnerFilter(next)
+    replaceQuery('owner', next === 'all' ? null : next)
+  }, [])
+
+  const select = useCallback((id: string | null) => {
+    setSelectedId(id)
+    replaceQuery('contact', id)
+  }, [])
+
+  const visible = useMemo(
+    () => filterContacts(contacts, { ownerFilter, meId, query, accountNameOf }),
+    [contacts, ownerFilter, meId, query, accountNameOf]
+  )
+
+  // 右の Inspector（責任者 ⇄ 取引先の行き来もここで持つ）
+  useCrmInspector({
+    orgId,
+    spaceId,
+    selection: selectedId ? { kind: 'contact', id: selectedId } : null,
+    onClose: () => select(null),
+  })
+
+  const submitCreate = useCallback(() => {
+    const lastName = draftLastName.trim()
+    if (lastName === '' || !canWrite) return
+    if (!draftAccountId) {
+      // 取引先は必ず付ける（責任者は取引先の下に置く）。選んでもらうために、取引先の欄へ進める
+      setNeedAccount(true)
+      pickerRef.current?.focus()
+      return
+    }
+    const accountId = draftAccountId
+    setDraftLastName('')
+    setDraftAccountId(null)
+    setNeedAccount(false)
+    createContact({ last_name: lastName, account_id: accountId, owner_id: meId })
+      .then((created) => select(created.id))
+      .catch((err) => {
+        // 失敗したら、打った内容を入力欄へ戻す
+        setDraftLastName((current) => (current === '' ? lastName : current))
+        setDraftAccountId((current) => current ?? accountId)
+        toast.error(errorText(err, '責任者を作れませんでした'))
+      })
+  }, [draftLastName, draftAccountId, canWrite, createContact, meId, select])
+
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const virtualizer = useVirtualizer({
+    count: visible.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => ROW_HEIGHT,
+    overscan: 12,
+    getItemKey: (index) => visible[index]?.id ?? index,
+  })
+
+  const ownerSelectValue = ownerFilter === 'me' || ownerFilter === 'all' ? '' : ownerFilter
+  const toggleClass = (active: boolean) =>
+    `h-7 px-2.5 text-xs font-medium rounded-md border transition-colors ${
+      active ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-surface text-gray-600 border-gray-200 hover:bg-gray-50'
+    }`
+
+  const showSkeleton = isPending && contacts.length === 0
+  const noAccountsYet = !accountsPending && accounts.length === 0
+
+  return (
+    <div className="flex-1 min-h-0 flex flex-col bg-surface">
+      {/* 絞り込み */}
+      <div className="flex flex-wrap items-center gap-2 px-4 py-2 border-b border-gray-100">
+        <span className="text-xs text-gray-500">担当</span>
+        <button type="button" aria-pressed={ownerFilter === 'me'} onClick={() => changeOwnerFilter('me')} className={toggleClass(ownerFilter === 'me')}>
+          自分
+        </button>
+        <button type="button" aria-pressed={ownerFilter === 'all'} onClick={() => changeOwnerFilter('all')} className={toggleClass(ownerFilter === 'all')}>
+          全員
+        </button>
+        <select
+          aria-label="担当者を選ぶ"
+          value={ownerSelectValue}
+          onChange={(e) => changeOwnerFilter(e.target.value === '' ? 'all' : e.target.value)}
+          className="h-7 px-2 text-xs text-gray-700 bg-surface border border-gray-200 rounded-md"
+        >
+          <option value="">担当者</option>
+          {owners.map((o) => (
+            <option key={o.id} value={o.id}>
+              {o.name}
+            </option>
+          ))}
+        </select>
+        <div className="relative ml-auto w-full md:w-64">
+          <MagnifyingGlass className="absolute left-2 top-1/2 -translate-y-1/2 text-gray-400 text-sm" aria-hidden />
+          <input
+            type="search"
+            aria-label="責任者を絞り込む"
+            placeholder="氏名・フリガナ・取引先・電話・メールで絞る"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            className="w-full h-7 pl-7 pr-2 text-xs text-gray-900 bg-surface border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500"
+          />
+        </div>
+      </div>
+
+      <div className="flex items-center gap-4 px-4 py-1.5 border-b border-gray-100 text-xs text-gray-500">
+        <span className="tabular-nums">{visible.length} 件</span>
+      </div>
+
+      {/* 作成の 1 行（編集できる人だけ）: 姓 + 取引先を選んで Enter */}
+      {canWrite && (
+        <div className="px-4 py-2 border-b border-gray-100">
+          <div
+            className="flex flex-col gap-2 md:flex-row"
+            onKeyDown={(e) => {
+              // 日本語の変換を確定する Enter では作らない。取引先の候補を選ぶ Enter は欄の側で止まっている
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                e.preventDefault()
+                submitCreate()
+              }
+            }}
+          >
+            <input
+              type="text"
+              aria-label="姓を入力"
+              placeholder="姓を入力"
+              value={draftLastName}
+              onChange={(e) => setDraftLastName(e.target.value)}
+              className="w-full md:w-48 h-8 px-3 text-[13px] text-gray-900 bg-surface border border-dashed border-gray-300 rounded-md hover:border-gray-400 focus:outline-none focus:border-solid focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500"
+            />
+            <AccountPicker
+              ref={pickerRef}
+              className="flex-1 min-w-0"
+              accounts={accounts}
+              value={draftAccountId}
+              onChange={(id) => {
+                setDraftAccountId(id)
+                if (id) setNeedAccount(false)
+              }}
+              ariaLabel="取引先を選ぶ"
+              placeholder="取引先を選んで Enter"
+            />
+          </div>
+          {needAccount && <p className="mt-1.5 text-[11px] text-red-600">取引先を選んでください</p>}
+          {noAccountsYet && (
+            <p className="mt-1.5 text-[11px] text-gray-500">責任者は取引先につけて作ります。先に「取引先」タブで取引先を作ってください。</p>
+          )}
+        </div>
+      )}
+
+      {/* 一覧のヘッダー */}
+      <div
+        data-testid="crm-contacts-header"
+        className={`${GRID} h-8 border-b border-gray-200 bg-gray-50 text-[11px] font-medium text-gray-500`}
+      >
+        <span>名前</span>
+        <span className={WIDE_ONLY}>フリガナ</span>
+        <span className={MD_ONLY}>取引先</span>
+        <span className={WIDE_ONLY}>役職</span>
+        <span className={MD_ONLY}>電話</span>
+        <span className={WIDE_ONLY}>メール</span>
+        <span>担当</span>
+        <span className={WIDE_ONLY}>更新</span>
+      </div>
+
+      {/* 一覧（仮想化。10,000 件でも描くのは見える分だけ） */}
+      <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto">
+        {showSkeleton ? (
+          <div data-testid="crm-contacts-skeleton" aria-hidden>
+            {Array.from({ length: SKELETON_ROWS }, (_, i) => (
+              <div key={i} className="h-11 border-b border-gray-100 px-4 flex items-center">
+                <div className="h-3 w-48 rounded bg-gray-100" />
+              </div>
+            ))}
+          </div>
+        ) : isLoadingError && contacts.length === 0 ? (
+          <p className="px-4 py-8 text-sm text-gray-500">責任者を読み込めませんでした。画面を開き直してください。</p>
+        ) : contacts.length === 0 ? (
+          <p className="px-4 py-8 text-sm text-gray-500">
+            責任者がまだいません。{canWrite && '上の欄に姓を入れて取引先を選び、Enter を押すと作れます。'}
+          </p>
+        ) : visible.length === 0 ? (
+          <p className="px-4 py-8 text-sm text-gray-500">条件に合う責任者はありません</p>
+        ) : (
+          <div style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
+            {virtualizer.getVirtualItems().map((vItem) => {
+              const contact = visible[vItem.index]
+              if (!contact) return null
+              return (
+                <ContactRowView
+                  key={contact.id}
+                  contact={contact}
+                  kana={kanaOf(contact)}
+                  accountName={accountNameOf(contact.account_id)}
+                  ownerName={contact.owner_id ? (ownerNameById.get(contact.owner_id) ?? '') : ''}
+                  selected={contact.id === selectedId}
+                  onSelect={select}
+                  top={vItem.start}
+                />
+              )
+            })}
+          </div>
+        )}
+        {truncated && (
+          <p className="px-4 py-3 text-xs text-gray-500">
+            更新の新しい {CRM_CONTACTS_MAX_ROWS.toLocaleString('ja-JP')} 件までを表示しています。
+          </p>
+        )}
+      </div>
+    </div>
+  )
+}
