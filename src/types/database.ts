@@ -1522,6 +1522,75 @@ export interface Database {
           archived_at?: string | null
         }
       }
+      crm_contacts: {
+        Row: {
+          id: string
+          space_id: string
+          org_id: string
+          sf_id: string | null
+          custom_fields: Json
+          created_by: string | null
+          updated_by: string | null
+          created_at: string
+          updated_at: string
+          /** 取引先（同じ space の crm_accounts の id）。SF どおり空も可 */
+          account_id: string | null
+          last_name: string
+          first_name: string | null
+          /** last_name と first_name から DB が作る表示名（書けない） */
+          name: string
+          last_name_kana: string | null
+          first_name_kana: string | null
+          title: string | null
+          department: string | null
+          email: string | null
+          phone: string | null
+          mobile_phone: string | null
+          /** phone と mobile_phone から DB が作る数字だけの列（書けない） */
+          phone_digits: string | null
+          lead_source: string | null
+          description: string
+          owner_id: string | null
+        }
+        // クライアントが書けない列: created_by / updated_by / created_at / updated_at / name / phone_digits（DB が入れる）
+        Insert: {
+          id?: string
+          space_id: string
+          org_id: string
+          sf_id?: string | null
+          custom_fields?: Json
+          account_id?: string | null
+          last_name: string
+          first_name?: string | null
+          last_name_kana?: string | null
+          first_name_kana?: string | null
+          title?: string | null
+          department?: string | null
+          email?: string | null
+          phone?: string | null
+          mobile_phone?: string | null
+          lead_source?: string | null
+          description?: string
+          owner_id?: string | null
+        }
+        Update: {
+          sf_id?: string | null
+          custom_fields?: Json
+          account_id?: string | null
+          last_name?: string
+          first_name?: string | null
+          last_name_kana?: string | null
+          first_name_kana?: string | null
+          title?: string | null
+          department?: string | null
+          email?: string | null
+          phone?: string | null
+          mobile_phone?: string | null
+          lead_source?: string | null
+          description?: string
+          owner_id?: string | null
+        }
+      }
     }
     Functions: {
       rpc_pass_ball: {
@@ -1697,6 +1766,9 @@ export type CrmSpaceAccess = Tables['crm_space_access']['Row']
 export type CrmAccount = Tables['crm_accounts']['Row']
 export type CrmAccountInsert = Tables['crm_accounts']['Insert']
 export type CrmAccountUpdate = Tables['crm_accounts']['Update']
+export type CrmContact = Tables['crm_contacts']['Row']
+export type CrmContactInsert = Tables['crm_contacts']['Insert']
+export type CrmContactUpdate = Tables['crm_contacts']['Update']
 export type SpaceGroup = Tables['space_groups']['Row']
 export type SpaceGroupInsert = Tables['space_groups']['Insert']
 export type SpaceGroupUpdate = Tables['space_groups']['Update']
