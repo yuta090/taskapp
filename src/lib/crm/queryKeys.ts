@@ -18,6 +18,12 @@ export const OPPORTUNITIES_KEY_VERSION = 'v1'
 /** 商談のフェーズの一覧の形が変わったら上げる */
 export const OPPORTUNITY_STAGES_KEY_VERSION = 'v1'
 
+/** 活動（ToDo）の一覧の形が変わったら上げる */
+export const ACTIVITIES_KEY_VERSION = 'v1'
+
+/** ToDo の状況の一覧の形が変わったら上げる */
+export const TASK_STATUSES_KEY_VERSION = 'v1'
+
 export const crmQueryKeys = {
   /** すべての営業機能のキャッシュ */
   all: ['crm'] as const,
@@ -33,4 +39,8 @@ export const crmQueryKeys = {
   opportunities: (spaceId: string) => ['crm', 'opportunities', spaceId, OPPORTUNITIES_KEY_VERSION] as const,
   /** space の商談のフェーズ（全件・無効なものも含む。数は 10 前後なのでページ分けしない） */
   opportunityStages: (spaceId: string) => ['crm', 'opportunity-stages', spaceId, OPPORTUNITY_STAGES_KEY_VERSION] as const,
+  /** space の活動（ToDo・全件）。商談・取引先・責任者の Inspector の「活動」の節もここから絞る（画面ごとに取り直さない） */
+  activities: (spaceId: string) => ['crm', 'activities', spaceId, ACTIVITIES_KEY_VERSION] as const,
+  /** space の ToDo の状況（全件。数は 5 前後なのでページ分けしない） */
+  taskStatuses: (spaceId: string) => ['crm', 'task-statuses', spaceId, TASK_STATUSES_KEY_VERSION] as const,
 }

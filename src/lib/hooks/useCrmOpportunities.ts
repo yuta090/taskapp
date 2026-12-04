@@ -6,6 +6,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { syncActivitiesAfterAccountMove, syncActivitiesAfterOpportunityDelete } from '@/lib/crm/activityCache'
 import { localTimestamp } from '@/lib/crm/time'
 import { nullIfBlank } from '@/lib/crm/contactFields'
 import { defaultCloseDate, defaultStageOf } from '@/lib/crm/opportunityFields'
@@ -286,6 +287,8 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
 
       const serverOwned = pickServerOwned(updated as CrmOpportunity)
       patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...serverOwned } : r)))
+      // 取引先を付け替えたら、ぶら下がる活動の取引先も DB が直す。手元の活動の一覧も合わせる
+      if ('account_id' in patch) syncActivitiesAfterAccountMove(queryClient, spaceId, { opportunityId: id }, patch.account_id ?? null)
       void markListStale(neverLoaded)
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -316,6 +319,8 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '削除できませんでした')
       }
 
+      // その商談の活動も、DB が一緒に消す
+      syncActivitiesAfterOpportunityDelete(queryClient, spaceId, id)
       void markListStale(neverLoaded)
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps

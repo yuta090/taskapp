@@ -1,0 +1,134 @@
+/**
+ * 活動（ToDo）の入力・並べ方まわりの純粋関数。
+ *
+ * スマホアプリからも共有されうる `src/lib` に置くので、React・Next.js・ブラウザに依存しない。
+ * 判定は状況の名前ではなく属性（is_default / is_closed）で行う（状況は space ごとに直せるため）。
+ */
+import { todayJstYmd } from '@/lib/crm/followUp'
+import type { CrmActivity, CrmActivityUpdate, CrmTaskStatus } from '@/types/database'
+
+type StatusLike = Pick<CrmTaskStatus, 'api_name' | 'sort_order' | 'is_default' | 'is_closed'>
+
+/** 優先度の選択肢（高 / 中 / 低） */
+export const ACTIVITY_PRIORITIES = ['高', '中', '低'] as const
+
+/** 状況を並び順（sort_order）で返す。元の配列は変えない */
+export function sortedStatuses<T extends Pick<CrmTaskStatus, 'sort_order'>>(statuses: readonly T[]): T[] {
+  return [...statuses].sort((a, b) => a.sort_order - b.sort_order)
+}
+
+/** 新しい ToDo の既定の状況。is_default のもの。無ければ先頭の未完了。無ければ null */
+export function defaultTodoStatusOf<T extends StatusLike>(statuses: readonly T[]): T | null {
+  const sorted = sortedStatuses(statuses)
+  return sorted.find((s) => s.is_default) ?? sorted.find((s) => !s.is_closed) ?? null
+}
+
+/** ワンクリックで完了にするときの状況。先頭の is_closed。無ければ null */
+export function closedStatusOf<T extends StatusLike>(statuses: readonly T[]): T | null {
+  return sortedStatuses(statuses).find((s) => s.is_closed) ?? null
+}
+
+export type TodoGroupId = 'overdue' | 'today' | 'later' | 'none'
+
+/** 見出しの並び（期限切れが先頭） */
+export const TODO_GROUPS: ReadonlyArray<{ id: TodoGroupId; label: string }> = [
+  { id: 'overdue', label: '期限切れ' },
+  { id: 'today', label: '今日' },
+  { id: 'later', label: '今後' },
+  { id: 'none', label: '期日なし' },
+]
+
+export interface TodoGroupRow {
+  id: string
+  /** 期日（YYYY-MM-DD）。無ければ null */
+  activity_date: string | null
+  is_closed: boolean
+  created_at: string
+}
+
+export interface TodoGroups<T> {
+  overdue: T[]
+  today: T[]
+  later: T[]
+  none: T[]
+  /** 完了済み（新しく完了したものから）。数には入れず、出すかどうかは画面が決める */
+  done: T[]
+}
+
+const byDateThenCreated = <T extends TodoGroupRow>(a: T, b: T): number => {
+  if (a.activity_date !== b.activity_date) {
+    if (a.activity_date == null) return 1
+    if (b.activity_date == null) return -1
+    return a.activity_date < b.activity_date ? -1 : 1
+  }
+  return a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0
+}
+
+/** 未完了の ToDo を、期日の近い順（期日なしは後ろ・同じ日は作った新しい順）に並べる */
+export function sortOpenTodos<T extends TodoGroupRow>(rows: readonly T[]): T[] {
+  return [...rows].sort(byDateThenCreated)
+}
+
+/**
+ * ToDo を期日で 4 つ（期限切れ・今日・今後・期日なし）に分ける。完了済みは done に分ける。
+ * 「今日」は日本の今日（実行環境が UTC でもずれない）。
+ */
+export function groupTodosByDue<T extends TodoGroupRow>(rows: readonly T[], now: Date = new Date()): TodoGroups<T> {
+  const today = todayJstYmd(now)
+  const groups: TodoGroups<T> = { overdue: [], today: [], later: [], none: [], done: [] }
+  for (const r of rows) {
+    if (r.is_closed) groups.done.push(r)
+    else if (r.activity_date == null) groups.none.push(r)
+    else if (r.activity_date < today) groups.overdue.push(r)
+    else if (r.activity_date === today) groups.today.push(r)
+    else groups.later.push(r)
+  }
+  groups.overdue.sort(byDateThenCreated)
+  groups.today.sort(byDateThenCreated)
+  groups.later.sort(byDateThenCreated)
+  groups.none.sort(byDateThenCreated)
+  groups.done.sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0))
+  return groups
+}
+
+/** 期日の表示（MM/DD）。空は空 */
+export function formatDueMonthDay(date: string | null | undefined): string {
+  if (!date) return ''
+  return date.slice(5).replace('-', '/')
+}
+
+/**
+ * 更新を手元の行へ当てるとき、DB のトリガーが決める値（完了・完了した時刻）を手元でも同じに作る。
+ * 状況を変えない更新では触らない。完了のまま別の完了へ変えても、完了した時刻は残す（DB と同じ）。
+ */
+export function withDerivedActivity(
+  row: CrmActivity,
+  patch: CrmActivityUpdate,
+  statuses: readonly Pick<CrmTaskStatus, 'api_name' | 'is_closed'>[],
+  nowStamp: string
+): CrmActivity {
+  const next = { ...row, ...patch } as CrmActivity
+  if (patch.status === undefined || next.sobject !== 'Task') return next
+  const closed = statuses.find((s) => s.api_name === patch.status)?.is_closed ?? false
+  next.is_closed = closed
+  next.completed_at = closed ? (row.completed_at ?? nowStamp) : null
+  return next
+}
+
+/**
+ * 活動の取引先（派生列 account_id）を手元で作る。DB のトリガーと同じ順:
+ * 取引先 → 商談の取引先 → 責任者の取引先。見つからなければ null。
+ */
+export function activityAccountId(
+  row: Pick<CrmActivity, 'what_account_id' | 'what_opportunity_id' | 'who_contact_id'>,
+  opportunities: ReadonlyArray<{ id: string; account_id: string | null }>,
+  contacts: ReadonlyArray<{ id: string; account_id: string | null }>
+): string | null {
+  if (row.what_account_id) return row.what_account_id
+  if (row.what_opportunity_id) {
+    const fromOpportunity = opportunities.find((o) => o.id === row.what_opportunity_id)?.account_id
+    if (fromOpportunity) return fromOpportunity
+  }
+  if (row.who_contact_id) return contacts.find((c) => c.id === row.who_contact_id)?.account_id ?? null
+  return null
+}

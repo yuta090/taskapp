@@ -1,0 +1,120 @@
+import { describe, expect, it } from 'vitest'
+import {
+  ACTIVITY_PRIORITIES,
+  TODO_GROUPS,
+  closedStatusOf,
+  defaultTodoStatusOf,
+  formatDueMonthDay,
+  groupTodosByDue,
+  sortedStatuses,
+  sortOpenTodos,
+  withDerivedActivity,
+  type TodoGroupRow,
+} from '@/lib/crm/activityFields'
+import type { CrmActivity, CrmTaskStatus } from '@/types/database'
+
+type S = Pick<CrmTaskStatus, 'api_name' | 'sort_order' | 'is_default' | 'is_closed'>
+const STATUSES: S[] = [
+  { api_name: '完了', sort_order: 3, is_default: false, is_closed: true },
+  { api_name: '未着手', sort_order: 1, is_default: true, is_closed: false },
+  { api_name: '進行中', sort_order: 2, is_default: false, is_closed: false },
+]
+
+function row(id: string, date: string | null, over: Partial<TodoGroupRow> = {}): TodoGroupRow {
+  return { id, activity_date: date, is_closed: false, created_at: '2026-12-01T00:00:00+09:00', ...over }
+}
+
+describe('状況の選び方', () => {
+  it('並び順で返す。元の配列は変えない', () => {
+    expect(sortedStatuses(STATUSES).map((s) => s.api_name)).toEqual(['未着手', '進行中', '完了'])
+    expect(STATUSES[0].api_name).toBe('完了')
+  })
+  it('既定の状況は is_default。無ければ先頭の未完了', () => {
+    expect(defaultTodoStatusOf(STATUSES)?.api_name).toBe('未着手')
+    expect(defaultTodoStatusOf(STATUSES.map((s) => ({ ...s, is_default: false })))?.api_name).toBe('未着手')
+    expect(defaultTodoStatusOf([])).toBeNull()
+  })
+  it('ワンクリックで完了にする状況は、先頭の is_closed', () => {
+    expect(closedStatusOf(STATUSES)?.api_name).toBe('完了')
+    expect(closedStatusOf(STATUSES.filter((s) => !s.is_closed))).toBeNull()
+  })
+})
+
+describe('groupTodosByDue（期日で 4 つに分ける）', () => {
+  const NOW = new Date('2026-12-04T03:00:00Z') // 日本の 2026-12-04 12:00
+
+  it('期限切れ・今日・今後・期日なしに分け、期日の近い順に並べる', () => {
+    const g = groupTodosByDue(
+      [row('later2', '2026-12-20'), row('today', '2026-12-04'), row('over2', '2026-11-01'), row('none', null), row('over1', '2026-12-03'), row('later1', '2026-12-05')],
+      NOW
+    )
+    expect(g.overdue.map((r) => r.id)).toEqual(['over2', 'over1'])
+    expect(g.today.map((r) => r.id)).toEqual(['today'])
+    expect(g.later.map((r) => r.id)).toEqual(['later1', 'later2'])
+    expect(g.none.map((r) => r.id)).toEqual(['none'])
+  })
+
+  it('完了済みは、数に入れない（別に渡す）', () => {
+    const g = groupTodosByDue([row('a', '2026-12-01', { is_closed: true }), row('b', '2026-12-01')], NOW)
+    expect(g.overdue.map((r) => r.id)).toEqual(['b'])
+    expect(g.done.map((r) => r.id)).toEqual(['a'])
+  })
+
+  it('日本の日付の境目: UTC の 14:59 は今日・15:00 は期限切れ', () => {
+    const r = [row('x', '2026-12-04')]
+    expect(groupTodosByDue(r, new Date('2026-12-04T14:59:59Z')).today).toHaveLength(1)
+    expect(groupTodosByDue(r, new Date('2026-12-04T15:00:00Z')).overdue).toHaveLength(1)
+  })
+
+  it('期日なしは作った新しい順', () => {
+    const g = groupTodosByDue(
+      [row('old', null, { created_at: '2026-11-01T00:00:00+09:00' }), row('new', null, { created_at: '2026-12-01T00:00:00+09:00' })],
+      NOW
+    )
+    expect(g.none.map((r) => r.id)).toEqual(['new', 'old'])
+  })
+
+  it('見出しの並びは Portal と同じ考え方（期限切れが先頭）', () => {
+    expect(TODO_GROUPS.map((x) => x.id)).toEqual(['overdue', 'today', 'later', 'none'])
+    expect(TODO_GROUPS.map((x) => x.label)).toEqual(['期限切れ', '今日', '今後', '期日なし'])
+  })
+})
+
+describe('その他', () => {
+  it('期日の表示は MM/DD。空は空', () => {
+    expect(formatDueMonthDay('2026-12-04')).toBe('12/04')
+    expect(formatDueMonthDay(null)).toBe('')
+  })
+  it('優先度は 高・中・低', () => {
+    expect(ACTIVITY_PRIORITIES).toEqual(['高', '中', '低'])
+  })
+  it('未完了の ToDo を並べる: 期日の近い順・期日なしは後ろ', () => {
+    const sorted = sortOpenTodos([row('c', null), row('b', '2026-12-09'), row('a', '2026-12-01')])
+    expect(sorted.map((r) => r.id)).toEqual(['a', 'b', 'c'])
+  })
+})
+
+describe('withDerivedActivity（状況を変えたときの手元の行）', () => {
+  const base = { status: '未着手', is_closed: false, completed_at: null, sobject: 'Task' } as CrmActivity
+  it('完了にすると is_closed と completed_at を入れる', () => {
+    const next = withDerivedActivity(base, { status: '完了' }, STATUSES, '2026-12-04T12:00:00.000+09:00')
+    expect(next.is_closed).toBe(true)
+    expect(next.completed_at).toBe('2026-12-04T12:00:00.000+09:00')
+  })
+  it('完了から戻すと completed_at を空にする', () => {
+    const done = { ...base, status: '完了', is_closed: true, completed_at: '2026-12-01T00:00:00+09:00' } as CrmActivity
+    const next = withDerivedActivity(done, { status: '進行中' }, STATUSES, 'x')
+    expect(next.is_closed).toBe(false)
+    expect(next.completed_at).toBeNull()
+  })
+  it('完了のまま別の完了へ変えても、完了した時刻は残す', () => {
+    const done = { ...base, status: '完了', is_closed: true, completed_at: '2026-12-01T00:00:00+09:00' } as CrmActivity
+    const next = withDerivedActivity(done, { status: '完了', subject: 'x' }, STATUSES, 'new')
+    expect(next.completed_at).toBe('2026-12-01T00:00:00+09:00')
+  })
+  it('状況を変えないときは、派生の列を触らない', () => {
+    const next = withDerivedActivity(base, { subject: '名前だけ' }, STATUSES, 'x')
+    expect(next.is_closed).toBe(false)
+    expect(next.completed_at).toBeNull()
+  })
+})

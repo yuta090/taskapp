@@ -1712,6 +1712,137 @@ export interface Database {
           owner_id?: string | null
         }
       }
+      crm_task_statuses: {
+        Row: {
+          id: string
+          space_id: string
+          org_id: string
+          created_by: string | null
+          updated_by: string | null
+          created_at: string
+          updated_at: string
+          /** ToDo の status が指す値（日本語。判定には使わず、下の属性で判定する） */
+          api_name: string
+          /** 表示名。画面には必ずこちらを出す */
+          label: string
+          sort_order: number
+          /** 状況を渡さない ToDo の既定（space に 1 つ） */
+          is_default: boolean
+          /** 完了（ToDo の is_closed に写る） */
+          is_closed: boolean
+        }
+        // クライアントは読むだけ（設定画面は PR13）。書けるのは service_role だけ
+        Insert: {
+          id?: string
+          space_id: string
+          org_id: string
+          api_name: string
+          label: string
+          sort_order: number
+          is_default?: boolean
+          is_closed?: boolean
+        }
+        Update: {
+          api_name?: string
+          label?: string
+          sort_order?: number
+          is_default?: boolean
+          is_closed?: boolean
+        }
+      }
+      crm_activities: {
+        Row: {
+          id: string
+          space_id: string
+          org_id: string
+          sf_id: string | null
+          custom_fields: Json
+          created_by: string | null
+          updated_by: string | null
+          created_at: string
+          updated_at: string
+          /** 'Task'（ToDo）か 'Event'（行動。画面は PR8） */
+          sobject: 'Task' | 'Event'
+          subject: string
+          description: string
+          owner_id: string | null
+          /** 関連先（誰）: 責任者かリードのどちらか 1 つ。リードは PR5 から */
+          who_contact_id: string | null
+          who_lead_id: string | null
+          /** 関連先（何）: 取引先か商談のどちらか 1 つ */
+          what_account_id: string | null
+          what_opportunity_id: string | null
+          /** 関連先から DB のトリガーが決める取引先（書けない。取引先の履歴を引くため） */
+          account_id: string | null
+          // Task
+          /** 期日（YYYY-MM-DD） */
+          activity_date: string | null
+          /** 状況（crm_task_statuses の api_name）。Task は必須 */
+          status: string | null
+          priority: string | null
+          task_subtype: string | null
+          call_type: string | null
+          /** 状況から DB のトリガーが写す（書けない） */
+          is_closed: boolean
+          /** 完了にした時刻。DB のトリガーが入れる（書けない） */
+          completed_at: string | null
+          is_reminder_set: boolean
+          reminder_at: string | null
+          // Event
+          start_at: string | null
+          end_at: string | null
+          is_all_day: boolean
+          location: string | null
+        }
+        // クライアントが書けない列: created_by / updated_by / created_at / updated_at / account_id / is_closed / completed_at / who_lead_id（PR5 まで）
+        Insert: {
+          id?: string
+          space_id: string
+          org_id: string
+          sf_id?: string | null
+          custom_fields?: Json
+          sobject: 'Task' | 'Event'
+          subject: string
+          description?: string
+          owner_id?: string | null
+          who_contact_id?: string | null
+          what_account_id?: string | null
+          what_opportunity_id?: string | null
+          activity_date?: string | null
+          status?: string | null
+          priority?: string | null
+          task_subtype?: string | null
+          call_type?: string | null
+          is_reminder_set?: boolean
+          reminder_at?: string | null
+          start_at?: string | null
+          end_at?: string | null
+          is_all_day?: boolean
+          location?: string | null
+        }
+        Update: {
+          sf_id?: string | null
+          custom_fields?: Json
+          sobject?: 'Task' | 'Event'
+          subject?: string
+          description?: string
+          owner_id?: string | null
+          who_contact_id?: string | null
+          what_account_id?: string | null
+          what_opportunity_id?: string | null
+          activity_date?: string | null
+          status?: string | null
+          priority?: string | null
+          task_subtype?: string | null
+          call_type?: string | null
+          is_reminder_set?: boolean
+          reminder_at?: string | null
+          start_at?: string | null
+          end_at?: string | null
+          is_all_day?: boolean
+          location?: string | null
+        }
+      }
     }
     Functions: {
       rpc_pass_ball: {
@@ -1894,6 +2025,10 @@ export type CrmOpportunityStage = Tables['crm_opportunity_stages']['Row']
 export type CrmOpportunity = Tables['crm_opportunities']['Row']
 export type CrmOpportunityInsert = Tables['crm_opportunities']['Insert']
 export type CrmOpportunityUpdate = Tables['crm_opportunities']['Update']
+export type CrmTaskStatus = Tables['crm_task_statuses']['Row']
+export type CrmActivity = Tables['crm_activities']['Row']
+export type CrmActivityInsert = Tables['crm_activities']['Insert']
+export type CrmActivityUpdate = Tables['crm_activities']['Update']
 export type SpaceGroup = Tables['space_groups']['Row']
 export type SpaceGroupInsert = Tables['space_groups']['Insert']
 export type SpaceGroupUpdate = Tables['space_groups']['Update']

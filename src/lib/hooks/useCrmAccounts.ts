@@ -6,6 +6,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { syncActivitiesAfterAccountDelete } from '@/lib/crm/activityCache'
 import { localTimestamp } from '@/lib/crm/time'
 import type { CrmAccount, CrmAccountInsert, CrmAccountUpdate, CrmContact } from '@/types/database'
 
@@ -262,6 +263,8 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
       queryClient.setQueryData<CrmContact[] | undefined>(crmQueryKeys.contacts(spaceId), (old) =>
         old ? old.filter((c) => c.account_id !== id) : old
       )
+      // 取引先・その商談・その責任者につく活動も、DB が一緒に消す
+      syncActivitiesAfterAccountDelete(queryClient, spaceId, id)
       void markListStale(neverLoaded)
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps

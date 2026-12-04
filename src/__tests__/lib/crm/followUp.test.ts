@@ -1,0 +1,167 @@
+import { describe, expect, it } from 'vitest'
+import {
+  FOLLOW_UP_ISSUE_LABEL,
+  countFollowUps,
+  detectFollowUpIssues,
+  followUpIssuesByOpportunity,
+  nextOpenTodo,
+  todayJstYmd,
+  type FollowUpTask,
+} from '@/lib/crm/followUp'
+
+const TODAY = '2026-12-04'
+
+function todo(over: Partial<FollowUpTask> = {}): FollowUpTask {
+  return {
+    sobject: 'Task',
+    what_opportunity_id: 'o1',
+    is_closed: false,
+    activity_date: '2026-12-10',
+    subject: '見積を送る',
+    ...over,
+  }
+}
+
+describe('todayJstYmd（日本の今日）', () => {
+  it('UTC の 14:59 はまだ日本の同じ日', () => {
+    expect(todayJstYmd(new Date('2026-12-03T14:59:59Z'))).toBe('2026-12-03')
+  })
+  it('UTC の 15:00 から日本の翌日になる（日付の境目）', () => {
+    expect(todayJstYmd(new Date('2026-12-03T15:00:00Z'))).toBe('2026-12-04')
+  })
+  it('月またぎ・年またぎでもずれない', () => {
+    expect(todayJstYmd(new Date('2026-12-31T15:00:00Z'))).toBe('2027-01-01')
+  })
+})
+
+describe('detectFollowUpIssues（商談の抜け漏れ）', () => {
+  const base = { isClosed: false, isPostWin: false, closeDate: '2026-12-31' }
+
+  it('完了した商談（受注・失注）は判定しない', () => {
+    expect(detectFollowUpIssues({ ...base, isClosed: true, closeDate: '2020-01-01', tasks: [] }, TODAY)).toEqual([])
+  })
+
+  it('未完了の ToDo が無ければ「次の ToDo が未設定」', () => {
+    expect(detectFollowUpIssues({ ...base, tasks: [] }, TODAY)).toEqual(['no_next_task'])
+    // 完了済みの ToDo しかないときも未設定
+    expect(detectFollowUpIssues({ ...base, tasks: [todo({ is_closed: true })] }, TODAY)).toEqual(['no_next_task'])
+  })
+
+  it('期日が今日より前の未完了 ToDo があれば「期限切れ」。今日の期日はまだ切れていない', () => {
+    expect(detectFollowUpIssues({ ...base, tasks: [todo({ activity_date: '2026-12-03' })] }, TODAY)).toEqual(['overdue_task'])
+    expect(detectFollowUpIssues({ ...base, tasks: [todo({ activity_date: TODAY })] }, TODAY)).toEqual([])
+  })
+
+  it('期日なしの ToDo は期限切れにならない。ToDo としては数える', () => {
+    expect(detectFollowUpIssues({ ...base, tasks: [todo({ activity_date: null })] }, TODAY)).toEqual([])
+  })
+
+  it('完了済みの期限切れは数えない', () => {
+    expect(
+      detectFollowUpIssues({ ...base, tasks: [todo({ activity_date: '2026-11-01', is_closed: true }), todo()] }, TODAY)
+    ).toEqual([])
+  })
+
+  it('完了予定日が今日より前なら「完了予定日を過ぎている」。今日はまだ過ぎていない', () => {
+    expect(detectFollowUpIssues({ ...base, closeDate: '2026-12-03', tasks: [todo()] }, TODAY)).toEqual(['close_date_passed'])
+    expect(detectFollowUpIssues({ ...base, closeDate: TODAY, tasks: [todo()] }, TODAY)).toEqual([])
+  })
+
+  it('複数あれば、期限切れ → 次の ToDo → 完了予定日の順に返す', () => {
+    expect(
+      detectFollowUpIssues({ ...base, closeDate: '2026-01-01', tasks: [todo({ activity_date: '2026-11-30' })] }, TODAY)
+    ).toEqual(['overdue_task', 'close_date_passed'])
+    expect(detectFollowUpIssues({ ...base, closeDate: '2026-01-01', tasks: [] }, TODAY)).toEqual([
+      'no_next_task',
+      'close_date_passed',
+    ])
+  })
+
+  it('Event は ToDo として数えない', () => {
+    expect(detectFollowUpIssues({ ...base, tasks: [todo({ sobject: 'Event' })] }, TODAY)).toEqual(['no_next_task'])
+  })
+
+  describe('受注後の手続き中', () => {
+    const post = { isClosed: false, isPostWin: true, closeDate: '2020-01-01' }
+    it('ToDo が無くても完了予定日を過ぎていても、注意は出さない', () => {
+      expect(detectFollowUpIssues({ ...post, tasks: [] }, TODAY)).toEqual([])
+    })
+    it('期限切れの ToDo だけは出す', () => {
+      expect(detectFollowUpIssues({ ...post, tasks: [todo({ activity_date: '2026-12-01' })] }, TODAY)).toEqual(['overdue_task'])
+    })
+  })
+})
+
+describe('followUpIssuesByOpportunity（商談ごとにまとめる）', () => {
+  const stages = [
+    { api_name: '見積提出', is_post_win: false },
+    { api_name: '社内手続き', is_post_win: true },
+  ]
+  const opps = [
+    { id: 'o1', stage_name: '見積提出', is_closed: false, close_date: '2026-12-31' },
+    { id: 'o2', stage_name: '社内手続き', is_closed: false, close_date: '2020-01-01' },
+    { id: 'o3', stage_name: '見積提出', is_closed: true, close_date: '2020-01-01' },
+    { id: 'o4', stage_name: '見積提出', is_closed: false, close_date: '2026-12-31' },
+  ]
+  const now = new Date('2026-12-04T03:00:00Z')
+
+  it('商談ごとに自分の ToDo だけで判定する（受注後・完了済みは仕様どおり）', () => {
+    const map = followUpIssuesByOpportunity(
+      opps,
+      [
+        todo({ what_opportunity_id: 'o1', activity_date: '2026-12-01' }),
+        todo({ what_opportunity_id: 'o4', activity_date: '2026-12-20' }),
+        todo({ what_opportunity_id: 'oX', activity_date: '2026-01-01' }),
+      ],
+      stages,
+      now
+    )
+    expect(map.get('o1')).toEqual(['overdue_task'])
+    expect(map.get('o2')).toEqual([])
+    expect(map.get('o3')).toEqual([])
+    expect(map.get('o4')).toEqual([])
+  })
+
+  it('日本時間の日付の境目で判定が変わる（UTC の 14:59 → 15:00）', () => {
+    const t = [todo({ what_opportunity_id: 'o1', activity_date: '2026-12-04' })]
+    const before = followUpIssuesByOpportunity(opps, t, stages, new Date('2026-12-04T14:59:59Z'))
+    const after = followUpIssuesByOpportunity(opps, t, stages, new Date('2026-12-04T15:00:00Z'))
+    expect(before.get('o1')).toEqual([])
+    expect(after.get('o1')).toEqual(['overdue_task'])
+  })
+
+  it('フェーズが見つからない商談は、受注後ではない扱い', () => {
+    const map = followUpIssuesByOpportunity([{ ...opps[1], stage_name: '消えたフェーズ' }], [], stages, now)
+    expect(map.get('o2')).toEqual(['no_next_task', 'close_date_passed'])
+  })
+})
+
+describe('countFollowUps と nextOpenTodo', () => {
+  it('種類ごとの件数を数える', () => {
+    const map = new Map([
+      ['a', ['overdue_task', 'no_next_task'] as const],
+      ['b', ['no_next_task'] as const],
+      ['c', [] as const],
+    ])
+    expect(countFollowUps(map as never)).toEqual({ overdue_task: 1, no_next_task: 2, close_date_passed: 0 })
+  })
+
+  it('次の ToDo は、未完了のうち期日がいちばん近いもの（期日なしは後ろ）', () => {
+    const a = todo({ subject: 'a', activity_date: '2026-12-20' })
+    const b = todo({ subject: 'b', activity_date: '2026-12-08' })
+    const c = todo({ subject: 'c', activity_date: null })
+    const d = todo({ subject: 'd', activity_date: '2026-12-01', is_closed: true })
+    expect(nextOpenTodo([a, c, b, d])?.subject).toBe('b')
+    expect(nextOpenTodo([c, a])?.subject).toBe('a')
+    expect(nextOpenTodo([d])).toBeNull()
+    expect(nextOpenTodo([])).toBeNull()
+  })
+
+  it('ラベルは Portal と同じ文言', () => {
+    expect(FOLLOW_UP_ISSUE_LABEL).toEqual({
+      overdue_task: '期限切れのToDoあり',
+      no_next_task: '次のToDoが未設定',
+      close_date_passed: '完了予定日を過ぎています',
+    })
+  })
+})
