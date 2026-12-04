@@ -109,6 +109,24 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
     [queryClient, spaceId]
   )
 
+  // 書く前に、通信中の一覧の取得を止める（遅れて届いた古い一覧で、書いた結果を上書きさせない）。
+  // 戻り値は「一覧をまだ一度も読めていなかったか」。最初の読み込みを止めたときは、
+  // 書き終えたあとに取り直さないと一覧が書いた行だけのまま残る
+  const cancelInFlightList = useCallback(async (): Promise<boolean> => {
+    const neverLoaded = queryClient.getQueryState(queryKey)?.data === undefined
+    await queryClient.cancelQueries({ queryKey })
+    return neverLoaded
+    // queryKey は spaceId から決まる
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queryClient, spaceId])
+  // 書き終えたら「古い」印を付ける。ふだんは 5,000 件の取り直しをここでは走らせない
+  const markListStale = useCallback(
+    (neverLoaded: boolean) =>
+      queryClient.invalidateQueries({ queryKey, refetchType: neverLoaded ? 'active' : 'none' }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [queryClient, spaceId]
+  )
+
   const createAccount = useCallback(
     async (input: CreateAccountInput): Promise<CrmAccount> => {
       const name = input.name.trim()
@@ -150,6 +168,7 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
         updated_at: now,
       }
 
+      const neverLoaded = await cancelInFlightList()
       patchList((rows) => [optimistic, ...rows])
 
       const { data: created, error: err } = await supabase
@@ -165,14 +184,16 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
 
       const serverOwned = pickServerOwned(created as CrmAccount)
       patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...serverOwned } : r)))
+      void markListStale(neverLoaded)
       return { ...optimistic, ...serverOwned }
     },
-    [spaceId, orgId, meId, supabase, patchList]
+    [spaceId, orgId, meId, supabase, patchList, cancelInFlightList, markListStale]
   )
 
   const updateAccount = useCallback(
     async (id: string, patch: CrmAccountUpdate): Promise<void> => {
       const keys = Object.keys(patch) as Array<keyof CrmAccountUpdate>
+      const neverLoaded = await cancelInFlightList()
       const current = queryClient.getQueryData<CrmAccount[]>(queryKey)?.find((r) => r.id === id)
       if (!current) return
       // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）
@@ -201,9 +222,10 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
 
       const serverOwned = pickServerOwned(updated as CrmAccount)
       patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...serverOwned } : r)))
+      void markListStale(neverLoaded)
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [queryClient, spaceId, supabase, patchList]
+    [queryClient, spaceId, supabase, patchList, cancelInFlightList, markListStale]
   )
 
   const archiveAccount = useCallback(
@@ -213,6 +235,7 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
 
   const deleteAccount = useCallback(
     async (id: string): Promise<void> => {
+      const neverLoaded = await cancelInFlightList()
       const rows = queryClient.getQueryData<CrmAccount[]>(queryKey) ?? EMPTY_ACCOUNTS
       const index = rows.findIndex((r) => r.id === id)
       const removed = index >= 0 ? rows[index] : null
@@ -233,9 +256,11 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
         }
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '削除できませんでした')
       }
+
+      void markListStale(neverLoaded)
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [queryClient, spaceId, supabase, patchList]
+    [queryClient, spaceId, supabase, patchList, cancelInFlightList, markListStale]
   )
 
   return {

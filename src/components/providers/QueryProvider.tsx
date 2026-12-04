@@ -103,6 +103,22 @@ function shouldDehydrateQuery(query: Query): boolean {
   return defaultShouldDehydrateQuery(query)
 }
 
+// 復元した保存を「古いかもしれない」と印づけるとき、印を付けないクエリのキー(先頭)。
+// 復元したものは表示には使うが、取り直すと害のあるものだけをここに置く。
+// - notionMappingProposal / kintoneMappingProposal: 取り直すたびに LLM を呼んで課金される
+//   (useConnectors.ts。staleTime 5分で呼び直しを抑えている)
+// - connectorContainers: Notion の検索を全ページ往復する(useConnectors.ts)。回数制限に当たりうる
+// - channelMessages: staleTime: Infinity が設計(useChannelTimeline.ts)。取り直すと
+//   読み込み済みの全ページを読み直す。新着は別キー channelLatest のポーリングが埋める
+// - currentUser: 保存はされないが、restoreClient が getSession() から入れた値を取り直さない
+const NO_REFETCH_ON_RESTORE_KEYS: readonly unknown[] = [
+  'notionMappingProposal',
+  'kintoneMappingProposal',
+  'connectorContainers',
+  'channelMessages',
+  'currentUser',
+]
+
 interface PersisterDeps {
   supabase: ReturnType<typeof createClient>
   queryClient: QueryClient
@@ -228,7 +244,23 @@ function makeIdbPersister(
       queryClient.setQueryData(['currentUser'], data.session?.user ?? null)
 
       if (!uid) return undefined
-      return await get<PersistedClient>(idbKey(uid))
+      const persisted = await get<PersistedClient>(idbKey(uid))
+      if (!persisted) return persisted
+      // 保存は1秒間引くため、削除・作成の直後に再読み込みすると古い一覧が残っていることがある。
+      // hydrate は保存時の dataUpdatedAt を戻すので、そのままでは staleTime の間取り直されない。
+      // 全クエリに「古い」印を付け、表示は復元データで先に出しつつ、マウント時に1回取り直す
+      // (時刻での比較はしない。別タブが同じキーを上書きした場合も拾えるため)。
+      return {
+        ...persisted,
+        clientState: {
+          ...persisted.clientState,
+          queries: persisted.clientState.queries.map((q) =>
+            NO_REFETCH_ON_RESTORE_KEYS.includes(q.queryKey[0])
+              ? q
+              : { ...q, state: { ...q.state, isInvalidated: true } }
+          ),
+        },
+      }
     },
     removeClient: async () => {
       if (!boundUid) return
