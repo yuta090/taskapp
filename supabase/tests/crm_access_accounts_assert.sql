@@ -601,7 +601,7 @@ select test.check('fp_anon_no_crm_function', (
      and has_function_privilege('anon', p.oid, 'execute')), '0');
 select test.check('fp_crm_function_count', (
   select count(*)::text from pg_proc p
-   where p.pronamespace = 'public'::regnamespace and p.proname like '%crm%'), '22');
+   where p.pronamespace = 'public'::regnamespace and p.proname like '%crm%'), '23');  -- 23 = 確度を明示した印（crm_opportunities_mark_explicit）を足した
 select test.check('fp_assert_authenticated', test.fn_priv('authenticated', 'public.crm_assert_catalog()'), 'false');
 select test.check('fp_assert_service_role',  test.fn_priv('service_role', 'public.crm_assert_catalog()'), 'false');
 select test.check('fp_assert_public',        test.fn_public('public.crm_assert_catalog()'), 'false');
