@@ -20,7 +20,7 @@ interface CrmShellProps {
 const TABS = [
   { key: 'todos', label: 'ToDo', implemented: true },
   { key: 'opportunities', label: '商談', implemented: true },
-  { key: 'leads', label: 'リード', implemented: false },
+  { key: 'leads', label: 'リード', implemented: true },
   { key: 'accounts', label: '取引先', implemented: true },
   { key: 'contacts', label: '責任者', implemented: true },
 ] as const

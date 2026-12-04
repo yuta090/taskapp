@@ -4,6 +4,9 @@ import {
   countFollowUps,
   detectFollowUpIssues,
   followUpIssuesByOpportunity,
+  isLeadUntouched,
+  LEAD_UNTOUCHED_LABEL,
+  UNTOUCHED_LEAD_DAYS,
   nextOpenTodo,
   todayJstYmd,
   type FollowUpTask,
@@ -163,5 +166,52 @@ describe('countFollowUps と nextOpenTodo', () => {
       no_next_task: '次のToDoが未設定',
       close_date_passed: '完了予定日を過ぎています',
     })
+  })
+})
+
+describe('isLeadUntouched（リードの未着手 3 日超）', () => {
+  // 日本時間の 2026-12-05 12:00
+  const NOW = new Date('2026-12-05T03:00:00Z')
+  const lead = (over: Partial<{ status: string; is_converted: boolean; created_at: string }> = {}) => ({
+    status: '未対応',
+    is_converted: false,
+    created_at: '2026-12-01T01:00:00Z',
+    ...over,
+  })
+
+  it('文言と日数は Portal と同じ（3 日）', () => {
+    expect(UNTOUCHED_LEAD_DAYS).toBe(3)
+    expect(LEAD_UNTOUCHED_LABEL).toBe('未着手3日')
+  })
+
+  it('状況が既定のまま、作成から 3 日を超えたら true（日本の日付で数える）', () => {
+    expect(isLeadUntouched(lead(), '未対応', NOW)).toBe(true) // 12/01 → 12/05 = 4 日
+  })
+
+  it('ちょうど 3 日はまだ false（超えていない）', () => {
+    expect(isLeadUntouched(lead({ created_at: '2026-12-02T01:00:00Z' }), '未対応', NOW)).toBe(false)
+  })
+
+  it('日付の境目は日本時間で見る（UTC の 14:59 はまだ同じ日）', () => {
+    // JST 12/01 23:59 作成 → 12/05 まで 4 日
+    expect(isLeadUntouched(lead({ created_at: '2026-12-01T14:59:59Z' }), '未対応', NOW)).toBe(true)
+    // JST 12/02 00:00 作成 → 12/05 まで 3 日
+    expect(isLeadUntouched(lead({ created_at: '2026-12-01T15:00:00Z' }), '未対応', NOW)).toBe(false)
+  })
+
+  it('状況を変えたリードは対象外', () => {
+    expect(isLeadUntouched(lead({ status: '対応中' }), '未対応', NOW)).toBe(false)
+  })
+
+  it('取引開始済みは対象外', () => {
+    expect(isLeadUntouched(lead({ is_converted: true }), '未対応', NOW)).toBe(false)
+  })
+
+  it('既定の状況が分からないときは判定しない', () => {
+    expect(isLeadUntouched(lead(), null, NOW)).toBe(false)
+  })
+
+  it('読めない作成日は判定しない', () => {
+    expect(isLeadUntouched(lead({ created_at: '' }), '未対応', NOW)).toBe(false)
   })
 })

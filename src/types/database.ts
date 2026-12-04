@@ -1591,6 +1591,152 @@ export interface Database {
           owner_id?: string | null
         }
       }
+      crm_lead_statuses: {
+        Row: {
+          id: string
+          space_id: string
+          org_id: string
+          created_by: string | null
+          updated_by: string | null
+          created_at: string
+          updated_at: string
+          /** リードの status が指す値（日本語。判定には使わず、下の属性で判定する） */
+          api_name: string
+          /** 表示名。画面には必ずこちらを出す */
+          label: string
+          sort_order: number
+          /** 新規のリードの既定の状況（space に 1 つ） */
+          is_default: boolean
+          /** 取引開始済み（変換の関数がこの状況を入れる） */
+          is_converted: boolean
+        }
+        // クライアントは読むだけ（設定画面は PR13）。書けるのは service_role だけ
+        Insert: {
+          id?: string
+          space_id: string
+          org_id: string
+          api_name: string
+          label: string
+          sort_order: number
+          is_default?: boolean
+          is_converted?: boolean
+        }
+        Update: {
+          api_name?: string
+          label?: string
+          sort_order?: number
+          is_default?: boolean
+          is_converted?: boolean
+        }
+      }
+      crm_leads: {
+        Row: {
+          id: string
+          space_id: string
+          org_id: string
+          sf_id: string | null
+          custom_fields: Json
+          created_by: string | null
+          updated_by: string | null
+          created_at: string
+          updated_at: string
+          last_name: string
+          first_name: string | null
+          /** last_name と first_name から DB が作る表示名（書けない） */
+          name: string
+          last_name_kana: string | null
+          first_name_kana: string | null
+          company: string
+          company_kana: string | null
+          title: string | null
+          email: string | null
+          phone: string | null
+          mobile_phone: string | null
+          /** phone と mobile_phone から DB が作る数字だけの列（書けない） */
+          phone_digits: string | null
+          website: string | null
+          /** リード状況（crm_lead_statuses の api_name）。渡さなければ DB が既定を入れる */
+          status: string
+          lead_source: string | null
+          industry: string | null
+          rating: string | null
+          annual_revenue: number | null
+          number_of_employees: number | null
+          postal_code: string | null
+          state: string | null
+          city: string | null
+          street: string | null
+          country: string | null
+          description: string
+          owner_id: string | null
+          /** 取引開始済み。変換の関数だけが書く（画面からは更新できない） */
+          is_converted: boolean
+          converted_date: string | null
+          converted_account_id: string | null
+          converted_contact_id: string | null
+          converted_opportunity_id: string | null
+        }
+        // クライアントが書けない列: created_by / updated_by / created_at / updated_at / name / phone_digits / is_converted / converted_*（DB が入れる）
+        Insert: {
+          id?: string
+          space_id: string
+          org_id: string
+          sf_id?: string | null
+          custom_fields?: Json
+          last_name: string
+          first_name?: string | null
+          last_name_kana?: string | null
+          first_name_kana?: string | null
+          company: string
+          company_kana?: string | null
+          title?: string | null
+          email?: string | null
+          phone?: string | null
+          mobile_phone?: string | null
+          website?: string | null
+          status?: string
+          lead_source?: string | null
+          industry?: string | null
+          rating?: string | null
+          annual_revenue?: number | null
+          number_of_employees?: number | null
+          postal_code?: string | null
+          state?: string | null
+          city?: string | null
+          street?: string | null
+          country?: string | null
+          description?: string
+          owner_id?: string | null
+        }
+        Update: {
+          sf_id?: string | null
+          custom_fields?: Json
+          last_name?: string
+          first_name?: string | null
+          last_name_kana?: string | null
+          first_name_kana?: string | null
+          company?: string
+          company_kana?: string | null
+          title?: string | null
+          email?: string | null
+          phone?: string | null
+          mobile_phone?: string | null
+          website?: string | null
+          status?: string
+          lead_source?: string | null
+          industry?: string | null
+          rating?: string | null
+          annual_revenue?: number | null
+          number_of_employees?: number | null
+          postal_code?: string | null
+          state?: string | null
+          city?: string | null
+          street?: string | null
+          country?: string | null
+          description?: string
+          owner_id?: string | null
+        }
+      }
       crm_opportunity_stages: {
         Row: {
           id: string
@@ -1882,6 +2028,22 @@ export interface Database {
         }
         Returns: undefined
       }
+      rpc_crm_lead_convert: {
+        Args: {
+          p_lead: string
+          p_account_id?: string | null
+          p_account_name?: string | null
+          p_create_opportunity?: boolean
+          p_opportunity_name?: string | null
+          p_owner_id?: string | null
+        }
+        Returns: {
+          account_id: string
+          contact_id: string
+          opportunity_id: string | null
+          account_created: boolean
+        }
+      }
       rpc_review_open: {
         Args: {
           task_id: string
@@ -2021,6 +2183,10 @@ export type CrmAccountUpdate = Tables['crm_accounts']['Update']
 export type CrmContact = Tables['crm_contacts']['Row']
 export type CrmContactInsert = Tables['crm_contacts']['Insert']
 export type CrmContactUpdate = Tables['crm_contacts']['Update']
+export type CrmLeadStatus = Tables['crm_lead_statuses']['Row']
+export type CrmLead = Tables['crm_leads']['Row']
+export type CrmLeadInsert = Tables['crm_leads']['Insert']
+export type CrmLeadUpdate = Tables['crm_leads']['Update']
 export type CrmOpportunityStage = Tables['crm_opportunity_stages']['Row']
 export type CrmOpportunity = Tables['crm_opportunities']['Row']
 export type CrmOpportunityInsert = Tables['crm_opportunities']['Insert']

@@ -24,6 +24,12 @@ export const ACTIVITIES_KEY_VERSION = 'v1'
 /** ToDo の状況の一覧の形が変わったら上げる */
 export const TASK_STATUSES_KEY_VERSION = 'v1'
 
+/** リードの一覧の形が変わったら上げる */
+export const LEADS_KEY_VERSION = 'v1'
+
+/** リード状況の一覧の形が変わったら上げる */
+export const LEAD_STATUSES_KEY_VERSION = 'v1'
+
 export const crmQueryKeys = {
   /** すべての営業機能のキャッシュ */
   all: ['crm'] as const,
@@ -49,4 +55,12 @@ export const crmQueryKeys = {
   openActivities: (spaceId: string) => ['crm', 'activities-open', spaceId, ACTIVITIES_KEY_VERSION] as const,
   /** space の ToDo の状況（全件。数は 5 前後なのでページ分けしない） */
   taskStatuses: (spaceId: string) => ['crm', 'task-statuses', spaceId, TASK_STATUSES_KEY_VERSION] as const,
+  /** space のリード（すべて）のキーの先頭。未変換と取引開始済みの両方をまとめて無効にするときに使う */
+  leadsAll: (spaceId: string) => ['crm', 'leads', spaceId] as const,
+  /** space の未変換のリード（全件）。一覧の既定。Inspector もここから引く */
+  leads: (spaceId: string) => ['crm', 'leads', spaceId, 'open', LEADS_KEY_VERSION] as const,
+  /** space の取引開始済みのリード。「取引開始済みも」を付けたときだけ読む */
+  convertedLeads: (spaceId: string) => ['crm', 'leads', spaceId, 'converted', LEADS_KEY_VERSION] as const,
+  /** space のリード状況（全件。数は 4 前後なのでページ分けしない） */
+  leadStatuses: (spaceId: string) => ['crm', 'lead-statuses', spaceId, LEAD_STATUSES_KEY_VERSION] as const,
 }

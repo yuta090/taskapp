@@ -39,7 +39,7 @@ beforeEach(() => {
 })
 
 describe('CrmShell', () => {
-  it('見出し「営業」と、作ってあるタブ（ToDo・商談・取引先・責任者）を Portal の並びで出す。まだ無いタブ（リード）は出さない', () => {
+  it('見出し「営業」と、タブ（ToDo・商談・リード・取引先・責任者）を Portal の並びで出す', () => {
     setup()
     expect(screen.getByRole('heading', { name: '営業' })).toBeInTheDocument()
     const tab = screen.getByRole('link', { name: '取引先' })
@@ -51,10 +51,10 @@ describe('CrmShell', () => {
     const labels = within(screen.getByRole('navigation', { name: '営業のタブ' }))
       .getAllByRole('link')
       .map((a) => a.textContent)
-    expect(labels).toEqual(['ToDo', '商談', '取引先', '責任者'])
+    expect(labels).toEqual(['ToDo', '商談', 'リード', '取引先', '責任者'])
     expect(screen.getByRole('link', { name: 'ToDo' })).toHaveAttribute('href', '/o1/project/s1/crm/todos')
     expect(screen.getByRole('link', { name: '商談' })).toHaveAttribute('href', '/o1/project/s1/crm/opportunities')
-    expect(screen.queryByRole('link', { name: 'リード' })).toBeNull()
+    expect(screen.getByRole('link', { name: 'リード' })).toHaveAttribute('href', '/o1/project/s1/crm/leads')
   })
 
   it('チェックがあれば中身を出す', () => {
