@@ -1,8 +1,9 @@
 import React from 'react'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, fireEvent, within, waitFor, act } from '@testing-library/react'
+import { render, screen, fireEvent, within, waitFor, act, cleanup } from '@testing-library/react'
 import { OpportunitiesClient } from '@/app/(internal)/[orgId]/project/[spaceId]/crm/opportunities/OpportunitiesClient'
-import type { CrmAccount, CrmOpportunity, CrmOpportunityStage } from '@/types/database'
+import { todo } from './activityFixtures'
+import type { CrmAccount, CrmActivity, CrmOpportunity, CrmOpportunityStage } from '@/types/database'
 
 /**
  * 商談タブ（一覧 + Inspector）。
@@ -19,12 +20,15 @@ const mockAccounts = vi.fn()
 const mockContacts = vi.fn()
 const mockOpps = vi.fn()
 const mockStages = vi.fn()
+const mockActivities = vi.fn()
+const mockTaskStatuses = vi.fn()
 const mockSpaceAccess = vi.fn()
 const mockMembers = vi.fn()
 const setInspector = vi.fn()
 const createOpportunity = vi.fn()
 const updateOpportunity = vi.fn()
 const deleteOpportunity = vi.fn()
+const createTodo = vi.fn()
 const searchParamsRef = { current: new URLSearchParams() }
 
 vi.mock('@/lib/hooks/useCrmPermissions', () => ({ useCrmPermissions: (...a: unknown[]) => mockPerms(...a) }))
@@ -46,6 +50,11 @@ vi.mock('@/lib/hooks/useCrmOpportunities', () => ({
   CRM_OPPORTUNITIES_MAX_ROWS: 10000,
 }))
 vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({ useCrmOpportunityStages: (...a: unknown[]) => mockStages(...a) }))
+vi.mock('@/lib/hooks/useCrmActivities', () => ({
+  useCrmActivities: (...a: unknown[]) => mockActivities(...a),
+  CRM_OPEN_ACTIVITIES_MAX_ROWS: 10000,
+}))
+vi.mock('@/lib/hooks/useCrmTaskStatuses', () => ({ useCrmTaskStatuses: (...a: unknown[]) => mockTaskStatuses(...a) }))
 vi.mock('@/lib/hooks/useSpaceMembers', () => ({ useSpaceMembers: (...a: unknown[]) => mockMembers(...a) }))
 vi.mock('@/components/layout/AppShell', () => ({ useInspector: () => ({ setInspector }) }))
 vi.mock('next/navigation', () => ({ useSearchParams: () => searchParamsRef.current }))
@@ -166,9 +175,21 @@ function setup(
     accounts?: CrmAccount[]
     pending?: boolean
     truncated?: boolean
+    activities?: CrmActivity[]
+    /** 未完了の ToDo だけの一覧（既定は activities の未完了の Task。全件とは別に読む） */
+    openActivities?: CrmActivity[]
+    openPending?: boolean
+    openLoadingError?: boolean
+    openTruncated?: boolean
   } = {}
 ) {
-  const { canWrite = true, canManage = false, opps = OPPS, accounts = ACCOUNTS, pending = false, truncated = false } = opts
+  const { canWrite = true, canManage = false, opps = OPPS, accounts = ACCOUNTS, pending = false, truncated = false, activities = [] } = opts
+  const {
+    openActivities = activities.filter((a) => a.sobject === 'Task' && !a.is_closed),
+    openPending = false,
+    openLoadingError = false,
+    openTruncated = false,
+  } = opts
   mockPerms.mockReturnValue({ enabledForOrg: true, canManage, meId: ME })
   mockMine.mockReturnValue({ rows: [{ space_id: 's1', can_write: canWrite }], isPending: false, isLoadingError: false })
   mockAccounts.mockReturnValue({
@@ -201,6 +222,29 @@ function setup(
     createOpportunity,
     updateOpportunity,
     deleteOpportunity,
+  })
+  mockActivities.mockReturnValue({
+    activities,
+    isPending: false,
+    isLoadingError: false,
+    error: null,
+    truncated: false,
+    openActivities,
+    openPending,
+    openLoadingError,
+    openTruncated,
+    createTodo,
+    updateActivity: vi.fn(),
+    deleteActivity: vi.fn(),
+  })
+  mockTaskStatuses.mockReturnValue({
+    statuses: [],
+    defaultStatus: null,
+    closedStatus: null,
+    statusLabels: new Map([['not_started', '未着手']]),
+    isPending: false,
+    isLoadingError: false,
+    error: null,
   })
   mockStages.mockReturnValue({ stages: STAGES, activeStages: STAGES, isPending: false, isLoadingError: false, error: null })
   mockSpaceAccess.mockReturnValue({
@@ -235,6 +279,7 @@ beforeEach(() => {
   createOpportunity.mockImplementation(async () => OPPS[0])
   updateOpportunity.mockResolvedValue(undefined)
   deleteOpportunity.mockResolvedValue(undefined)
+  createTodo.mockImplementation(async (input: { subject: string }) => todo({ id: 'new-todo', subject: input.subject }))
 })
 
 afterEach(() => {
@@ -251,7 +296,8 @@ describe('OpportunitiesClient — 一覧', () => {
   })
 
   it('行に 商談名・取引先・フェーズ（表示名）・完了予定日・金額・担当・更新日（日本時間）を出す', () => {
-    setup()
+    // 次の ToDo がある商談（抜け漏れのバッジが出ない）で、列だけを確かめる
+    setup({ activities: [todo({ id: 't0', what_opportunity_id: 'p1', activity_date: '2026-12-10' })] })
     const cells = within(screen.getByTestId('crm-opportunity-row-p1'))
       .getAllByText(/./)
       .map((el) => el.textContent)
@@ -495,5 +541,136 @@ describe('OpportunitiesClient — 取引先との行き来', () => {
     render(<>{lastInspector()}</>)
     expect(screen.getByTestId('crm-opportunity-inspector')).toBeInTheDocument()
     expect(screen.getByLabelText('商談名')).toHaveValue('基幹刷新')
+  })
+})
+
+describe('OpportunitiesClient — 抜け漏れ（要対応）', () => {
+  // 今日は日本の 2026-12-04。p1 は期限切れの ToDo あり、p6 は ToDo が無く完了予定日も過ぎている
+  const P6 = opp({ id: 'p6', name: '放置された案件', account_id: 'a1', stage_name: 'quote', close_date: '2026-11-30', owner_id: ME })
+  const OPPS_WITH_P6 = [...OPPS, P6]
+  const ACTIVITIES = [todo({ id: 't1', subject: '見積もりを送る', what_opportunity_id: 'p1', activity_date: '2026-12-01' })]
+
+  function setupFollowUp(over: Parameters<typeof setup>[0] = {}) {
+    return setup({ opps: OPPS_WITH_P6, activities: ACTIVITIES, ...over })
+  }
+
+  const tile = (label: string) => within(screen.getByRole('region', { name: '対応が必要な商談の件数' })).getByText(label).parentElement as HTMLElement
+
+  it('3 つのタイルに、Portal と同じ文言と順で件数を出す', () => {
+    setupFollowUp()
+    const region = screen.getByRole('region', { name: '対応が必要な商談の件数' })
+    const labels = within(region)
+      .getAllByText(/ToDo|完了予定日/)
+      .map((e) => e.textContent)
+    expect(labels).toEqual(['期限切れの ToDo あり', '次の ToDo が未設定', '完了予定日を過ぎている'])
+    expect(tile('期限切れの ToDo あり')).toHaveTextContent('1件')
+    expect(tile('次の ToDo が未設定')).toHaveTextContent('1件')
+    expect(tile('完了予定日を過ぎている')).toHaveTextContent('1件')
+  })
+
+  it('受注・失注の見方ではタイルを出さない', () => {
+    setupFollowUp()
+    fireEvent.click(screen.getByRole('button', { name: /^受注 \d/ }))
+    expect(screen.queryByRole('region', { name: '対応が必要な商談の件数' })).toBeNull()
+  })
+
+  it('行に、その商談の抜け漏れのバッジを出す。何も無い商談には出さない', () => {
+    setupFollowUp()
+    const p1 = within(screen.getByTestId('crm-opportunity-row-p1'))
+    expect(p1.getByText('期限切れのToDoあり')).toBeInTheDocument()
+    expect(p1.queryByText('次のToDoが未設定')).toBeNull()
+    const p6 = within(screen.getByTestId('crm-opportunity-row-p6'))
+    expect(p6.getByText('次のToDoが未設定')).toBeInTheDocument()
+    expect(p6.getByText('完了予定日を過ぎています')).toBeInTheDocument()
+    expect(within(screen.getByTestId('crm-opportunity-row-p2')).queryByRole('list', { name: '対応の注意点' })).toBeNull()
+  })
+
+  it('「表示: すべて / 要対応のみ」で、抜け漏れのある商談だけに絞れる', () => {
+    setupFollowUp()
+    expect(screen.getByRole('button', { name: 'すべて' })).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(screen.getByRole('button', { name: '要対応のみ' }))
+    expect(screen.getByRole('button', { name: '要対応のみ' })).toHaveAttribute('aria-pressed', 'true')
+    expect(idsShownWith(['p1', 'p2', 'p6'])).toEqual(['p1', 'p6'])
+    fireEvent.click(screen.getByRole('button', { name: 'すべて' }))
+    expect(idsShownWith(['p1', 'p2', 'p6'])).toEqual(['p1', 'p2', 'p6'])
+  })
+
+  it('タイルの件数は「要対応のみ」にしても変わらない（絞る前の件数）', () => {
+    setupFollowUp()
+    fireEvent.click(screen.getByRole('button', { name: '要対応のみ' }))
+    expect(tile('期限切れの ToDo あり')).toHaveTextContent('1件')
+  })
+
+  it('URL の ?attention=only で開いた絞り込みから始める', () => {
+    searchParamsRef.current = new URLSearchParams('attention=only')
+    setupFollowUp()
+    expect(idsShownWith(['p1', 'p2', 'p6'])).toEqual(['p1', 'p6'])
+  })
+
+  it('未完了の ToDo を読み込む間は、抜け漏れを出さない（全部「ToDo なし」と誤って出さない）', () => {
+    setupFollowUp({ openActivities: [], openPending: true })
+    expect(screen.queryByRole('region', { name: '対応が必要な商談の件数' })).toBeNull()
+    expect(screen.queryByRole('list', { name: '対応の注意点' })).toBeNull()
+  })
+
+  it('未完了の ToDo を読めなかったときも、抜け漏れは出さない', () => {
+    setupFollowUp({ openActivities: [], openLoadingError: true })
+    expect(screen.queryByRole('region', { name: '対応が必要な商談の件数' })).toBeNull()
+    expect(screen.queryByRole('list', { name: '対応の注意点' })).toBeNull()
+  })
+
+  it('判定は未完了の ToDo の一覧（全件とは別）を使う。useCrmActivities には withOpen を渡す', () => {
+    // 全件には無いが、未完了の一覧にはある（古い未完了の ToDo）→ p1 は期限切れ
+    setupFollowUp({ activities: [], openActivities: [todo({ id: 'old', subject: '古い', what_opportunity_id: 'p1', activity_date: '2026-12-01' })] })
+    expect(within(screen.getByTestId('crm-opportunity-row-p1')).getByText('期限切れのToDoあり')).toBeInTheDocument()
+    expect(mockActivities).toHaveBeenCalledWith(expect.objectContaining({ withOpen: true }))
+  })
+
+  it('全件に未完了があっても、未完了の一覧に無ければ使わない（判定の材料は未完了の一覧だけ）', () => {
+    setupFollowUp({ activities: ACTIVITIES, openActivities: [] })
+    expect(within(screen.getByTestId('crm-opportunity-row-p1')).getByText('次のToDoが未設定')).toBeInTheDocument()
+  })
+
+  it('未完了の ToDo が上限で打ち切られたときは、タイルもバッジも出さず、判定できない旨を伝える。「要対応のみ」でも一覧を空にしない', () => {
+    setupFollowUp({ openTruncated: true })
+    expect(screen.queryByRole('region', { name: '対応が必要な商談の件数' })).toBeNull()
+    expect(screen.queryByRole('list', { name: '対応の注意点' })).toBeNull()
+    expect(screen.getByRole('status')).toHaveTextContent('未完了の ToDo が 10,000 件を超えているため、対応が必要な商談は判定できません')
+    fireEvent.click(screen.getByRole('button', { name: '要対応のみ' }))
+    expect(idsShownWith(['p1', 'p2', 'p6'])).toEqual(['p1', 'p2', 'p6'])
+  })
+
+  it('打ち切られていなければ、判定できない旨は出さない', () => {
+    setupFollowUp()
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  const idsShownWith = (ids: string[]) => ids.filter((id) => screen.queryByTestId(`crm-opportunity-row-${id}`))
+
+  it('Inspector の「活動」の節に、その商談の ToDo を出し、「活動を記録」で商談につけて作る', async () => {
+    setupFollowUp()
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+    render(<>{lastInspector()}</>)
+    expect(screen.getByRole('region', { name: '活動' })).toHaveTextContent('見積もりを送る')
+    fireEvent.click(screen.getByRole('button', { name: '活動を記録' }))
+    const input = screen.getByLabelText('ToDo の件名')
+    fireEvent.change(input, { target: { value: '電話する' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(createTodo).toHaveBeenCalledWith({ subject: '電話する', owner_id: ME, what_opportunity_id: 'p1' })
+  })
+
+  it('活動の行を押すと Inspector が ToDo に替わり、「← 基幹刷新」で戻れる', () => {
+    setupFollowUp()
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+    const oppView = render(<>{lastInspector()}</>)
+    fireEvent.click(screen.getByTestId('crm-activity-row-t1'))
+    oppView.unmount()
+    const activityView = render(<>{lastInspector()}</>)
+    expect(screen.getByTestId('crm-activity-inspector')).toBeInTheDocument()
+    expect(screen.getByLabelText('件名')).toHaveValue('見積もりを送る')
+    fireEvent.click(screen.getByRole('button', { name: '← 基幹刷新' }))
+    activityView.unmount()
+    render(<>{lastInspector()}</>)
+    expect(screen.getByTestId('crm-opportunity-inspector')).toBeInTheDocument()
   })
 })

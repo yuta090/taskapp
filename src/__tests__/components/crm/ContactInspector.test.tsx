@@ -2,6 +2,7 @@ import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, within } from '@testing-library/react'
 import { ContactInspector } from '@/components/crm/ContactInspector'
+import { todo } from './activityFixtures'
 import type { CrmContact } from '@/types/database'
 
 /**
@@ -187,5 +188,38 @@ describe('ContactInspector — 削除', () => {
     setup()
     fireEvent.click(within(screen.getByTestId('crm-contact-inspector')).getByRole('button', { name: '閉じる' }))
     expect(handlers.onClose).toHaveBeenCalled()
+  })
+})
+
+describe('ContactInspector — 活動の節', () => {
+  const activitySection = (over: Record<string, unknown> = {}) => ({
+    activities: [todo({ id: 't1', subject: '見積もりを送る' })],
+    statusLabels: new Map([['not_started', '未着手']]),
+    onOpen: vi.fn(),
+    onCreate: vi.fn(),
+    ...over,
+  })
+
+  it('activitySection を渡すと「活動」の節を出し、行を押すと開く・「活動を記録」で作る', () => {
+    const section = activitySection()
+    setup({ activitySection: section })
+    fireEvent.click(screen.getByTestId('crm-activity-row-t1'))
+    expect(section.onOpen).toHaveBeenCalledWith('t1')
+    fireEvent.click(screen.getByRole('button', { name: '活動を記録' }))
+    const input = screen.getByLabelText('ToDo の件名')
+    fireEvent.change(input, { target: { value: '電話する' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(section.onCreate).toHaveBeenCalledWith('電話する')
+  })
+
+  it('渡さなければ節を出さない', () => {
+    setup()
+    expect(screen.queryByRole('region', { name: '活動' })).toBeNull()
+  })
+
+  it('見るだけの人には「活動を記録」を出さない', () => {
+    setup({ activitySection: activitySection(), canEdit: false })
+    expect(screen.getByRole('region', { name: '活動' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '活動を記録' })).toBeNull()
   })
 })

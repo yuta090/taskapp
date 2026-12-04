@@ -6,6 +6,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { syncActivitiesAfterAccountMove, syncActivitiesAfterContactDelete } from '@/lib/crm/activityCache'
 import { localTimestamp } from '@/lib/crm/time'
 import { buildContactName, buildContactPhoneDigits, nullIfBlank } from '@/lib/crm/contactFields'
 import type { CrmContact, CrmContactInsert, CrmContactUpdate } from '@/types/database'
@@ -257,6 +258,8 @@ export function useCrmContacts({ spaceId, orgId, meId = null, enabled = true }: 
       // （姓・名・電話を同時に直した場合のみ後から来た返事が古い可能性があるが、最後の返事で必ず揃う）
       const serverOwned = pickServerOwned(updated as CrmContact)
       patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...serverOwned } : r)))
+      // 取引先を付け替えたら、ぶら下がる活動の取引先も DB が直す。手元の活動の一覧も合わせる
+      if ('account_id' in patch) syncActivitiesAfterAccountMove(queryClient, spaceId, { contactId: id }, patch.account_id ?? null)
       void markListStale(neverLoaded)
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -287,6 +290,8 @@ export function useCrmContacts({ spaceId, orgId, meId = null, enabled = true }: 
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '削除できませんでした')
       }
 
+      // 活動は残り、責任者だけ外れる（DB の on delete set null）
+      syncActivitiesAfterContactDelete(queryClient, spaceId, id)
       void markListStale(neverLoaded)
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps

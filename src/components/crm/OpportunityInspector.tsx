@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { X as XIcon } from '@phosphor-icons/react'
 import { AccountPicker } from '@/components/crm/AccountPicker'
+import { ActivitySection, type ActivitySectionData } from '@/components/crm/ActivitySection'
 import { Field, INPUT_CLASS, LABEL_CLASS } from '@/components/crm/InspectorField'
 import type { AccountSearchRow } from '@/lib/crm/accountSearch'
 import { formatAmountYen, parseAmountInput, sortedStages } from '@/lib/crm/opportunityFields'
@@ -31,6 +32,8 @@ interface OpportunityInspectorProps {
   onClose: () => void
   /** 取引先の名前を押したとき */
   onOpenAccount: (accountId: string) => void
+  /** 活動（ToDo）の節。渡さなければ出さない */
+  activitySection?: ActivitySectionData
   /** 別の画面（取引先の Inspector）から開いたときの戻り先 */
   back?: OpportunityBack
 }
@@ -54,6 +57,7 @@ export function OpportunityInspector({
   onDelete,
   onClose,
   onOpenAccount,
+  activitySection,
   back,
 }: OpportunityInspectorProps) {
   const [confirmingDelete, setConfirmingDelete] = useState(false)
@@ -263,6 +267,8 @@ export function OpportunityInspector({
         </section>
 
         <section className="space-y-3">{text('description', '説明', { multiline: true })}</section>
+
+        {activitySection && <ActivitySection {...activitySection} canEdit={canEdit} />}
 
         {canEdit && canDelete && (
           <section aria-label="操作" className="pt-2 border-t border-gray-100 space-y-2">

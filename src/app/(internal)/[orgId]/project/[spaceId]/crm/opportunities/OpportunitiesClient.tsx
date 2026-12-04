@@ -6,15 +6,24 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { MagnifyingGlass } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { AccountPicker } from '@/components/crm/AccountPicker'
+import { FollowUpBadges } from '@/components/crm/FollowUpBadges'
 import { useCrmInspector } from '@/components/crm/useCrmInspector'
 import { replaceQuery } from '@/components/crm/replaceQuery'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
+import { useCrmActivities, CRM_OPEN_ACTIVITIES_MAX_ROWS } from '@/lib/hooks/useCrmActivities'
 import { useCrmOpportunities, CRM_OPPORTUNITIES_MAX_ROWS } from '@/lib/hooks/useCrmOpportunities'
 import { useCrmOpportunityStages } from '@/lib/hooks/useCrmOpportunityStages'
 import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
 import type { OwnerFilter } from '@/lib/crm/accountSearch'
+import {
+  FOLLOW_UP_ISSUES,
+  FOLLOW_UP_TILE_LABEL,
+  countFollowUps,
+  followUpIssuesByOpportunity,
+  type FollowUpIssue,
+} from '@/lib/crm/followUp'
 import { formatAmountYen } from '@/lib/crm/opportunityFields'
 import {
   OPPORTUNITY_STATUS_VIEWS,
@@ -41,6 +50,15 @@ const MD_ONLY = 'hidden md:block 2xl:block'
 const WIDE_ONLY = 'hidden 2xl:block'
 
 const VIEW_IDS = new Set<string>(OPPORTUNITY_STATUS_VIEWS.map((v) => v.id))
+// 抜け漏れのタイルを出す見方（進行中のもの。受注・失注の見方では出さない。Portal と同じ）
+const FOLLOW_UP_VIEWS = new Set<OpportunityStatusView>(['open_all', 'pre_win', 'post_win'])
+const NO_ISSUES: readonly FollowUpIssue[] = []
+
+type Attention = 'all' | 'only'
+const ATTENTIONS: ReadonlyArray<{ id: Attention; label: string }> = [
+  { id: 'all', label: 'すべて' },
+  { id: 'only', label: '要対応のみ' },
+]
 
 function errorText(err: unknown, fallback: string): string {
   return err instanceof Error && err.message ? err.message : fallback
@@ -51,6 +69,7 @@ function OpportunityRowView({
   accountName,
   stageLabel,
   ownerName,
+  issues,
   selected,
   onSelect,
   top,
@@ -59,6 +78,7 @@ function OpportunityRowView({
   accountName: string
   stageLabel: string
   ownerName: string
+  issues: readonly FollowUpIssue[]
   selected: boolean
   onSelect: (id: string) => void
   top: number
@@ -81,7 +101,15 @@ function OpportunityRowView({
         selected ? 'bg-gray-100' : 'hover:bg-gray-50'
       }`}
     >
-      <span className="truncate font-medium">{opportunity.name}</span>
+      <span className="flex min-w-0 items-center gap-2">
+        <span className="truncate font-medium">{opportunity.name}</span>
+        {/* 行の幅が足りないスマホでは出さない（「要対応のみ」の絞り込みで見つける） */}
+        {issues.length > 0 && (
+          <span className="hidden min-w-0 md:block">
+            <FollowUpBadges issues={issues} />
+          </span>
+        )}
+      </span>
       <span className={`text-gray-500 truncate ${MD_ONLY}`}>{accountName}</span>
       <span className={`text-gray-700 truncate ${MD_ONLY}`}>{stageLabel}</span>
       <span className={`text-gray-500 tabular-nums truncate ${WIDE_ONLY}`}>{opportunity.close_date.replaceAll('-', '/')}</span>
@@ -102,6 +130,14 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
   // フェーズを先に読む（商談を作るときの既定のフェーズと、見方の判定に使う）
   const { stages } = useCrmOpportunityStages({ spaceId })
   const { opportunities, isPending, isLoadingError, truncated, createOpportunity } = useCrmOpportunities({ spaceId, orgId, meId })
+  // 抜け漏れの判定に使う ToDo は、未完了の Task だけを別に読んだ一覧（全件は作った新しい順 10,000 件までで、
+  // 古い未完了の ToDo が落ちるため使わない）。読み込みが終わるまでは判定しない（全部「ToDo なし」と誤って出さないため）
+  const {
+    openActivities,
+    openPending,
+    openLoadingError,
+    openTruncated,
+  } = useCrmActivities({ spaceId, orgId, meId, withOpen: true })
   // 取引先の名前の表示・検索・作成の取引先の選択に使う（キャッシュがあればすぐ出る）
   const { accounts, isPending: accountsPending } = useCrmAccounts({ spaceId, orgId, meId })
   const { owners, ownerNameById } = useCrmOwners({ spaceId, orgId, meId })
@@ -120,6 +156,7 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
   const [view, setView] = useState<OpportunityStatusView>(
     initialView && VIEW_IDS.has(initialView) ? (initialView as OpportunityStatusView) : 'open_all'
   )
+  const [attention, setAttention] = useState<Attention>(searchParams.get('attention') === 'only' ? 'only' : 'all')
   const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState<string | null>(searchParams.get('opportunity'))
 
@@ -138,6 +175,11 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
     replaceQuery('view', next === 'open_all' ? null : next)
   }, [])
 
+  const changeAttention = useCallback((next: Attention) => {
+    setAttention(next)
+    replaceQuery('attention', next === 'all' ? null : next)
+  }, [])
+
   const select = useCallback((id: string | null) => {
     setSelectedId(id)
     replaceQuery('opportunity', id)
@@ -149,7 +191,23 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
     () => ({ stages, now, ownerFilter, meId, query, accountNameOf }),
     [stages, now, ownerFilter, meId, query, accountNameOf]
   )
-  const visible = useMemo(() => filterOpportunities(opportunities, { ...filterBase, view }), [opportunities, filterBase, view])
+  const inView = useMemo(() => filterOpportunities(opportunities, { ...filterBase, view }), [opportunities, filterBase, view])
+  // 未完了の ToDo が上限で打ち切られたら、足りない分で「ToDo なし」と誤って出しうるので判定しない
+  const followUpReady = !openPending && !openLoadingError && !openTruncated
+  const issuesById = useMemo(
+    () => (followUpReady ? followUpIssuesByOpportunity(opportunities, openActivities, stages, now) : new Map<string, FollowUpIssue[]>()),
+    [followUpReady, opportunities, openActivities, stages, now]
+  )
+  // タイルの件数は「要対応のみ」で絞る前の、いま見ている商談の分
+  const followUpCounts = useMemo(
+    () => countFollowUps(new Map(inView.map((o) => [o.id, issuesById.get(o.id) ?? NO_ISSUES]))),
+    [inView, issuesById]
+  )
+  const visible = useMemo(
+    // 判定できない間（読み込み中・失敗・打ち切り）は絞らない（全部が「抜け漏れなし」で空になるのを避ける）
+    () => (attention === 'only' && followUpReady ? inView.filter((o) => (issuesById.get(o.id)?.length ?? 0) > 0) : inView),
+    [inView, issuesById, attention, followUpReady]
+  )
   const counts = useMemo(() => countByStatusView(opportunities, filterBase), [opportunities, filterBase])
   const totalAmount = useMemo(() => visible.reduce((sum, o) => sum + (o.amount ?? 0), 0), [visible])
 
@@ -201,6 +259,7 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
 
   const showSkeleton = isPending && opportunities.length === 0
   const noAccountsYet = !accountsPending && accounts.length === 0
+  const showFollowUpTiles = followUpReady && FOLLOW_UP_VIEWS.has(view)
 
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-surface">
@@ -242,6 +301,12 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
             </option>
           ))}
         </select>
+        <span className="ml-2 text-xs text-gray-500">表示</span>
+        {ATTENTIONS.map((a) => (
+          <button key={a.id} type="button" aria-pressed={attention === a.id} onClick={() => changeAttention(a.id)} className={toggleClass(attention === a.id)}>
+            {a.label}
+          </button>
+        ))}
         <div className="relative ml-auto w-full md:w-64">
           <MagnifyingGlass className="absolute left-2 top-1/2 -translate-y-1/2 text-gray-400 text-sm" aria-hidden />
           <input
@@ -254,6 +319,28 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
           />
         </div>
       </div>
+
+      {/* 未完了の ToDo が多すぎて判定できないとき（足りない分で「ToDo なし」と誤って出さない） */}
+      {openTruncated && FOLLOW_UP_VIEWS.has(view) && (
+        <p role="status" className="px-4 py-2 border-b border-gray-100 text-xs text-gray-500">
+          {`未完了の ToDo が ${CRM_OPEN_ACTIVITIES_MAX_ROWS.toLocaleString('ja-JP')} 件を超えているため、対応が必要な商談は判定できません。`}
+        </p>
+      )}
+
+      {/* 対応が必要な商談の件数（Portal と同じ 3 つ） */}
+      {showFollowUpTiles && (
+        <section aria-label="対応が必要な商談の件数" className="grid gap-2 px-4 py-2 border-b border-gray-100 sm:grid-cols-3">
+          {FOLLOW_UP_ISSUES.map((issue) => (
+            <div key={issue} className="rounded-md border border-gray-200 bg-surface px-3 py-2">
+              <p className="text-2xs text-gray-500">{FOLLOW_UP_TILE_LABEL[issue]}</p>
+              <p className="text-lg font-semibold text-gray-900 tabular-nums">
+                {followUpCounts[issue]}
+                <span className="ml-1 text-xs font-normal text-gray-500">件</span>
+              </p>
+            </div>
+          ))}
+        </section>
+      )}
 
       <div className="flex items-center gap-4 px-4 py-1.5 border-b border-gray-100 text-xs text-gray-500">
         <span className="tabular-nums">{`${visible.length} 件 / 合計 ${formatAmountYen(totalAmount) || '¥0'}`}</span>
@@ -344,6 +431,7 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
                   accountName={accountNameOf(opportunity.account_id)}
                   stageLabel={stageLabelByName.get(opportunity.stage_name) ?? opportunity.stage_name}
                   ownerName={opportunity.owner_id ? (ownerNameById.get(opportunity.owner_id) ?? '') : ''}
+                  issues={issuesById.get(opportunity.id) ?? NO_ISSUES}
                   selected={opportunity.id === selectedId}
                   onSelect={select}
                   top={vItem.start}

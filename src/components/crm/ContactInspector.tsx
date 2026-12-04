@@ -3,6 +3,7 @@
 import { useState } from 'react'
 import { X as XIcon } from '@phosphor-icons/react'
 import { AccountPicker } from '@/components/crm/AccountPicker'
+import { ActivitySection, type ActivitySectionData } from '@/components/crm/ActivitySection'
 import { Field, INPUT_CLASS, LABEL_CLASS } from '@/components/crm/InspectorField'
 import type { AccountSearchRow } from '@/lib/crm/accountSearch'
 import type { CrmContact, CrmContactUpdate } from '@/types/database'
@@ -26,6 +27,8 @@ interface ContactInspectorProps {
   onClose: () => void
   /** 取引先の名前を押したとき */
   onOpenAccount: (accountId: string) => void
+  /** 活動（ToDo）の節。渡さなければ出さない */
+  activitySection?: ActivitySectionData
   /** 別の画面（取引先の Inspector）から開いたときの戻り先 */
   back?: ContactBack
 }
@@ -59,6 +62,7 @@ export function ContactInspector({
   onDelete,
   onClose,
   onOpenAccount,
+  activitySection,
   back,
 }: ContactInspectorProps) {
   const [confirmingDelete, setConfirmingDelete] = useState(false)
@@ -188,6 +192,8 @@ export function ContactInspector({
         </section>
 
         <section className="space-y-3">{text('description', '説明', { multiline: true })}</section>
+
+        {activitySection && <ActivitySection {...activitySection} canEdit={canEdit} />}
 
         {canEdit && (
           <section aria-label="操作" className="pt-2 border-t border-gray-100 space-y-2">

@@ -18,7 +18,7 @@ interface CrmShellProps {
 // タブの並びは Portal と同じ（ToDo / 商談 / リード / 取引先 / 責任者）。まだ作っていないタブは implemented を false にして出さない
 // （後の PR で true にするだけで、並びは変わらない）
 const TABS = [
-  { key: 'todos', label: 'ToDo', implemented: false },
+  { key: 'todos', label: 'ToDo', implemented: true },
   { key: 'opportunities', label: '商談', implemented: true },
   { key: 'leads', label: 'リード', implemented: false },
   { key: 'accounts', label: '取引先', implemented: true },
