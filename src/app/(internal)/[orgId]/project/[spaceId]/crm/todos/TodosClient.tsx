@@ -10,7 +10,7 @@ import { replaceQuery } from '@/components/crm/replaceQuery'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
-import { useCrmActivities, CRM_ACTIVITIES_MAX_ROWS } from '@/lib/hooks/useCrmActivities'
+import { useCrmActivities, CRM_ACTIVITIES_MAX_ROWS, CRM_OPEN_ACTIVITIES_MAX_ROWS } from '@/lib/hooks/useCrmActivities'
 import { useCrmContacts } from '@/lib/hooks/useCrmContacts'
 import { useCrmOpportunities } from '@/lib/hooks/useCrmOpportunities'
 import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
@@ -92,7 +92,7 @@ function TodoLine({
           disabled={!canWrite}
           aria-label={done ? `「${activity.subject}」を未完了に戻す` : `「${activity.subject}」を完了にする`}
           onClick={() => onToggle(activity)}
-          className="p-1 rounded-full text-gray-400 hover:text-indigo-600 disabled:opacity-40 disabled:hover:text-gray-400 transition-colors"
+          className="p-1 rounded-full text-gray-400 hover:text-indigo-ink disabled:opacity-40 disabled:hover:text-gray-400 transition-colors"
         >
           {done ? <CheckCircle weight="fill" className="text-lg text-green-600" /> : <Circle className="text-lg" />}
         </button>
@@ -130,7 +130,20 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
   const { meId } = useCrmPermissions(orgId, spaceId)
   const { rows: mineRows } = useCrmAccessMine(orgId)
   const { canWrite } = selectMyAccess(mineRows, spaceId)
-  const { activities, isPending, isLoadingError, truncated, createTodo, updateActivity } = useCrmActivities({ spaceId, orgId, meId })
+  // 「未完了」は未完了の Task だけを別に読んだ一覧から出す（全件は作った新しい順 10,000 件までで、古い未完了が落ちるため）。
+  // 「完了（30 日）」は全件から出す（直近に完了したものは、全件の新しい側にある）
+  const {
+    activities,
+    isPending,
+    isLoadingError,
+    truncated,
+    openActivities,
+    openPending,
+    openLoadingError,
+    openTruncated,
+    createTodo,
+    updateActivity,
+  } = useCrmActivities({ spaceId, orgId, meId, withOpen: true })
   const { statusLabels, defaultStatus, closedStatus } = useCrmTaskStatuses({ spaceId })
   // 関連（商談・取引先）と名前（責任者）の表示に使う（キャッシュがあればすぐ出る）
   const { accounts } = useCrmAccounts({ spaceId, orgId, meId })
@@ -166,14 +179,15 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
   const [now] = useState(() => new Date())
   const today = todayJstYmd(now)
 
+  const source = statusView === 'open' ? openActivities : activities
   const mine = useMemo(
     () =>
-      activities.filter((a) => {
+      source.filter((a) => {
         if (a.sobject !== 'Task') return false
         if (ownerFilter === 'all') return true
         return a.owner_id === (ownerFilter === 'me' ? meId : ownerFilter)
       }),
-    [activities, ownerFilter, meId]
+    [source, ownerFilter, meId]
   )
 
   const items = useMemo<Item[]>(() => {
@@ -245,7 +259,10 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
       active ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-surface text-gray-700 border-gray-200 hover:bg-gray-50'
     }`
 
-  const showSkeleton = isPending && activities.length === 0
+  // 見ている方の一覧の読み込みの状態（未完了は未完了の一覧、完了は全件）
+  const viewPending = statusView === 'open' ? openPending : isPending
+  const viewError = statusView === 'open' ? openLoadingError : isLoadingError
+  const showSkeleton = viewPending && source.length === 0
 
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-surface">
@@ -323,9 +340,9 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
               </div>
             ))}
           </div>
-        ) : isLoadingError && activities.length === 0 ? (
+        ) : viewError && source.length === 0 ? (
           <p className="px-4 py-8 text-sm text-gray-500">ToDo を読み込めませんでした。画面を開き直してください。</p>
-        ) : activities.length === 0 ? (
+        ) : activities.length === 0 && openActivities.length === 0 ? (
           <p className="px-4 py-8 text-sm text-gray-500">
             ToDo がまだありません。{canWrite && '上の欄に件名を入れて Enter を押すと作れます。商談・取引先・責任者の画面からも記録できます。'}
           </p>
@@ -381,7 +398,12 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
             })}
           </div>
         )}
-        {truncated && (
+        {statusView === 'open' && openTruncated && (
+          <p className="px-4 py-3 text-xs text-gray-500">
+            未完了の ToDo は、期日の早い {CRM_OPEN_ACTIVITIES_MAX_ROWS.toLocaleString('ja-JP')} 件までを表示しています。
+          </p>
+        )}
+        {statusView === 'done' && truncated && (
           <p className="px-4 py-3 text-xs text-gray-500">
             作った新しい {CRM_ACTIVITIES_MAX_ROWS.toLocaleString('ja-JP')} 件までを表示しています。
           </p>

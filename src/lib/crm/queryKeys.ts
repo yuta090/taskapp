@@ -41,6 +41,12 @@ export const crmQueryKeys = {
   opportunityStages: (spaceId: string) => ['crm', 'opportunity-stages', spaceId, OPPORTUNITY_STAGES_KEY_VERSION] as const,
   /** space の活動（ToDo・全件）。商談・取引先・責任者の Inspector の「活動」の節もここから絞る（画面ごとに取り直さない） */
   activities: (spaceId: string) => ['crm', 'activities', spaceId, ACTIVITIES_KEY_VERSION] as const,
+  /**
+   * space の未完了の ToDo だけ（Task・is_closed=false。抜け漏れの判定と ToDo タブの「未完了」用）。
+   * 全件（作った新しい順 10,000 件）に入らない古い未完了の ToDo が落ちないよう、別に読む。
+   * 形は activities と同じなので ACTIVITIES_KEY_VERSION を共有する
+   */
+  openActivities: (spaceId: string) => ['crm', 'activities-open', spaceId, ACTIVITIES_KEY_VERSION] as const,
   /** space の ToDo の状況（全件。数は 5 前後なのでページ分けしない） */
   taskStatuses: (spaceId: string) => ['crm', 'task-statuses', spaceId, TASK_STATUSES_KEY_VERSION] as const,
 }

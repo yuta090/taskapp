@@ -260,11 +260,18 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
 
       // DB は取引先を消すと責任者も一緒に消す（on delete cascade）。手元の責任者の全件からも外す
       // （まだ読んでいなければ何もしない。setQueryData に関数を渡すと、無い値から配列を作らない）
+      const cachedContacts = queryClient.getQueryData<CrmContact[]>(crmQueryKeys.contacts(spaceId))
       queryClient.setQueryData<CrmContact[] | undefined>(crmQueryKeys.contacts(spaceId), (old) =>
         old ? old.filter((c) => c.account_id !== id) : old
       )
-      // 取引先・その商談・その責任者につく活動も、DB が一緒に消す
-      syncActivitiesAfterAccountDelete(queryClient, spaceId, id)
+      // 取引先・その商談・その責任者につく活動も、DB が一緒に消す。消えた責任者を持つ残りの活動は、責任者だけ外れる
+      // （責任者の一覧を読んでいなくて分からないときは undefined を渡し、活動の一覧を取り直す印を付ける）
+      syncActivitiesAfterAccountDelete(
+        queryClient,
+        spaceId,
+        id,
+        cachedContacts ? cachedContacts.filter((c) => c.account_id === id).map((c) => c.id) : undefined
+      )
       void markListStale(neverLoaded)
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps

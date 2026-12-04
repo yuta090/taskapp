@@ -102,7 +102,15 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
   // 商談の更新（フェーズを変えたときの確度）は、フェーズ一覧を手元のキャッシュから読む。先に読み込んでおく
   const { stages } = useCrmOpportunityStages({ spaceId, enabled: needOpportunities })
   const stageLabels = useMemo(() => new Map(stages.map((s) => [s.api_name, s.label])), [stages])
-  const { activities, createTodo, updateActivity, deleteActivity } = useCrmActivities({ spaceId, orgId, meId, enabled: needActivities })
+  // 活動のパネルを出すときは、未完了の一覧も読む（全件は作った新しい順 10,000 件までなので、古い未完了の ToDo を開けるように。
+  // ToDo タブが読んでいれば同じキャッシュで、取り直さない）
+  const { activities, openActivities, createTodo, updateActivity, deleteActivity } = useCrmActivities({
+    spaceId,
+    orgId,
+    meId,
+    enabled: needActivities,
+    withOpen: shownKinds.has('activity'),
+  })
   const { statuses: taskStatuses, statusLabels: taskStatusLabels } = useCrmTaskStatuses({ spaceId, enabled: needActivities })
   const { owners } = useCrmOwners({ spaceId, orgId, meId })
 
@@ -156,7 +164,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
         : ref.kind === 'contact'
           ? contacts.find((c) => c.id === ref.id)?.name
           : ref.kind === 'activity'
-            ? activities.find((a) => a.id === ref.id)?.subject
+            ? (activities.find((a) => a.id === ref.id) ?? openActivities.find((a) => a.id === ref.id))?.subject
             : opportunities.find((o) => o.id === ref.id)?.name) ?? ''
     const backProp = backTarget ? { label: nameOf(backTarget), onBack: back } : undefined
     // 「活動」の節: 関連先の活動を手元の全件から絞り、「＋」で作った ToDo はそのまま開く
@@ -289,7 +297,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     }
 
     if (current.kind === 'activity') {
-      const activity = activities.find((a) => a.id === current.id)
+      const activity = activities.find((a) => a.id === current.id) ?? openActivities.find((a) => a.id === current.id)
       if (!activity) {
         setInspector(null)
         return
@@ -378,6 +386,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     contacts,
     opportunities,
     activities,
+    openActivities,
     taskStatuses,
     taskStatusLabels,
     stages,

@@ -182,7 +182,8 @@ comment on table public.crm_activities is
 
 -- =============================================================================
 -- 節 3: 派生列のトリガー
---   crm_activity_account: 関連先から取引先を決める（取引先 → 商談の取引先 → 責任者の取引先の順。同じ space だけ見る）。
+--   crm_activity_account: 関連先から取引先を決める（取引先 → 商談の取引先 → 責任者の取引先の順。商談が付いていれば商談の取引先だけを見て、
+--     空でも責任者の取引先へは戻さない。同じ space だけ見る）。
 --     トリガー 2 つ（derive・follow）の共通の計算。実行権は誰にも付けない（definer の中から呼ぶ）。
 --   crm_activities_derive（before insert or update）:
 --     - account_id を入れる。責任者を外しただけで他に関連先が無いときは、いまの取引先を残す
@@ -199,15 +200,19 @@ create or replace function public.crm_activity_account(p_space uuid, p_what_acco
   stable
   set search_path = public
 as $$
-  select coalesce(
-    p_what_account,
-    (select o.account_id from public.crm_opportunities o where o.id = p_what_opportunity and o.space_id = p_space),
-    (select c.account_id from public.crm_contacts c where c.id = p_who_contact and c.space_id = p_space)
-  )
+  select case
+    when p_what_account is not null then p_what_account
+    -- 商談が付いていれば商談の取引先だけを見る（空なら空）。責任者の取引先へ戻すと、取引先を外した商談の ToDo が
+    -- 責任者の取引先を消したときに cascade で巻き込まれて消える
+    when p_what_opportunity is not null then
+      (select o.account_id from public.crm_opportunities o where o.id = p_what_opportunity and o.space_id = p_space)
+    else
+      (select c.account_id from public.crm_contacts c where c.id = p_who_contact and c.space_id = p_space)
+  end
 $$;
 
 comment on function public.crm_activity_account(uuid, uuid, uuid, uuid) is
-  '活動の取引先（派生列 account_id）の計算: 取引先 → 商談の取引先 → 責任者の取引先。トリガー専用（実行権なし）';
+  '活動の取引先（派生列 account_id）の計算: 取引先 → 商談の取引先（商談があれば空でも責任者へ戻さない）→ 責任者の取引先。トリガー専用（実行権なし）';
 
 revoke all on function public.crm_activity_account(uuid, uuid, uuid, uuid) from public, anon, authenticated, service_role;
 

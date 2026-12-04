@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   ACTIVITY_PRIORITIES,
+  activityAccountId,
   TODO_GROUPS,
   closedStatusOf,
   defaultTodoStatusOf,
@@ -116,5 +117,36 @@ describe('withDerivedActivity（状況を変えたときの手元の行）', () 
     const next = withDerivedActivity(base, { subject: '名前だけ' }, STATUSES, 'x')
     expect(next.is_closed).toBe(false)
     expect(next.completed_at).toBeNull()
+  })
+})
+
+describe('activityAccountId（DB の crm_activity_account と同じ順）', () => {
+  const opportunities = [
+    { id: 'o-with', account_id: 'acc-opp' },
+    { id: 'o-none', account_id: null },
+  ]
+  const contacts = [{ id: 'c1', account_id: 'acc-con' }]
+  const row = (over: Partial<Pick<CrmActivity, 'what_account_id' | 'what_opportunity_id' | 'who_contact_id'>>) => ({
+    what_account_id: null,
+    what_opportunity_id: null,
+    who_contact_id: null,
+    ...over,
+  })
+
+  it('取引先が付いていれば、それを使う', () => {
+    expect(activityAccountId(row({ what_account_id: 'acc-1', what_opportunity_id: 'o-with', who_contact_id: 'c1' }), opportunities, contacts)).toBe('acc-1')
+  })
+  it('商談が付いていれば、商談の取引先を使う（責任者の取引先より先）', () => {
+    expect(activityAccountId(row({ what_opportunity_id: 'o-with', who_contact_id: 'c1' }), opportunities, contacts)).toBe('acc-opp')
+  })
+  it('取引先を外した商談の ToDo は、責任者がいても空のまま（責任者の取引先へ戻さない）', () => {
+    expect(activityAccountId(row({ what_opportunity_id: 'o-none', who_contact_id: 'c1' }), opportunities, contacts)).toBeNull()
+  })
+  it('商談がまだ手元に無いときも、責任者の取引先へ戻さない', () => {
+    expect(activityAccountId(row({ what_opportunity_id: 'o-unknown', who_contact_id: 'c1' }), opportunities, contacts)).toBeNull()
+  })
+  it('商談も取引先も無いときだけ、責任者の取引先を使う', () => {
+    expect(activityAccountId(row({ who_contact_id: 'c1' }), opportunities, contacts)).toBe('acc-con')
+    expect(activityAccountId(row({}), opportunities, contacts)).toBeNull()
   })
 })

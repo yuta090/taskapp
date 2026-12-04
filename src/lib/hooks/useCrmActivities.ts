@@ -23,10 +23,21 @@ import type {
  * これを超えるときは先頭（作った新しい順）の 10,000 件だけを出し、画面に断りを出す。
  */
 export const CRM_ACTIVITIES_MAX_ROWS = 10000
+/**
+ * 未完了の ToDo だけを読む上限（全件とは別。部分索引 crm_activities_open_idx で読む）。
+ * 超えるときは抜け漏れの判定が当てにならないので、画面は判定を出さず断りを出す。
+ */
+export const CRM_OPEN_ACTIVITIES_MAX_ROWS = 10000
 const PAGE_SIZE = TASKS_PAGE_SIZE
 
 // 読み込み中に毎レンダー新しい [] を返すと、呼び出し側の useMemo / useEffect の依存が毎回変わるため共有定数にする
 const EMPTY_ACTIVITIES: CrmActivity[] = []
+
+/** 書く前に、全件・未完了の一覧がそれぞれ未読み込みだったか（書き終えたあとの取り直しの要否） */
+interface NeverLoaded {
+  all: boolean
+  open: boolean
+}
 
 /** DB が決める列。更新が返ってきたら、これだけを手元の行へ取り込む（通信中に直した別の項目を消さないため） */
 const SERVER_OWNED_KEYS = ['updated_at', 'updated_by', 'created_by', 'created_at', 'account_id', 'is_closed', 'completed_at'] as const
@@ -74,6 +85,40 @@ async function fetchActivities(supabase: SupabaseClient, spaceId: string): Promi
   return rows.slice(0, CRM_ACTIVITIES_MAX_ROWS)
 }
 
+/** 未完了の一覧の並び: 期日の早い順（期日なしは後ろ）、同じ日は id。部分索引 (space_id, activity_date) の並びに合わせる */
+function compareOpen(a: CrmActivity, b: CrmActivity): number {
+  if (a.activity_date !== b.activity_date) {
+    if (a.activity_date == null) return 1
+    if (b.activity_date == null) return -1
+    return a.activity_date < b.activity_date ? -1 : 1
+  }
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+}
+
+/** 手元の行が未完了の一覧に入る条件（読む条件と同じ: Task で、閉じていない） */
+const isOpenTask = (row: CrmActivity): boolean => row.sobject === 'Task' && !row.is_closed
+
+async function fetchOpenActivities(supabase: SupabaseClient, spaceId: string): Promise<CrmActivity[]> {
+  const fetchPage = (from: number, to: number) =>
+    from >= CRM_OPEN_ACTIVITIES_MAX_ROWS
+      ? Promise.resolve({ data: [] as CrmActivity[], error: null })
+      : supabase
+          .from('crm_activities')
+          .select('*')
+          .eq('space_id', spaceId)
+          .eq('sobject', 'Task')
+          .eq('is_closed', false)
+          .order('activity_date', { ascending: true, nullsFirst: false })
+          .order('id', { ascending: true })
+          .range(from, to)
+          .then((res) => ({ data: (res.data ?? null) as CrmActivity[] | null, error: res.error }))
+
+  const first = await fetchPage(0, PAGE_SIZE - 1)
+  if (first.error) throw first.error
+  const rows = await collectRemainingPages<CrmActivity>(first.data ?? [], fetchPage, PAGE_SIZE)
+  return rows.slice(0, CRM_OPEN_ACTIVITIES_MAX_ROWS)
+}
+
 export interface CreateTodoInput extends Partial<Omit<CrmActivityInsert, 'id' | 'space_id' | 'org_id' | 'subject' | 'sobject'>> {
   subject: string
 }
@@ -85,6 +130,11 @@ export interface UseCrmActivitiesOptions {
   meId?: string | null
   /** false の間は取りに行かない（Inspector を開くまで待つ）。既定 true */
   enabled?: boolean
+  /**
+   * 未完了の ToDo だけの一覧も読む（既定 false）。抜け漏れの判定と ToDo タブの「未完了」は、
+   * 全件に入らない古い未完了も数えるため、全件ではなくこちらを使う。書き込みは常に両方へ反映する
+   */
+  withOpen?: boolean
 }
 
 export interface UseCrmActivitiesResult {
@@ -95,6 +145,13 @@ export interface UseCrmActivitiesResult {
   error: Error | null
   /** 上限（10,000 件）まで読んで、まだ続きがありうる */
   truncated: boolean
+  /** 未完了の ToDo だけ（withOpen のときだけ読む。期日の早い順） */
+  openActivities: CrmActivity[]
+  /** 未完了の一覧を一度も取れていない（キャッシュも無い）間だけ true */
+  openPending: boolean
+  openLoadingError: boolean
+  /** 未完了の一覧が上限（10,000 件）まで読んで、まだ続きがありうる。true の間は抜け漏れの判定を出さない */
+  openTruncated: boolean
   createTodo: (input: CreateTodoInput) => Promise<CrmActivity>
   updateActivity: (id: string, patch: CrmActivityUpdate) => Promise<void>
   deleteActivity: (id: string) => Promise<void>
@@ -108,7 +165,13 @@ export interface UseCrmActivitiesResult {
  * - 作る・直す・消すはすべて楽観的（通信の前に画面へ反映し、失敗したらその分だけ戻す）
  * - 状況の属性は useCrmTaskStatuses のキャッシュから、取引先は商談・責任者のキャッシュから読む（手元の行を作るため）
  */
-export function useCrmActivities({ spaceId, orgId, meId = null, enabled = true }: UseCrmActivitiesOptions): UseCrmActivitiesResult {
+export function useCrmActivities({
+  spaceId,
+  orgId,
+  meId = null,
+  enabled = true,
+  withOpen = false,
+}: UseCrmActivitiesOptions): UseCrmActivitiesResult {
   const queryClient = useQueryClient()
 
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null)
@@ -125,6 +188,18 @@ export function useCrmActivities({ spaceId, orgId, meId = null, enabled = true }
   })
 
   const activities = data ?? EMPTY_ACTIVITIES
+
+  const openKey = crmQueryKeys.openActivities(spaceId)
+  const {
+    data: openData,
+    isPending: openIsPending,
+    isLoadingError: openLoadingError,
+  } = useQuery<CrmActivity[]>({
+    queryKey: openKey,
+    queryFn: () => fetchOpenActivities(supabase, spaceId),
+    enabled: enabled && withOpen && !!spaceId,
+  })
+  const openActivities = openData ?? EMPTY_ACTIVITIES
 
   const statusesNow = useCallback(
     () => queryClient.getQueryData<CrmTaskStatus[]>(crmQueryKeys.taskStatuses(spaceId)) ?? [],
@@ -149,20 +224,66 @@ export function useCrmActivities({ spaceId, orgId, meId = null, enabled = true }
     [queryClient, spaceId]
   )
 
-  // 書く前に、通信中の一覧の取得を止める（遅れて届いた古い一覧で、書いた結果を上書きさせない）。
-  // 戻り値は「一覧をまだ一度も読めていなかったか」。最初の読み込みを止めたときは、
-  // 書き終えたあとに取り直さないと一覧が書いた行だけのまま残る
-  const cancelInFlightList = useCallback(async (): Promise<boolean> => {
-    const neverLoaded = queryClient.getQueryState(queryKey)?.data === undefined
-    await queryClient.cancelQueries({ queryKey })
-    return neverLoaded
+  // 未完了の一覧へ、1 行の変化を当てる。読んでいないとき（キャッシュが無いとき）は作らない
+  // （書いた行だけの一覧が、読み込み済みの顔で出ないように。あとで読めば最新が来る）。
+  // row が null なら取り除く。未完了の Task なら期日の並びの位置へ入れ、そうでなければ外す
+  const patchOpen = useCallback(
+    (id: string, row: CrmActivity | null) => {
+      queryClient.setQueryData<CrmActivity[]>(openKey, (old) => {
+        if (!old) return old
+        const rest = old.filter((r) => r.id !== id)
+        if (!row || !isOpenTask(row)) return rest.length === old.length ? old : rest
+        return [...rest, row].sort(compareOpen)
+      })
+    },
+    // openKey は spaceId から決まる
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [queryClient, spaceId]
+  )
+  // 直す前の行（全件を先に、無ければ未完了の一覧から）
+  const findRow = useCallback(
+    (id: string): CrmActivity | undefined =>
+      queryClient.getQueryData<CrmActivity[]>(queryKey)?.find((r) => r.id === id) ??
+      queryClient.getQueryData<CrmActivity[]>(openKey)?.find((r) => r.id === id),
+    // queryKey・openKey は spaceId から決まる
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [queryClient, spaceId]
+  )
+  // 1 行を差し替える（全件と未完了の一覧の両方。行が無ければ何もしない）。差し替えたあとの行を返す
+  const replaceRow = useCallback(
+    (id: string, mapper: (r: CrmActivity) => CrmActivity): CrmActivity | undefined => {
+      const base = findRow(id)
+      if (!base) return undefined
+      const next = mapper(base)
+      queryClient.setQueryData<CrmActivity[]>(queryKey, (old) => (old ? old.map((r) => (r.id === id ? mapper(r) : r)) : old))
+      patchOpen(id, next)
+      return next
+    },
     // queryKey は spaceId から決まる
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [queryClient, spaceId, findRow, patchOpen]
+  )
+
+  // 書く前に、通信中の一覧の取得を止める（遅れて届いた古い一覧で、書いた結果を上書きさせない）。
+  // 戻り値は「一覧をまだ一度も読めていなかったか」（全件・未完了の別々）。最初の読み込みを止めたときは、
+  // 書き終えたあとに取り直さないと一覧が書いた行だけのまま残る
+  const cancelInFlightList = useCallback(async (): Promise<NeverLoaded> => {
+    const neverLoaded: NeverLoaded = {
+      all: queryClient.getQueryState(queryKey)?.data === undefined,
+      open: queryClient.getQueryState(openKey)?.data === undefined,
+    }
+    await Promise.all([queryClient.cancelQueries({ queryKey }), queryClient.cancelQueries({ queryKey: openKey })])
+    return neverLoaded
+    // queryKey・openKey は spaceId から決まる
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [queryClient, spaceId])
   // 書き終えたら「古い」印を付ける。ふだんは 10,000 件の取り直しをここでは走らせない
   const markListStale = useCallback(
-    (neverLoaded: boolean) =>
-      queryClient.invalidateQueries({ queryKey, refetchType: neverLoaded ? 'active' : 'none' }),
+    (neverLoaded: NeverLoaded) =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey, refetchType: neverLoaded.all ? 'active' : 'none' }),
+        queryClient.invalidateQueries({ queryKey: openKey, refetchType: neverLoaded.open ? 'active' : 'none' }),
+      ]),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [queryClient, spaceId]
   )
@@ -226,6 +347,7 @@ export function useCrmActivities({ spaceId, orgId, meId = null, enabled = true }
 
       const neverLoaded = await cancelInFlightList()
       patchList((rows) => [optimistic, ...rows])
+      patchOpen(id, optimistic)
 
       const { data: created, error: err } = await supabase
         .from('crm_activities')
@@ -235,15 +357,16 @@ export function useCrmActivities({ spaceId, orgId, meId = null, enabled = true }
 
       if (err) {
         patchList((rows) => rows.filter((r) => r.id !== id))
+        patchOpen(id, null)
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? 'ToDo を作れませんでした')
       }
 
       const serverOwned = pickServerOwned(created as CrmActivity)
-      patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...serverOwned } : r)))
+      replaceRow(id, (r) => ({ ...r, ...serverOwned }))
       void markListStale(neverLoaded)
       return { ...optimistic, ...serverOwned }
     },
-    [spaceId, orgId, meId, supabase, statusesNow, accountOf, patchList, cancelInFlightList, markListStale]
+    [spaceId, orgId, meId, supabase, statusesNow, accountOf, patchList, patchOpen, replaceRow, cancelInFlightList, markListStale]
   )
 
   const updateActivity = useCallback(
@@ -255,7 +378,7 @@ export function useCrmActivities({ spaceId, orgId, meId = null, enabled = true }
       }
       const keys = Object.keys(patch) as Array<keyof CrmActivityUpdate>
       const neverLoaded = await cancelInFlightList()
-      const current = queryClient.getQueryData<CrmActivity[]>(queryKey)?.find((r) => r.id === id)
+      const current = findRow(id)
       if (!current) return
       // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）。
       // 状況から作り直した完了・完了した時刻と、関連先から作り直した取引先も、一緒に戻す
@@ -270,19 +393,16 @@ export function useCrmActivities({ spaceId, orgId, meId = null, enabled = true }
 
       const statuses = statusesNow()
       const now = localTimestamp()
-      // 並び（作った新しい順）は変えない。直した行をその場で差し替える
-      patchList((rows) =>
-        rows.map((r) => {
-          if (r.id !== id) return r
-          const next = withDerivedActivity(r, patch, statuses, now)
-          if (relationChanged) {
-            const account = accountOf(next)
-            // 責任者を外しただけで他に関連先が無いときは、いまの取引先を残す（DB と同じ）
-            next.account_id = account ?? (r.who_contact_id && !next.who_contact_id && !next.what_account_id && !next.what_opportunity_id ? r.account_id : null)
-          }
-          return { ...next, updated_at: now }
-        })
-      )
+      // 並び（作った新しい順）は変えない。直した行をその場で差し替える（未完了の一覧は、完了にすると外れ、戻すと入る）
+      replaceRow(id, (r) => {
+        const next = withDerivedActivity(r, patch, statuses, now)
+        if (relationChanged) {
+          const account = accountOf(next)
+          // 責任者を外しただけで他に関連先が無いときは、いまの取引先を残す（DB と同じ）
+          next.account_id = account ?? (r.who_contact_id && !next.who_contact_id && !next.what_account_id && !next.what_opportunity_id ? r.account_id : null)
+        }
+        return { ...next, updated_at: now }
+      })
 
       const { data: updated, error: err } = await supabase
         .from('crm_activities')
@@ -292,16 +412,16 @@ export function useCrmActivities({ spaceId, orgId, meId = null, enabled = true }
         .single()
 
       if (err) {
-        patchList((rows) => rows.map((r) => (r.id === id ? ({ ...r, ...previous } as CrmActivity) : r)))
+        replaceRow(id, (r) => ({ ...r, ...previous }) as CrmActivity)
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
       }
 
       const serverOwned = pickServerOwned(updated as CrmActivity)
-      patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...serverOwned } : r)))
+      replaceRow(id, (r) => ({ ...r, ...serverOwned }))
       void markListStale(neverLoaded)
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [queryClient, spaceId, supabase, statusesNow, accountOf, patchList, cancelInFlightList, markListStale]
+    [queryClient, spaceId, supabase, statusesNow, accountOf, findRow, replaceRow, cancelInFlightList, markListStale]
   )
 
   const deleteActivity = useCallback(
@@ -309,21 +429,25 @@ export function useCrmActivities({ spaceId, orgId, meId = null, enabled = true }
       const neverLoaded = await cancelInFlightList()
       const rows = queryClient.getQueryData<CrmActivity[]>(queryKey) ?? EMPTY_ACTIVITIES
       const index = rows.findIndex((r) => r.id === id)
-      const removed = index >= 0 ? rows[index] : null
+      const removed = findRow(id) ?? null
 
       patchList((list) => list.filter((r) => r.id !== id))
+      patchOpen(id, null)
 
       const { error: err } = await supabase.from('crm_activities').delete().eq('id', id)
 
       if (err) {
         if (removed) {
           // 元の位置へ戻す（別の変更で件数が変わっていても範囲に収める）
-          patchList((list) => {
-            if (list.some((r) => r.id === id)) return list
-            const next = [...list]
-            next.splice(Math.min(index, next.length), 0, removed)
-            return next
-          })
+          if (index >= 0) {
+            patchList((list) => {
+              if (list.some((r) => r.id === id)) return list
+              const next = [...list]
+              next.splice(Math.min(index, next.length), 0, removed)
+              return next
+            })
+          }
+          patchOpen(id, removed)
         }
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '削除できませんでした')
       }
@@ -331,7 +455,7 @@ export function useCrmActivities({ spaceId, orgId, meId = null, enabled = true }
       void markListStale(neverLoaded)
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [queryClient, spaceId, supabase, patchList, cancelInFlightList, markListStale]
+    [queryClient, spaceId, supabase, patchList, patchOpen, findRow, cancelInFlightList, markListStale]
   )
 
   return {
@@ -340,6 +464,10 @@ export function useCrmActivities({ spaceId, orgId, meId = null, enabled = true }
     isLoadingError,
     error: error ?? null,
     truncated: activities.length >= CRM_ACTIVITIES_MAX_ROWS,
+    openActivities,
+    openPending: withOpen && !!spaceId && openIsPending && !openData,
+    openLoadingError,
+    openTruncated: openActivities.length >= CRM_OPEN_ACTIVITIES_MAX_ROWS,
     createTodo,
     updateActivity,
     deleteActivity,

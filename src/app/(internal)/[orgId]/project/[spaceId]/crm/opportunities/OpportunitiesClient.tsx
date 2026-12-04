@@ -12,7 +12,7 @@ import { replaceQuery } from '@/components/crm/replaceQuery'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
-import { useCrmActivities } from '@/lib/hooks/useCrmActivities'
+import { useCrmActivities, CRM_OPEN_ACTIVITIES_MAX_ROWS } from '@/lib/hooks/useCrmActivities'
 import { useCrmOpportunities, CRM_OPPORTUNITIES_MAX_ROWS } from '@/lib/hooks/useCrmOpportunities'
 import { useCrmOpportunityStages } from '@/lib/hooks/useCrmOpportunityStages'
 import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
@@ -130,8 +130,14 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
   // フェーズを先に読む（商談を作るときの既定のフェーズと、見方の判定に使う）
   const { stages } = useCrmOpportunityStages({ spaceId })
   const { opportunities, isPending, isLoadingError, truncated, createOpportunity } = useCrmOpportunities({ spaceId, orgId, meId })
-  // 抜け漏れの判定に使う ToDo。読み込みが終わるまでは判定しない（全部「ToDo なし」と誤って出さないため）
-  const { activities, isPending: activitiesPending, isLoadingError: activitiesError } = useCrmActivities({ spaceId, orgId, meId })
+  // 抜け漏れの判定に使う ToDo は、未完了の Task だけを別に読んだ一覧（全件は作った新しい順 10,000 件までで、
+  // 古い未完了の ToDo が落ちるため使わない）。読み込みが終わるまでは判定しない（全部「ToDo なし」と誤って出さないため）
+  const {
+    openActivities,
+    openPending,
+    openLoadingError,
+    openTruncated,
+  } = useCrmActivities({ spaceId, orgId, meId, withOpen: true })
   // 取引先の名前の表示・検索・作成の取引先の選択に使う（キャッシュがあればすぐ出る）
   const { accounts, isPending: accountsPending } = useCrmAccounts({ spaceId, orgId, meId })
   const { owners, ownerNameById } = useCrmOwners({ spaceId, orgId, meId })
@@ -186,10 +192,11 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
     [stages, now, ownerFilter, meId, query, accountNameOf]
   )
   const inView = useMemo(() => filterOpportunities(opportunities, { ...filterBase, view }), [opportunities, filterBase, view])
-  const followUpReady = !activitiesPending && !activitiesError
+  // 未完了の ToDo が上限で打ち切られたら、足りない分で「ToDo なし」と誤って出しうるので判定しない
+  const followUpReady = !openPending && !openLoadingError && !openTruncated
   const issuesById = useMemo(
-    () => (followUpReady ? followUpIssuesByOpportunity(opportunities, activities, stages, now) : new Map<string, FollowUpIssue[]>()),
-    [followUpReady, opportunities, activities, stages, now]
+    () => (followUpReady ? followUpIssuesByOpportunity(opportunities, openActivities, stages, now) : new Map<string, FollowUpIssue[]>()),
+    [followUpReady, opportunities, openActivities, stages, now]
   )
   // タイルの件数は「要対応のみ」で絞る前の、いま見ている商談の分
   const followUpCounts = useMemo(
@@ -197,8 +204,9 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
     [inView, issuesById]
   )
   const visible = useMemo(
-    () => (attention === 'only' ? inView.filter((o) => (issuesById.get(o.id)?.length ?? 0) > 0) : inView),
-    [inView, issuesById, attention]
+    // 判定できない間（読み込み中・失敗・打ち切り）は絞らない（全部が「抜け漏れなし」で空になるのを避ける）
+    () => (attention === 'only' && followUpReady ? inView.filter((o) => (issuesById.get(o.id)?.length ?? 0) > 0) : inView),
+    [inView, issuesById, attention, followUpReady]
   )
   const counts = useMemo(() => countByStatusView(opportunities, filterBase), [opportunities, filterBase])
   const totalAmount = useMemo(() => visible.reduce((sum, o) => sum + (o.amount ?? 0), 0), [visible])
@@ -311,6 +319,13 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
           />
         </div>
       </div>
+
+      {/* 未完了の ToDo が多すぎて判定できないとき（足りない分で「ToDo なし」と誤って出さない） */}
+      {openTruncated && FOLLOW_UP_VIEWS.has(view) && (
+        <p role="status" className="px-4 py-2 border-b border-gray-100 text-xs text-gray-500">
+          {`未完了の ToDo が ${CRM_OPEN_ACTIVITIES_MAX_ROWS.toLocaleString('ja-JP')} 件を超えているため、対応が必要な商談は判定できません。`}
+        </p>
+      )}
 
       {/* 対応が必要な商談の件数（Portal と同じ 3 つ） */}
       {showFollowUpTiles && (

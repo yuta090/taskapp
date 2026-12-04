@@ -12,7 +12,7 @@ vi.mock('@/lib/supabase/client', () => ({
   createClient: () => mocks.client,
 }))
 
-import { useCrmActivities, CRM_ACTIVITIES_MAX_ROWS } from '@/lib/hooks/useCrmActivities'
+import { useCrmActivities, CRM_ACTIVITIES_MAX_ROWS, CRM_OPEN_ACTIVITIES_MAX_ROWS } from '@/lib/hooks/useCrmActivities'
 
 const SPACE = 'space-1'
 const ORG = 'org-1'
@@ -315,5 +315,176 @@ describe('useCrmActivities — 直す・消す（楽観的）', () => {
     d.resolve({ data: null, error: new Error('boom') })
     await act(async () => { await expect(promise).rejects.toThrow('boom') })
     await waitFor(() => expect(result.current.activities.map((x) => x.id)).toEqual(['a', 'b', 'c']))
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 未完了の ToDo だけの別の読み込み（抜け漏れの判定・ToDo タブの「未完了」用）。
+// 全件（作った新しい順 10,000 件）に入らない古い未完了の ToDo が落ちないように、別に読む
+// ---------------------------------------------------------------------------
+const isOpenQuery = (call: RecordedCall) => call.ops.some((o) => o.op === 'eq' && o.args[0] === 'is_closed')
+
+const renderWithOpen = (qc: QueryClient) =>
+  renderHook(() => useCrmActivities({ spaceId: SPACE, orgId: ORG, meId: 'user-me', withOpen: true }), { wrapper: wrap(qc) })
+
+describe('useCrmActivities — 未完了の ToDo の別の読み込み', () => {
+  it('withOpen のときだけ、未完了の Task だけを 1000 件ずつ読む（部分索引の条件で）', async () => {
+    const mock = setup((call) => {
+      if (isOpenQuery(call)) {
+        const range = opArgs(call, 'range') as [number, number]
+        return { data: range[0] === 0 ? makeRows(1000, 0) : makeRows(5, 1000), error: null }
+      }
+      return { data: [], error: null }
+    })
+    const { result } = renderWithOpen(newClient())
+    await waitFor(() => expect(result.current.openActivities).toHaveLength(1005))
+    const openCalls = mock.calls.filter(isOpenQuery)
+    expect(openCalls).toHaveLength(2)
+    const eqs = openCalls[0].ops.filter((o) => o.op === 'eq').map((o) => o.args)
+    expect(eqs).toEqual(expect.arrayContaining([['space_id', SPACE], ['sobject', 'Task'], ['is_closed', false]]))
+    // 部分索引（space_id, activity_date）の並びで読み、同じ日の中は id で安定させる
+    expect(openCalls[0].ops.filter((o) => o.op === 'order').map((o) => o.args[0])).toEqual(['activity_date', 'id'])
+    expect(result.current.openTruncated).toBe(false)
+    expect(result.current.openPending).toBe(false)
+  })
+
+  it('withOpen が無ければ取りに行かない', async () => {
+    const mock = setup(() => ({ data: [], error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    expect(mock.calls.filter(isOpenQuery)).toHaveLength(0)
+    expect(result.current.openActivities).toEqual([])
+  })
+
+  it('10,000 件で打ち切り、openTruncated を立てる', async () => {
+    const mock = setup((call) => {
+      const range = opArgs(call, 'range') as [number, number]
+      return { data: isOpenQuery(call) ? makeRows(1000, range[0]) : [], error: null }
+    })
+    const { result } = renderWithOpen(newClient())
+    await waitFor(() => expect(result.current.openActivities).toHaveLength(CRM_OPEN_ACTIVITIES_MAX_ROWS))
+    expect(mock.calls.filter(isOpenQuery)).toHaveLength(10)
+    expect(result.current.openTruncated).toBe(true)
+  })
+
+  it('全件の読み込みに入らない古い未完了の ToDo も、未完了の一覧には入る', async () => {
+    setup((call) =>
+      isOpenQuery(call) ? { data: [act1({ id: 'old-open' })], error: null } : { data: [act1({ id: 'new-1' })], error: null }
+    )
+    const { result } = renderWithOpen(newClient())
+    await waitFor(() => expect(result.current.openActivities.map((a) => a.id)).toEqual(['old-open']))
+    expect(result.current.activities.map((a) => a.id)).toEqual(['new-1'])
+  })
+
+  it('読み込みに失敗したら openLoadingError', async () => {
+    setup((call) => (isOpenQuery(call) ? { data: null, error: new Error('boom') } : { data: [], error: null }))
+    const { result } = renderWithOpen(newClient())
+    await waitFor(() => expect(result.current.openLoadingError).toBe(true))
+    expect(result.current.openPending).toBe(false)
+  })
+
+  it('作ると、全件にも未完了の一覧にも先頭付近で出る。失敗したら両方から消える', async () => {
+    const d = deferred()
+    setup((call) => {
+      if (hasOp(call, 'insert')) return d.promise
+      return { data: isOpenQuery(call) ? [act1({ id: 'open-1' })] : [act1({ id: 'open-1' })], error: null }
+    })
+    const { result } = renderWithOpen(newClient())
+    await waitFor(() => expect(result.current.openActivities).toHaveLength(1))
+    await waitFor(() => expect(result.current.activities).toHaveLength(1))
+
+    let promise: Promise<CrmActivity> | undefined
+    act(() => {
+      promise = result.current.createTodo({ subject: '新しい', activity_date: '2026-12-01' })
+      promise.catch(() => {})
+    })
+    await waitFor(() => expect(result.current.activities.map((a) => a.subject)).toEqual(['新しい', 'ToDo']))
+    await waitFor(() => expect(result.current.openActivities.map((a) => a.subject)).toContain('新しい'))
+
+    d.resolve({ data: null, error: new Error('rls') })
+    await act(async () => { await expect(promise).rejects.toThrow('rls') })
+    await waitFor(() => expect(result.current.openActivities.map((a) => a.id)).toEqual(['open-1']))
+    expect(result.current.activities.map((a) => a.id)).toEqual(['open-1'])
+  })
+
+  it('完了にすると未完了の一覧から外れ、失敗したら戻る。完了から戻すと未完了の一覧へ入る', async () => {
+    const d = deferred()
+    setup((call) => {
+      if (hasOp(call, 'update')) return d.promise
+      return { data: [act1({ id: 'a' }), act1({ id: 'b' })], error: null }
+    })
+    const { result } = renderWithOpen(newClient())
+    await waitFor(() => expect(result.current.openActivities).toHaveLength(2))
+    await waitFor(() => expect(result.current.activities).toHaveLength(2))
+
+    let promise: Promise<void> | undefined
+    act(() => {
+      promise = result.current.updateActivity('a', { status: '完了' })
+      promise.catch(() => {})
+    })
+    await waitFor(() => expect(result.current.openActivities.map((x) => x.id)).toEqual(['b']))
+    d.resolve({ data: null, error: new Error('boom') })
+    await act(async () => { await expect(promise).rejects.toThrow('boom') })
+    await waitFor(() => expect(result.current.openActivities.map((x) => x.id).sort()).toEqual(['a', 'b']))
+  })
+
+  it('完了済みの ToDo を未完了へ戻すと、未完了の一覧へ入る（期日の並びの位置へ）', async () => {
+    setup((call) => {
+      if (hasOp(call, 'update')) return new Promise(() => {})
+      if (isOpenQuery(call)) return { data: [act1({ id: 'later', activity_date: '2026-12-20' })], error: null }
+      return {
+        data: [act1({ id: 'later', activity_date: '2026-12-20' }), act1({ id: 'done', status: '完了', is_closed: true, completed_at: '2026-12-01T00:00:00+09:00', activity_date: '2026-12-05' })],
+        error: null,
+      }
+    })
+    const { result } = renderWithOpen(newClient())
+    await waitFor(() => expect(result.current.openActivities).toHaveLength(1))
+    await waitFor(() => expect(result.current.activities).toHaveLength(2))
+    act(() => { void result.current.updateActivity('done', { status: '未着手' }).catch(() => {}) })
+    await waitFor(() => expect(result.current.openActivities.map((x) => x.id)).toEqual(['done', 'later']))
+  })
+
+  it('全件に入っていない古い未完了の ToDo も、直せて消せる', async () => {
+    const mock = setup((call) => {
+      if (hasOp(call, 'update')) return { data: act1({ id: 'old-open', status: '進行中', updated_at: '2030-01-01T00:00:00+09:00' }), error: null }
+      if (hasOp(call, 'delete')) return { data: null, error: null }
+      return { data: isOpenQuery(call) ? [act1({ id: 'old-open' })] : [], error: null }
+    })
+    const { result } = renderWithOpen(newClient())
+    await waitFor(() => expect(result.current.openActivities).toHaveLength(1))
+    await act(async () => { await result.current.updateActivity('old-open', { status: '進行中' }) })
+    expect(mock.calls.some((c) => hasOp(c, 'update'))).toBe(true)
+    await waitFor(() => expect(result.current.openActivities[0]).toMatchObject({ id: 'old-open', status: '進行中' }))
+    await act(async () => { await result.current.deleteActivity('old-open') })
+    await waitFor(() => expect(result.current.openActivities).toEqual([]))
+  })
+
+  it('消すと未完了の一覧からも消え、失敗したら戻る', async () => {
+    const d = deferred()
+    setup((call) => {
+      if (hasOp(call, 'delete')) return d.promise
+      return { data: [act1({ id: 'a' }), act1({ id: 'b' })], error: null }
+    })
+    const { result } = renderWithOpen(newClient())
+    await waitFor(() => expect(result.current.openActivities).toHaveLength(2))
+    await waitFor(() => expect(result.current.activities).toHaveLength(2))
+    let promise: Promise<void> | undefined
+    act(() => {
+      promise = result.current.deleteActivity('a')
+      promise.catch(() => {})
+    })
+    await waitFor(() => expect(result.current.openActivities.map((x) => x.id)).toEqual(['b']))
+    d.resolve({ data: null, error: new Error('boom') })
+    await act(async () => { await expect(promise).rejects.toThrow('boom') })
+    await waitFor(() => expect(result.current.openActivities.map((x) => x.id).sort()).toEqual(['a', 'b']))
+  })
+
+  it('未完了の一覧を読んでいない（withOpen が無い）ときの書き込みは、未完了の一覧を作らない', async () => {
+    setup((call) => (hasOp(call, 'insert') ? { data: act1({ id: 'x' }), error: null } : { data: [], error: null }))
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    await act(async () => { await result.current.createTodo({ subject: '作る' }) })
+    expect(qc.getQueryData(crmQueryKeys.openActivities(SPACE))).toBeUndefined()
   })
 })

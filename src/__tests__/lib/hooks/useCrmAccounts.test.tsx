@@ -444,4 +444,26 @@ describe('useCrmAccounts — 取引先を消したとき、その責任者も手
     await act(async () => { await result.current.deleteAccount('a') })
     expect(qc.getQueryData(crmQueryKeys.contacts(SPACE))).toBeUndefined()
   })
+
+  it('活動の一覧: 取引先と責任者を消すと、取引先を外した商談の ToDo は残り、責任者だけ外れる', async () => {
+    setup((call) => (hasOp(call, 'delete') ? { data: null, error: null } : { data: [account({ id: 'a' })], error: null }))
+    const qc = newClient()
+    qc.setQueryData(crmQueryKeys.contacts(SPACE), [conRow('c1', 'a')])
+    const todos = [
+      { id: 't-free', what_opportunity_id: 'o-free', what_account_id: null, who_contact_id: 'c1', account_id: null },
+      { id: 't-acc', what_opportunity_id: null, what_account_id: 'a', who_contact_id: null, account_id: 'a' },
+    ]
+    qc.setQueryData(crmQueryKeys.activities(SPACE), todos)
+    qc.setQueryData(crmQueryKeys.openActivities(SPACE), todos)
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(1))
+
+    await act(async () => { await result.current.deleteAccount('a') })
+
+    for (const key of [crmQueryKeys.activities(SPACE), crmQueryKeys.openActivities(SPACE)]) {
+      expect(qc.getQueryData<Array<{ id: string; who_contact_id: string | null }>>(key)).toEqual([
+        expect.objectContaining({ id: 't-free', who_contact_id: null }),
+      ])
+    }
+  })
 })

@@ -68,9 +68,51 @@ describe('活動のキャッシュを、DB の連鎖（cascade）に合わせる
     expect(read(qc)?.map((r) => r.account_id)).toEqual([null, 'opp-acc'])
   })
 
+  it('取引先を消すと、取引先の責任者も DB が消すので、残る活動の責任者も外れる（取引先を外した商談の ToDo は残る）', () => {
+    const qc = setup([
+      a({ id: '1', what_opportunity_id: 'o-free', who_contact_id: 'c-of-acc', account_id: null }),
+      a({ id: '2', what_opportunity_id: 'o-free', who_contact_id: 'c-other', account_id: null }),
+      a({ id: '3', who_contact_id: 'c-of-acc', account_id: 'acc' }),
+    ])
+    syncActivitiesAfterAccountDelete(qc, SPACE, 'acc', ['c-of-acc'])
+    expect(read(qc)?.map((r) => [r.id, r.who_contact_id])).toEqual([
+      ['1', null],
+      ['2', 'c-other'],
+    ])
+  })
+
+  it('取引先を消すとき、責任者の一覧を読んでいなくて分からないなら、活動の一覧を取り直す印を付ける', () => {
+    const qc = setup([a({ id: '1', what_opportunity_id: 'o-free', who_contact_id: 'c1', account_id: null })])
+    syncActivitiesAfterAccountDelete(qc, SPACE, 'acc', undefined)
+    expect(qc.getQueryState(crmQueryKeys.activities(SPACE))?.isInvalidated).toBe(true)
+  })
+
+  it('未完了の一覧にも同じ連鎖を当てる（商談を消す・取引先を消す・責任者を消す・取引先を付け替える）', () => {
+    const qc = new QueryClient()
+    const rows = [
+      a({ id: '1', what_opportunity_id: 'o1', account_id: 'acc' }),
+      a({ id: '2', what_account_id: 'acc', account_id: 'acc' }),
+      a({ id: '3', what_opportunity_id: 'o-free', who_contact_id: 'c1', account_id: null }),
+      a({ id: '4', who_contact_id: 'c2', account_id: 'old' }),
+    ]
+    qc.setQueryData(crmQueryKeys.activities(SPACE), rows)
+    qc.setQueryData(crmQueryKeys.openActivities(SPACE), rows)
+    const open = () => qc.getQueryData<CrmActivity[]>(crmQueryKeys.openActivities(SPACE))
+
+    syncActivitiesAfterOpportunityDelete(qc, SPACE, 'o1')
+    expect(open()?.map((r) => r.id)).toEqual(['2', '3', '4'])
+    syncActivitiesAfterAccountMove(qc, SPACE, { contactId: 'c2' }, 'new')
+    expect(open()?.find((r) => r.id === '4')?.account_id).toBe('new')
+    syncActivitiesAfterContactDelete(qc, SPACE, 'c1')
+    expect(open()?.find((r) => r.id === '3')?.who_contact_id).toBeNull()
+    syncActivitiesAfterAccountDelete(qc, SPACE, 'acc', [])
+    expect(open()?.map((r) => r.id)).toEqual(['3', '4'])
+  })
+
   it('キャッシュが無いときは何もしない（取りに行かない）', () => {
     const qc = setup(undefined)
     syncActivitiesAfterOpportunityDelete(qc, SPACE, 'o1')
     expect(read(qc)).toBeUndefined()
+    expect(qc.getQueryData(crmQueryKeys.openActivities(SPACE))).toBeUndefined()
   })
 })

@@ -37,7 +37,11 @@ vi.mock('@/lib/hooks/useCrmAccess', () => ({
     return { canRead: !!r, canWrite: !!r?.can_write }
   },
 }))
-vi.mock('@/lib/hooks/useCrmActivities', () => ({ useCrmActivities: (...a: unknown[]) => mockActivities(...a) }))
+vi.mock('@/lib/hooks/useCrmActivities', () => ({
+  useCrmActivities: (...a: unknown[]) => mockActivities(...a),
+  CRM_ACTIVITIES_MAX_ROWS: 10000,
+  CRM_OPEN_ACTIVITIES_MAX_ROWS: 10000,
+}))
 vi.mock('@/lib/hooks/useCrmTaskStatuses', () => ({ useCrmTaskStatuses: (...a: unknown[]) => mockStatuses(...a) }))
 vi.mock('@/lib/hooks/useCrmAccounts', () => ({ useCrmAccounts: (...a: unknown[]) => mockAccounts(...a) }))
 vi.mock('@/lib/hooks/useCrmContacts', () => ({ useCrmContacts: (...a: unknown[]) => mockContacts(...a) }))
@@ -78,8 +82,26 @@ const ACTIVITIES: CrmActivity[] = [
   todo({ id: 'old-done', subject: '昔に終わった件', owner_id: ME, is_closed: true, status: 'completed', completed_at: '2026-09-01T01:00:00Z' }),
 ]
 
-function setup(opts: { canWrite?: boolean; activities?: CrmActivity[]; pending?: boolean } = {}) {
-  const { canWrite = true, activities = ACTIVITIES, pending = false } = opts
+function setup(
+  opts: {
+    canWrite?: boolean
+    activities?: CrmActivity[]
+    pending?: boolean
+    /** 未完了の ToDo だけの一覧（既定は activities の未完了の Task。全件とは別に読む） */
+    openActivities?: CrmActivity[]
+    openPending?: boolean
+    openLoadingError?: boolean
+    openTruncated?: boolean
+    truncated?: boolean
+  } = {}
+) {
+  const { canWrite = true, activities = ACTIVITIES, pending = false, truncated = false } = opts
+  const {
+    openActivities = activities.filter((a) => a.sobject === 'Task' && !a.is_closed),
+    openPending = pending,
+    openLoadingError = false,
+    openTruncated = false,
+  } = opts
   mockPerms.mockReturnValue({ enabledForOrg: true, canManage: false, meId: ME })
   mockMine.mockReturnValue({ rows: [{ space_id: 's1', can_write: canWrite }], isPending: false, isLoadingError: false })
   mockActivities.mockReturnValue({
@@ -87,7 +109,11 @@ function setup(opts: { canWrite?: boolean; activities?: CrmActivity[]; pending?:
     isPending: pending,
     isLoadingError: false,
     error: null,
-    truncated: false,
+    truncated,
+    openActivities,
+    openPending,
+    openLoadingError,
+    openTruncated,
     createTodo,
     updateActivity,
     deleteActivity: vi.fn(),
@@ -196,6 +222,49 @@ describe('TodosClient — 一覧', () => {
   })
 })
 
+describe('TodosClient — 未完了は、全件とは別に読んだ未完了の一覧から出す', () => {
+  const OLD_OPEN = todo({ id: 'ancient', subject: '1 年前から残っている件', activity_date: '2025-12-01', owner_id: ME })
+
+  it('useCrmActivities には withOpen を渡す', () => {
+    setup()
+    expect(mockActivities).toHaveBeenCalledWith(expect.objectContaining({ withOpen: true }))
+  })
+
+  it('全件（新しい順 10,000 件）に入らない古い未完了の ToDo も、「未完了」に出る', () => {
+    setup({ activities: ACTIVITIES, openActivities: [OLD_OPEN, ...ACTIVITIES.filter((a) => !a.is_closed)] })
+    expect(screen.getByTestId('crm-todo-row-ancient')).toBeInTheDocument()
+    expect(headings()[0]).toBe('期限切れ（2 件）')
+  })
+
+  it('「完了」の見方は全件から出す（未完了の一覧は使わない）', () => {
+    setup({ activities: ACTIVITIES, openActivities: [OLD_OPEN] })
+    fireEvent.click(screen.getByRole('button', { name: '完了（30日）' }))
+    expect(rowIds()).toEqual(['done'])
+  })
+
+  it('未完了の一覧を初めて読む間は、骨組みを出す', () => {
+    setup({ activities: ACTIVITIES, openActivities: [], openPending: true })
+    expect(screen.getByTestId('crm-todos-skeleton')).toBeInTheDocument()
+  })
+
+  it('未完了の一覧を読めなかったら、そう伝える', () => {
+    setup({ activities: ACTIVITIES, openActivities: [], openLoadingError: true })
+    expect(screen.getByText(/ToDo を読み込めませんでした/)).toBeInTheDocument()
+  })
+
+  it('未完了の一覧が上限で打ち切られたら、そう伝える（全件の打ち切りとは別）', () => {
+    setup({ openTruncated: true })
+    expect(screen.getByText(/未完了の ToDo は、期日の早い 10,000 件までを表示しています/)).toBeInTheDocument()
+  })
+
+  it('全件が打ち切られたときの断りは、完了の見方で出す', () => {
+    setup({ truncated: true })
+    expect(screen.queryByText(/作った新しい 10,000 件までを表示しています/)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '完了（30日）' }))
+    expect(screen.getByText(/作った新しい 10,000 件までを表示しています/)).toBeInTheDocument()
+  })
+})
+
 describe('TodosClient — 完了（ワンクリック）', () => {
   it('左の四角を押すと、その場で完了の状況にする。行は選ばない', () => {
     setup()
@@ -253,6 +322,18 @@ describe('TodosClient — Inspector', () => {
     expect(screen.getByTestId('crm-activity-inspector')).toBeInTheDocument()
     expect(screen.getByLabelText('件名')).toHaveValue('期限切れの件')
     expect(within(screen.getByTestId('crm-activity-inspector')).getByRole('button', { name: /基幹刷新/ })).toBeInTheDocument()
+  })
+
+  it('全件に入らない古い未完了の ToDo も、Inspector に出せる（未完了の一覧からも探す）', () => {
+    const ancient = todo({ id: 'ancient', subject: '1 年前から残っている件', activity_date: '2025-12-01', owner_id: ME })
+    searchParamsRef.current = new URLSearchParams('todo=ancient')
+    setup({ activities: ACTIVITIES, openActivities: [ancient, ...ACTIVITIES.filter((a) => !a.is_closed)] })
+    const last = setInspector.mock.calls[setInspector.mock.calls.length - 1][0]
+    expect(last).not.toBeNull()
+    render(<>{last}</>)
+    expect(screen.getByLabelText('件名')).toHaveValue('1 年前から残っている件')
+    // Inspector が読む活動も、未完了の一覧つきで読む（開いた ToDo が全件に無くても出せるように）
+    expect(mockActivities).toHaveBeenCalledWith(expect.objectContaining({ withOpen: true }))
   })
 
   it('URL の ?todo= で開いた行を Inspector に出す', () => {

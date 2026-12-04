@@ -479,6 +479,29 @@ select test.check('fl_account_delete', test.as('authenticated', :'sadm', format(
   'delete from public.crm_accounts where id = %L', 'e1000000-0000-0000-0000-000000000501')), 'rows:1');
 select test.check('fl_account_delete_cascades', test.pg(
   'select count(*) from public.crm_activities where id in (''91000000-0000-0000-0000-000000000031'', ''91000000-0000-0000-0000-000000000032'')'), '0');
+-- 取引先を外した商談の ToDo は、責任者の取引先を消しても残る（商談が付いていれば商談の取引先だけを見る。空なら空）
+select test.check('fl_noacct_opp_setup', test.pg(format($q$
+  insert into public.crm_accounts (id, space_id, org_id, name) values ('e1000000-0000-0000-0000-000000000701', %1$L, %2$L, '責任者の取引先');
+  insert into public.crm_contacts (id, space_id, org_id, account_id, last_name) values ('f2000000-0000-0000-0000-000000000701', %1$L, %2$L, 'e1000000-0000-0000-0000-000000000701', '責任者');
+  insert into public.crm_opportunities (id, space_id, org_id, account_id, name) values ('d2000000-0000-0000-0000-000000000701', %1$L, %2$L, null, '取引先なしの商談');
+  insert into public.crm_activities (id, space_id, org_id, sobject, subject, status, what_opportunity_id, who_contact_id) values ('91000000-0000-0000-0000-000000000701', %1$L, %2$L, 'Task', '商談と責任者の ToDo', '未着手', 'd2000000-0000-0000-0000-000000000701', 'f2000000-0000-0000-0000-000000000701')
+  $q$, :'S1', :'O1')), 'rows:1');
+select test.check('fl_noacct_opp_account_empty', test.act_state('91000000-0000-0000-0000-000000000701'), '未着手/false/-/false');
+select test.check('fl_noacct_opp_account_delete', test.as('authenticated', :'sadm', format(
+  'delete from public.crm_accounts where id = %L', 'e1000000-0000-0000-0000-000000000701')), 'rows:1');
+select test.check('fl_noacct_opp_todo_survives', test.pg(
+  'select count(*) from public.crm_activities where id = ''91000000-0000-0000-0000-000000000701'''), '1');
+select test.check('fl_noacct_opp_todo_who_cleared', test.pg(
+  'select (who_contact_id is null)::text from public.crm_activities where id = ''91000000-0000-0000-0000-000000000701'''), 'true');
+-- 商談を付けた ToDo は、責任者の取引先が変わっても商談の取引先のまま（責任者の取引先へは戻らない）
+select test.check('fl_noacct_opp_setup2', test.pg(format($q$
+  insert into public.crm_contacts (id, space_id, org_id, account_id, last_name) values ('f2000000-0000-0000-0000-000000000702', %1$L, %2$L, %3$L, '別の責任者');
+  insert into public.crm_activities (id, space_id, org_id, sobject, subject, status, what_opportunity_id, who_contact_id) values ('91000000-0000-0000-0000-000000000702', %1$L, %2$L, 'Task', '商談と別の責任者', '未着手', 'd2000000-0000-0000-0000-000000000701', 'f2000000-0000-0000-0000-000000000702')
+  $q$, :'S1', :'O1', :'A2')), 'rows:1');
+select test.check('fl_noacct_opp_stays_empty', test.act_state('91000000-0000-0000-0000-000000000702'), '未着手/false/-/false');
+select test.check('fl_noacct_contact_move', test.as('authenticated', :'wr', format(
+  'update public.crm_contacts set account_id = %L where id = %L', :'A1', 'f2000000-0000-0000-0000-000000000702')), 'rows:1');
+select test.check('fl_noacct_contact_move_still_empty', test.act_state('91000000-0000-0000-0000-000000000702'), '未着手/false/-/false');
 
 -- =============================================================================
 -- 6) 表の決まり

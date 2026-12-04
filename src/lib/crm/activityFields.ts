@@ -116,8 +116,10 @@ export function withDerivedActivity(
 }
 
 /**
- * 活動の取引先（派生列 account_id）を手元で作る。DB のトリガーと同じ順:
- * 取引先 → 商談の取引先 → 責任者の取引先。見つからなければ null。
+ * 活動の取引先（派生列 account_id）を手元で作る。DB の crm_activity_account と同じ順:
+ * 取引先 → 商談の取引先 → 責任者の取引先。商談が付いていれば商談の取引先だけを見る（空なら空。
+ * 責任者の取引先へ戻すと、取引先を外した商談の ToDo が、責任者の取引先を消したときに巻き込まれて消える）。
+ * 責任者の取引先は、取引先も商談も付いていないときだけ。見つからなければ null。
  */
 export function activityAccountId(
   row: Pick<CrmActivity, 'what_account_id' | 'what_opportunity_id' | 'who_contact_id'>,
@@ -125,10 +127,7 @@ export function activityAccountId(
   contacts: ReadonlyArray<{ id: string; account_id: string | null }>
 ): string | null {
   if (row.what_account_id) return row.what_account_id
-  if (row.what_opportunity_id) {
-    const fromOpportunity = opportunities.find((o) => o.id === row.what_opportunity_id)?.account_id
-    if (fromOpportunity) return fromOpportunity
-  }
+  if (row.what_opportunity_id) return opportunities.find((o) => o.id === row.what_opportunity_id)?.account_id ?? null
   if (row.who_contact_id) return contacts.find((c) => c.id === row.who_contact_id)?.account_id ?? null
   return null
 }
