@@ -802,7 +802,7 @@ select test.check('cat_act_triggers', (select coalesce(string_agg(tgname, ',' or
   'change_log_capture,crm_activities_derive,crm_activities_lead_open,crm_touch');  -- lead_open は PR5
 select test.check('cat_opp_triggers', (select coalesce(string_agg(tgname, ',' order by tgname), '') from pg_trigger
   where tgrelid = to_regclass('public.crm_opportunities') and not tgisinternal),
-  'change_log_capture,crm_activities_follow_account,crm_opportunities_sync_stage,crm_touch');
+  'change_log_capture,crm_activities_follow_account,crm_opportunities_explicit_forecast,crm_opportunities_explicit_probability,crm_opportunities_sync_stage,crm_touch');
 select test.check('cat_contact_triggers', (select coalesce(string_agg(tgname, ',' order by tgname), '') from pg_trigger
   where tgrelid = to_regclass('public.crm_contacts') and not tgisinternal),
   'change_log_capture,crm_activities_follow_account,crm_touch');

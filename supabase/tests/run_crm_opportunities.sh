@@ -31,6 +31,8 @@ targets=("$MIG"/*_crm_opportunities.sql)
 shopt -u nullglob
 if [ "${#targets[@]}" -ne 1 ]; then echo "target migration not found or ambiguous: ${targets[*]:-none}"; exit 1; fi
 TARGET="${targets[0]}"
+# 本体（crm_opportunities_sync_stage）を差し替えた後続の migration。本体を流し直したら、これも流し直す
+FIXES=("$MIG"/*_crm_opp_explicit_probability.sql)
 
 pg_isready -h "$HOST" -p "$PORT" -q || { echo "Postgres が $HOST:$PORT で起動していません"; exit 1; }
 
@@ -63,6 +65,7 @@ echo "   applied $n migrations"
 if [ "$RED" != "1" ]; then
   echo "== target migration again (idempotent, one transaction): $(basename "$TARGET") =="
   apply_tx "$TARGET"
+  for f in "${FIXES[@]}"; do [ -f "$f" ] && apply_tx "$f"; done
 fi
 
 echo "== seed =="
@@ -73,8 +76,10 @@ OUT="$WORK/checks.out"
 set +e
 # assert 側が後追い投入の確認で本 migration をもう 1 回流す（\i）。RED のときは何も流さない
 ASSERT_TARGET="$TARGET"
-if [ "$RED" = "1" ]; then ASSERT_TARGET="/dev/null"; fi
-PGOPTIONS='--client-min-messages=notice' psql "$conn" -v ON_ERROR_STOP=1 -v target_migration="$ASSERT_TARGET" -f "$TST/crm_opportunities_assert.sql" > "$OUT" 2>&1
+ASSERT_FIX="${FIXES[0]:-/dev/null}"
+[ -f "$ASSERT_FIX" ] || ASSERT_FIX="/dev/null"
+if [ "$RED" = "1" ]; then ASSERT_TARGET="/dev/null"; ASSERT_FIX="/dev/null"; fi
+PGOPTIONS='--client-min-messages=notice' psql "$conn" -v ON_ERROR_STOP=1 -v target_migration="$ASSERT_TARGET" -v fix_migration="$ASSERT_FIX" -f "$TST/crm_opportunities_assert.sql" > "$OUT" 2>&1
 rc=$?
 set -e
 if [ "$rc" -ne 0 ] || grep -q "ERROR" "$OUT"; then
