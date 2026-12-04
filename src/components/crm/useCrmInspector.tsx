@@ -72,19 +72,6 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
   const { meId, canManage } = useCrmPermissions(orgId, spaceId)
   const { rows: mineRows } = useCrmAccessMine(orgId)
   const { canWrite } = selectMyAccess(mineRows, spaceId)
-  const { accounts, updateAccount, archiveAccount, deleteAccount } = useCrmAccounts({ spaceId, orgId, meId })
-  const { contacts, createContact, updateContact, deleteContact } = useCrmContacts({ spaceId, orgId, meId, enabled: selection != null })
-  const { opportunities, createOpportunity, updateOpportunity, deleteOpportunity } = useCrmOpportunities({
-    spaceId,
-    orgId,
-    meId,
-    enabled: selection != null,
-  })
-  // 商談の更新（フェーズを変えたときの確度）は、フェーズ一覧を手元のキャッシュから読む。先に読み込んでおく
-  const { stages } = useCrmOpportunityStages({ spaceId, enabled: selection != null })
-  const stageLabels = useMemo(() => new Map(stages.map((s) => [s.api_name, s.label])), [stages])
-  const { owners } = useCrmOwners({ spaceId, orgId, meId })
-
   const baseKey = keyOf(selection)
   const [nav, setNav] = useState<Nav | null>(null)
   // 別の行が選ばれたら、移動の記録を捨てる（描画中に直す定石。effect は使わない）
@@ -92,6 +79,25 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
 
   const current = nav ? nav.current : selection
   const trail = nav ? nav.trail : []
+
+  // 今出しているパネルと、通ってきたパネル（戻るボタンの名前に使う）の種類だけ読む。
+  // 責任者のパネルで商談の全件を、商談のパネルで責任者の全件を取りに行かない
+  const shownKinds = new Set<CrmRecordRef['kind']>([...(current ? [current.kind] : []), ...trail.map((r) => r.kind)])
+  const needContacts = shownKinds.has('account') || shownKinds.has('contact')
+  const needOpportunities = shownKinds.has('account') || shownKinds.has('opportunity')
+  const { accounts, updateAccount, archiveAccount, deleteAccount } = useCrmAccounts({ spaceId, orgId, meId })
+  const { contacts, createContact, updateContact, deleteContact } = useCrmContacts({ spaceId, orgId, meId, enabled: needContacts })
+  const { opportunities, createOpportunity, updateOpportunity, deleteOpportunity } = useCrmOpportunities({
+    spaceId,
+    orgId,
+    meId,
+    enabled: needOpportunities,
+  })
+  // 商談の更新（フェーズを変えたときの確度）は、フェーズ一覧を手元のキャッシュから読む。先に読み込んでおく
+  const { stages } = useCrmOpportunityStages({ spaceId, enabled: needOpportunities })
+  const stageLabels = useMemo(() => new Map(stages.map((s) => [s.api_name, s.label])), [stages])
+  const { owners } = useCrmOwners({ spaceId, orgId, meId })
+
   const currentKey = keyOf(current)
   const backTarget = trail.length > 0 ? trail[trail.length - 1] : null
 

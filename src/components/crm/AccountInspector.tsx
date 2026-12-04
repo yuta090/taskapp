@@ -186,7 +186,7 @@ export function AccountInspector({
           ) : (
             <div>
               <span className={LABEL_CLASS}>担当</span>
-              <p className="text-[13px] text-gray-900 min-h-5">
+              <p className="text-sm text-gray-900 min-h-5">
                 {ownerName !== '' ? ownerName : <span className="text-gray-400">未設定</span>}
               </p>
             </div>
@@ -257,7 +257,7 @@ export function AccountInspector({
                   <button
                     type="button"
                     onClick={() => onOpenContact?.(c.id)}
-                    className="w-full flex items-center gap-3 px-2 py-1.5 rounded-md text-left text-[13px] hover:bg-gray-50 transition-colors"
+                    className="w-full flex items-center gap-3 px-2 py-1.5 rounded-md text-left text-sm hover:bg-gray-50 transition-colors"
                   >
                     <span className="text-gray-900 truncate">{c.name}</span>
                     <span className="ml-auto text-xs text-gray-500 truncate flex-shrink-0 max-w-[40%]">{c.title ?? ''}</span>
@@ -314,7 +314,7 @@ export function AccountInspector({
                   <button
                     type="button"
                     onClick={() => onOpenOpportunity?.(o.id)}
-                    className="w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-left text-[13px] hover:bg-gray-50 transition-colors"
+                    className="w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-left text-sm hover:bg-gray-50 transition-colors"
                   >
                     <span className="text-gray-900 truncate min-w-0">{o.name}</span>
                     <span className="ml-auto flex-shrink-0 text-2xs text-gray-600 border border-gray-200 rounded px-1.5 py-0.5 whitespace-nowrap">

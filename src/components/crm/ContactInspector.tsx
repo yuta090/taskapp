@@ -130,12 +130,12 @@ export function ContactInspector({
               <button
                 type="button"
                 onClick={() => onOpenAccount(account.id)}
-                className="text-[13px] text-indigo-ink hover:underline underline-offset-2 text-left break-words"
+                className="text-sm text-indigo-ink hover:underline underline-offset-2 text-left break-words"
               >
                 {account.name}
               </button>
             ) : (
-              <p className="text-[13px] text-gray-400">取引先なし</p>
+              <p className="text-sm text-gray-400">取引先なし</p>
             )}
             {canEdit && (
               <AccountPicker
@@ -179,7 +179,7 @@ export function ContactInspector({
           ) : (
             <div>
               <span className={LABEL_CLASS}>担当</span>
-              <p className="text-[13px] text-gray-900 min-h-5">
+              <p className="text-sm text-gray-900 min-h-5">
                 {ownerName !== '' ? ownerName : <span className="text-gray-400">未設定</span>}
               </p>
             </div>

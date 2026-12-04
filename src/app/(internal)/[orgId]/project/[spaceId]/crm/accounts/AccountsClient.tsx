@@ -56,7 +56,7 @@ function AccountRowView({
         }
       }}
       style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: ROW_HEIGHT, transform: `translateY(${top}px)` }}
-      className={`${GRID} border-b border-gray-100 cursor-pointer text-[13px] transition-colors ${
+      className={`${GRID} border-b border-gray-100 cursor-pointer text-sm transition-colors ${
         selected ? 'bg-gray-100' : 'hover:bg-gray-50'
       } ${account.archived_at ? 'text-gray-400' : 'text-gray-900'}`}
     >
@@ -216,7 +216,7 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
                 submitCreate()
               }
             }}
-            className="w-full h-8 px-3 text-[13px] text-gray-900 bg-surface border border-dashed border-gray-300 rounded-md hover:border-gray-400 focus:outline-none focus:border-solid focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500"
+            className="w-full h-8 px-3 text-sm text-gray-900 bg-surface border border-dashed border-gray-300 rounded-md hover:border-gray-400 focus:outline-none focus:border-solid focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500"
           />
           {similar.length > 0 && (
             <div data-testid="crm-similar-accounts" className="mt-2 rounded-md border border-gray-200 bg-gray-50">

@@ -77,7 +77,7 @@ function OpportunityRowView({
         }
       }}
       style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: ROW_HEIGHT, transform: `translateY(${top}px)` }}
-      className={`${GRID} border-b border-gray-100 cursor-pointer text-[13px] text-gray-900 transition-colors ${
+      className={`${GRID} border-b border-gray-100 cursor-pointer text-sm text-gray-900 transition-colors ${
         selected ? 'bg-gray-100' : 'hover:bg-gray-50'
       }`}
     >
@@ -278,7 +278,7 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
               placeholder="商談名を入力"
               value={draftName}
               onChange={(e) => setDraftName(e.target.value)}
-              className="w-full md:w-64 h-8 px-3 text-[13px] text-gray-900 bg-surface border border-dashed border-gray-300 rounded-md hover:border-gray-400 focus:outline-none focus:border-solid focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500"
+              className="w-full md:w-64 h-8 px-3 text-sm text-gray-900 bg-surface border border-dashed border-gray-300 rounded-md hover:border-gray-400 focus:outline-none focus:border-solid focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500"
             />
             <AccountPicker
               ref={pickerRef}

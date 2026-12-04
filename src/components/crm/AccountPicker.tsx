@@ -20,7 +20,7 @@ interface AccountPickerProps {
 }
 
 const BASE_CLASS =
-  'w-full h-8 px-2 text-[13px] text-gray-900 bg-surface border border-gray-200 rounded-md hover:border-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500'
+  'w-full h-8 px-2 text-sm text-gray-900 bg-surface border border-gray-200 rounded-md hover:border-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500'
 
 /**
  * 取引先を選ぶ欄（入力で絞る候補つき）。選ぶまでは何も決まらず、通信もしない。
@@ -141,7 +141,7 @@ export const AccountPicker = forwardRef<HTMLInputElement, AccountPickerProps>(fu
                   pick(a.id)
                 }}
                 onMouseEnter={() => setActive(i)}
-                className={`px-3 py-1.5 text-[13px] text-gray-900 cursor-pointer truncate ${i === active ? 'bg-gray-100' : 'hover:bg-gray-50'}`}
+                className={`px-3 py-1.5 text-sm text-gray-900 cursor-pointer truncate ${i === active ? 'bg-gray-100' : 'hover:bg-gray-50'}`}
               >
                 {a.name}
               </li>
