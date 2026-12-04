@@ -2,6 +2,7 @@
 
 import { useState } from 'react'
 import { Plus, X as XIcon } from '@phosphor-icons/react'
+import { ActivitySection, type ActivitySectionData } from '@/components/crm/ActivitySection'
 import { Field, INPUT_CLASS, LABEL_CLASS } from '@/components/crm/InspectorField'
 import { formatAmountYen } from '@/lib/crm/opportunityFields'
 import type { CrmAccount, CrmAccountUpdate, CrmContact, CrmOpportunity } from '@/types/database'
@@ -37,6 +38,8 @@ interface AccountInspectorProps {
   onOpenOpportunity?: (opportunityId: string) => void
   /** 「＋」で商談名を入れて作る。作る商談は、この取引先の商談になる */
   onCreateOpportunity?: (name: string) => Promise<void> | void
+  /** 活動（ToDo）の節。渡さなければ出さない */
+  activitySection?: ActivitySectionData
   /** 別の画面（責任者・商談の Inspector）から開いたときの戻り先 */
   back?: { label: string; onBack: () => void }
 }
@@ -82,6 +85,7 @@ export function AccountInspector({
   stageLabels = NO_STAGE_LABELS,
   onOpenOpportunity,
   onCreateOpportunity,
+  activitySection,
   back,
 }: AccountInspectorProps) {
   const [confirmingDelete, setConfirmingDelete] = useState(false)
@@ -329,6 +333,8 @@ export function AccountInspector({
             </ul>
           )}
         </section>
+
+        {activitySection && <ActivitySection {...activitySection} canEdit={canEdit} />}
 
         {canEdit && (
           <section aria-label="操作" className="pt-2 border-t border-gray-100 space-y-2">

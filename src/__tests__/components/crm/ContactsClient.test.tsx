@@ -53,6 +53,29 @@ vi.mock('@/lib/hooks/useCrmOpportunities', () => ({
     deleteOpportunity: vi.fn(),
   }),
 }))
+vi.mock('@/lib/hooks/useCrmActivities', () => ({
+  useCrmActivities: () => ({
+    activities: [],
+    isPending: false,
+    isLoadingError: false,
+    error: null,
+    truncated: false,
+    createTodo: vi.fn(),
+    updateActivity: vi.fn(),
+    deleteActivity: vi.fn(),
+  }),
+}))
+vi.mock('@/lib/hooks/useCrmTaskStatuses', () => ({
+  useCrmTaskStatuses: () => ({
+    statuses: [],
+    defaultStatus: null,
+    closedStatus: null,
+    statusLabels: new Map(),
+    isPending: false,
+    isLoadingError: false,
+    error: null,
+  }),
+}))
 vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({
   useCrmOpportunityStages: () => ({ stages: [], activeStages: [], isPending: false, isLoadingError: false, error: null }),
 }))

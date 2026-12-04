@@ -1,0 +1,392 @@
+'use client'
+
+import { useCallback, useMemo, useRef, useState } from 'react'
+import { useSearchParams } from 'next/navigation'
+import { useVirtualizer } from '@tanstack/react-virtual'
+import { Circle, CheckCircle } from '@phosphor-icons/react'
+import { toast } from 'sonner'
+import { useCrmInspector } from '@/components/crm/useCrmInspector'
+import { replaceQuery } from '@/components/crm/replaceQuery'
+import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
+import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
+import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
+import { useCrmActivities, CRM_ACTIVITIES_MAX_ROWS } from '@/lib/hooks/useCrmActivities'
+import { useCrmContacts } from '@/lib/hooks/useCrmContacts'
+import { useCrmOpportunities } from '@/lib/hooks/useCrmOpportunities'
+import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
+import { useCrmTaskStatuses } from '@/lib/hooks/useCrmTaskStatuses'
+import type { OwnerFilter } from '@/lib/crm/accountSearch'
+import { TODO_GROUPS, formatDueMonthDay, groupTodosByDue } from '@/lib/crm/activityFields'
+import { todayJstYmd } from '@/lib/crm/followUp'
+import type { CrmActivity } from '@/types/database'
+
+interface TodosClientProps {
+  orgId: string
+  spaceId: string
+}
+
+const ROW_HEIGHT = 44
+const HEADER_HEIGHT = 40
+const SKELETON_ROWS = 8
+const DONE_DAYS = 30
+const DAY_MS = 24 * 60 * 60 * 1000
+
+// 列の並びは Portal の ToDo（件名 → 期日 → 状況 → 関連 → 名前 → 担当）に合わせる。
+// 右に Inspector（400px）が開くと本体が狭くなるので、広い画面（2xl）だけ全列、md〜は 件名・期日・状況・担当、スマホは 件名・期日
+const GRID =
+  'grid grid-cols-[minmax(0,1fr)_56px] md:grid-cols-[minmax(0,1fr)_56px_80px_72px] 2xl:grid-cols-[minmax(0,1.4fr)_56px_80px_minmax(0,1fr)_minmax(0,0.8fr)_72px] items-center gap-3 pr-4'
+const MD_ONLY = 'hidden md:block'
+const WIDE_ONLY = 'hidden 2xl:block'
+const CHECK_COL = 'w-12 flex-shrink-0 flex items-center justify-center'
+
+type StatusView = 'open' | 'done'
+const STATUS_VIEWS: ReadonlyArray<{ id: StatusView; label: string }> = [
+  { id: 'open', label: '未完了' },
+  { id: 'done', label: `完了（${DONE_DAYS}日）` },
+]
+
+type Item =
+  | { kind: 'header'; id: string; label: string; count: number }
+  | { kind: 'empty'; id: string }
+  | { kind: 'row'; id: string; activity: CrmActivity }
+
+function errorText(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message ? err.message : fallback
+}
+
+function TodoLine({
+  activity,
+  statusLabel,
+  relatedName,
+  whoName,
+  ownerName,
+  overdue,
+  selected,
+  canWrite,
+  onSelect,
+  onToggle,
+  top,
+}: {
+  activity: CrmActivity
+  statusLabel: string
+  relatedName: string
+  whoName: string
+  ownerName: string
+  overdue: boolean
+  selected: boolean
+  canWrite: boolean
+  onSelect: (id: string) => void
+  onToggle: (activity: CrmActivity) => void
+  top: number
+}) {
+  const done = activity.is_closed
+  return (
+    <div
+      style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: ROW_HEIGHT, transform: `translateY(${top}px)` }}
+      className={`flex items-center border-b border-gray-100 transition-colors ${selected ? 'bg-gray-100' : 'hover:bg-gray-50'}`}
+    >
+      {/* 左の四角: その場で完了（完了の一覧では未完了に戻す）。行の選択とは別 */}
+      <div className={CHECK_COL}>
+        <button
+          type="button"
+          disabled={!canWrite}
+          aria-label={done ? `「${activity.subject}」を未完了に戻す` : `「${activity.subject}」を完了にする`}
+          onClick={() => onToggle(activity)}
+          className="p-1 rounded-full text-gray-400 hover:text-indigo-600 disabled:opacity-40 disabled:hover:text-gray-400 transition-colors"
+        >
+          {done ? <CheckCircle weight="fill" className="text-lg text-green-600" /> : <Circle className="text-lg" />}
+        </button>
+      </div>
+      <div
+        role="button"
+        tabIndex={0}
+        aria-pressed={selected}
+        data-testid={`crm-todo-row-${activity.id}`}
+        onClick={() => onSelect(activity.id)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            onSelect(activity.id)
+          }
+        }}
+        className={`${GRID} h-full flex-1 min-w-0 cursor-pointer text-sm text-gray-900`}
+      >
+        <span className={`truncate font-medium ${done ? 'text-gray-400 line-through' : ''}`}>{activity.subject}</span>
+        <span className={`text-xs tabular-nums ${overdue ? 'text-red-600 font-medium' : 'text-gray-500'}`}>
+          {formatDueMonthDay(activity.activity_date)}
+        </span>
+        <span className={`text-gray-700 truncate ${MD_ONLY}`}>{statusLabel}</span>
+        <span className={`text-gray-500 truncate ${WIDE_ONLY}`}>{relatedName}</span>
+        <span className={`text-gray-500 truncate ${WIDE_ONLY}`}>{whoName}</span>
+        <span className={`text-gray-500 truncate ${MD_ONLY}`}>{ownerName}</span>
+      </div>
+    </div>
+  )
+}
+
+export function TodosClient({ orgId, spaceId }: TodosClientProps) {
+  const searchParams = useSearchParams()
+
+  const { meId } = useCrmPermissions(orgId, spaceId)
+  const { rows: mineRows } = useCrmAccessMine(orgId)
+  const { canWrite } = selectMyAccess(mineRows, spaceId)
+  const { activities, isPending, isLoadingError, truncated, createTodo, updateActivity } = useCrmActivities({ spaceId, orgId, meId })
+  const { statusLabels, defaultStatus, closedStatus } = useCrmTaskStatuses({ spaceId })
+  // 関連（商談・取引先）と名前（責任者）の表示に使う（キャッシュがあればすぐ出る）
+  const { accounts } = useCrmAccounts({ spaceId, orgId, meId })
+  const { contacts } = useCrmContacts({ spaceId, orgId, meId })
+  const { opportunities } = useCrmOpportunities({ spaceId, orgId, meId })
+  const { owners, ownerNameById } = useCrmOwners({ spaceId, orgId, meId })
+
+  const accountNameById = useMemo(() => new Map(accounts.map((a) => [a.id, a.name])), [accounts])
+  const contactNameById = useMemo(() => new Map(contacts.map((c) => [c.id, c.name])), [contacts])
+  const opportunityNameById = useMemo(() => new Map(opportunities.map((o) => [o.id, o.name])), [opportunities])
+
+  // 絞り込みと選択（URL に残す。入口の既定は「自分」の「未完了」。Portal の ToDo と同じ）
+  const initialOwner = searchParams.get('owner')
+  const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>(initialOwner && initialOwner !== '' ? initialOwner : 'me')
+  const [statusView, setStatusView] = useState<StatusView>(searchParams.get('status') === 'done' ? 'done' : 'open')
+  const [selectedId, setSelectedId] = useState<string | null>(searchParams.get('todo'))
+  const [draftSubject, setDraftSubject] = useState('')
+
+  const changeOwnerFilter = useCallback((next: OwnerFilter) => {
+    setOwnerFilter(next)
+    replaceQuery('owner', next === 'me' ? null : next)
+  }, [])
+  const changeStatusView = useCallback((next: StatusView) => {
+    setStatusView(next)
+    replaceQuery('status', next === 'open' ? null : next)
+  }, [])
+  const select = useCallback((id: string | null) => {
+    setSelectedId(id)
+    replaceQuery('todo', id)
+  }, [])
+
+  // 「今日」「直近 30 日」の基準。描画のたびに変えると並びが毎回やり直しになるので、開いた時点で固定する
+  const [now] = useState(() => new Date())
+  const today = todayJstYmd(now)
+
+  const mine = useMemo(
+    () =>
+      activities.filter((a) => {
+        if (a.sobject !== 'Task') return false
+        if (ownerFilter === 'all') return true
+        return a.owner_id === (ownerFilter === 'me' ? meId : ownerFilter)
+      }),
+    [activities, ownerFilter, meId]
+  )
+
+  const items = useMemo<Item[]>(() => {
+    const out: Item[] = []
+    if (statusView === 'open') {
+      const groups = groupTodosByDue(mine, now)
+      for (const g of TODO_GROUPS) {
+        const rows = groups[g.id]
+        out.push({ kind: 'header', id: `h-${g.id}`, label: g.label, count: rows.length })
+        if (rows.length === 0) out.push({ kind: 'empty', id: `e-${g.id}` })
+        for (const activity of rows) out.push({ kind: 'row', id: activity.id, activity })
+      }
+      return out
+    }
+    const since = now.getTime() - DONE_DAYS * DAY_MS
+    const done = mine
+      .filter((a) => a.is_closed && a.completed_at != null && new Date(a.completed_at).getTime() >= since)
+      .sort((a, b) => (a.completed_at! < b.completed_at! ? 1 : a.completed_at! > b.completed_at! ? -1 : 0))
+    out.push({ kind: 'header', id: 'h-done', label: '完了した ToDo', count: done.length })
+    if (done.length === 0) out.push({ kind: 'empty', id: 'e-done' })
+    for (const activity of done) out.push({ kind: 'row', id: activity.id, activity })
+    return out
+  }, [mine, statusView, now])
+
+  // 右の Inspector（ToDo ⇄ 関連先の行き来もここで持つ）
+  useCrmInspector({
+    orgId,
+    spaceId,
+    selection: selectedId ? { kind: 'activity', id: selectedId } : null,
+    onClose: () => select(null),
+  })
+
+  const toggleDone = useCallback(
+    (activity: CrmActivity) => {
+      const target = activity.is_closed ? defaultStatus : closedStatus
+      if (!target || !canWrite) return
+      updateActivity(activity.id, { status: target.api_name }).catch((err) => {
+        toast.error(errorText(err, '状況を変えられませんでした'))
+      })
+    },
+    [defaultStatus, closedStatus, canWrite, updateActivity]
+  )
+
+  const submitCreate = useCallback(() => {
+    const subject = draftSubject.trim()
+    if (subject === '' || !canWrite) return
+    setDraftSubject('')
+    createTodo({ subject, owner_id: meId })
+      .then((created) => select(created.id))
+      .catch((err) => {
+        // 失敗したら、打った内容を入力欄へ戻す
+        setDraftSubject((current) => (current === '' ? subject : current))
+        toast.error(errorText(err, 'ToDo を作れませんでした'))
+      })
+  }, [draftSubject, canWrite, createTodo, meId, select])
+
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const virtualizer = useVirtualizer({
+    count: items.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: (index) => (items[index]?.kind === 'row' ? ROW_HEIGHT : HEADER_HEIGHT),
+    overscan: 12,
+    getItemKey: (index) => items[index]?.id ?? index,
+  })
+
+  const ownerSelectValue = ownerFilter === 'me' || ownerFilter === 'all' ? '' : ownerFilter
+  const toggleClass = (active: boolean) =>
+    `h-7 px-2.5 text-xs font-medium rounded-md border transition-colors ${
+      active ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-surface text-gray-700 border-gray-200 hover:bg-gray-50'
+    }`
+
+  const showSkeleton = isPending && activities.length === 0
+
+  return (
+    <div className="flex-1 min-h-0 flex flex-col bg-surface">
+      {/* 絞り込み */}
+      <div className="flex flex-wrap items-center gap-2 px-4 py-2 border-b border-gray-100">
+        <span className="text-xs text-gray-500">担当</span>
+        <button type="button" aria-pressed={ownerFilter === 'me'} onClick={() => changeOwnerFilter('me')} className={toggleClass(ownerFilter === 'me')}>
+          自分
+        </button>
+        <button type="button" aria-pressed={ownerFilter === 'all'} onClick={() => changeOwnerFilter('all')} className={toggleClass(ownerFilter === 'all')}>
+          全員
+        </button>
+        <select
+          aria-label="担当者を選ぶ"
+          value={ownerSelectValue}
+          onChange={(e) => changeOwnerFilter(e.target.value === '' ? 'me' : e.target.value)}
+          className="h-7 px-2 text-xs text-gray-700 bg-surface border border-gray-200 rounded-md"
+        >
+          <option value="">担当者</option>
+          {owners.map((o) => (
+            <option key={o.id} value={o.id}>
+              {o.name}
+            </option>
+          ))}
+        </select>
+        <span className="ml-2 text-xs text-gray-500">状況</span>
+        {STATUS_VIEWS.map((v) => (
+          <button key={v.id} type="button" aria-pressed={statusView === v.id} onClick={() => changeStatusView(v.id)} className={toggleClass(statusView === v.id)}>
+            {v.label}
+          </button>
+        ))}
+      </div>
+
+      {/* 作成の 1 行（編集できる人だけ）: 件名を打って Enter。関連先は作ったあとの Inspector で付ける */}
+      {canWrite && (
+        <div className="px-4 py-2 border-b border-gray-100">
+          <input
+            type="text"
+            aria-label="ToDo の件名を入力"
+            placeholder="ToDo の件名を入力して Enter"
+            value={draftSubject}
+            onChange={(e) => setDraftSubject(e.target.value)}
+            onKeyDown={(e) => {
+              // 日本語の変換を確定する Enter では作らない
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                e.preventDefault()
+                submitCreate()
+              }
+            }}
+            className="w-full md:w-96 h-8 px-3 text-sm text-gray-900 bg-surface border border-dashed border-gray-300 rounded-md hover:border-gray-400 focus:outline-none focus:border-solid focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500"
+          />
+        </div>
+      )}
+
+      {/* 一覧のヘッダー */}
+      <div
+        data-testid="crm-todos-header"
+        className={`${GRID} h-8 pl-12 border-b border-gray-200 bg-gray-50 text-2xs font-medium text-gray-500`}
+      >
+        <span>件名</span>
+        <span>期日</span>
+        <span className={MD_ONLY}>状況</span>
+        <span className={WIDE_ONLY}>関連</span>
+        <span className={WIDE_ONLY}>名前</span>
+        <span className={MD_ONLY}>担当</span>
+      </div>
+
+      {/* 一覧（仮想化。10,000 件でも描くのは見える分だけ） */}
+      <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto">
+        {showSkeleton ? (
+          <div data-testid="crm-todos-skeleton" aria-hidden>
+            {Array.from({ length: SKELETON_ROWS }, (_, i) => (
+              <div key={i} className="h-11 border-b border-gray-100 px-4 flex items-center">
+                <div className="h-3 w-48 rounded bg-gray-100" />
+              </div>
+            ))}
+          </div>
+        ) : isLoadingError && activities.length === 0 ? (
+          <p className="px-4 py-8 text-sm text-gray-500">ToDo を読み込めませんでした。画面を開き直してください。</p>
+        ) : activities.length === 0 ? (
+          <p className="px-4 py-8 text-sm text-gray-500">
+            ToDo がまだありません。{canWrite && '上の欄に件名を入れて Enter を押すと作れます。商談・取引先・責任者の画面からも記録できます。'}
+          </p>
+        ) : (
+          <div style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
+            {virtualizer.getVirtualItems().map((vItem) => {
+              const item = items[vItem.index]
+              if (!item) return null
+              if (item.kind === 'header') {
+                return (
+                  <div
+                    key={item.id}
+                    style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: HEADER_HEIGHT, transform: `translateY(${vItem.start}px)` }}
+                    className="flex items-end px-4 pb-1"
+                  >
+                    <h2 className="text-sm font-semibold text-gray-900">{`${item.label}（${item.count} 件）`}</h2>
+                  </div>
+                )
+              }
+              if (item.kind === 'empty') {
+                return (
+                  <p
+                    key={item.id}
+                    style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: HEADER_HEIGHT, transform: `translateY(${vItem.start}px)` }}
+                    className="px-4 flex items-center text-xs text-gray-400"
+                  >
+                    ありません。
+                  </p>
+                )
+              }
+              const a = item.activity
+              const relatedName = a.what_opportunity_id
+                ? (opportunityNameById.get(a.what_opportunity_id) ?? '')
+                : a.what_account_id
+                  ? (accountNameById.get(a.what_account_id) ?? '')
+                  : ''
+              return (
+                <TodoLine
+                  key={item.id}
+                  activity={a}
+                  statusLabel={a.status ? (statusLabels.get(a.status) ?? a.status) : ''}
+                  relatedName={relatedName}
+                  whoName={a.who_contact_id ? (contactNameById.get(a.who_contact_id) ?? '') : ''}
+                  ownerName={a.owner_id ? (ownerNameById.get(a.owner_id) ?? '') : ''}
+                  overdue={!a.is_closed && a.activity_date != null && a.activity_date < today}
+                  selected={a.id === selectedId}
+                  canWrite={canWrite}
+                  onSelect={select}
+                  onToggle={toggleDone}
+                  top={vItem.start}
+                />
+              )
+            })}
+          </div>
+        )}
+        {truncated && (
+          <p className="px-4 py-3 text-xs text-gray-500">
+            作った新しい {CRM_ACTIVITIES_MAX_ROWS.toLocaleString('ja-JP')} 件までを表示しています。
+          </p>
+        )}
+      </div>
+    </div>
+  )
+}

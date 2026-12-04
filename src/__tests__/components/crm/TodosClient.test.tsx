@@ -1,0 +1,265 @@
+import React from 'react'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { render, screen, fireEvent, within } from '@testing-library/react'
+import { TodosClient } from '@/app/(internal)/[orgId]/project/[spaceId]/crm/todos/TodosClient'
+import { todo } from './activityFixtures'
+import type { CrmAccount, CrmActivity, CrmContact, CrmOpportunity, CrmTaskStatus } from '@/types/database'
+
+/**
+ * ToDo タブ（期日で 期限切れ / 今日 / 今後 / 期日なし に分けた一覧 + Inspector）。
+ * 列は 件名 → 期日 → 状況 → 関連 → 名前 → 担当（Portal と同じ並び）。左の四角を押すと、その場で完了にする。
+ * 既定は「自分」の未完了。見るだけの人には作成欄も完了の四角も出さない。
+ */
+
+const ME = 'u-me'
+
+const mockPerms = vi.fn()
+const mockMine = vi.fn()
+const mockActivities = vi.fn()
+const mockStatuses = vi.fn()
+const mockAccounts = vi.fn()
+const mockContacts = vi.fn()
+const mockOpps = vi.fn()
+const mockStages = vi.fn()
+const mockSpaceAccess = vi.fn()
+const mockMembers = vi.fn()
+const setInspector = vi.fn()
+const createTodo = vi.fn()
+const updateActivity = vi.fn()
+const searchParamsRef = { current: new URLSearchParams() }
+
+vi.mock('@/lib/hooks/useCrmPermissions', () => ({ useCrmPermissions: (...a: unknown[]) => mockPerms(...a) }))
+vi.mock('@/lib/hooks/useCrmAccess', () => ({
+  useCrmAccessMine: (...a: unknown[]) => mockMine(...a),
+  useCrmSpaceAccess: (...a: unknown[]) => mockSpaceAccess(...a),
+  selectMyAccess: (rows: Array<{ space_id: string; can_write: boolean }>, spaceId: string) => {
+    const r = rows.find((x) => x.space_id === spaceId)
+    return { canRead: !!r, canWrite: !!r?.can_write }
+  },
+}))
+vi.mock('@/lib/hooks/useCrmActivities', () => ({ useCrmActivities: (...a: unknown[]) => mockActivities(...a) }))
+vi.mock('@/lib/hooks/useCrmTaskStatuses', () => ({ useCrmTaskStatuses: (...a: unknown[]) => mockStatuses(...a) }))
+vi.mock('@/lib/hooks/useCrmAccounts', () => ({ useCrmAccounts: (...a: unknown[]) => mockAccounts(...a) }))
+vi.mock('@/lib/hooks/useCrmContacts', () => ({ useCrmContacts: (...a: unknown[]) => mockContacts(...a) }))
+vi.mock('@/lib/hooks/useCrmOpportunities', () => ({ useCrmOpportunities: (...a: unknown[]) => mockOpps(...a) }))
+vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({ useCrmOpportunityStages: (...a: unknown[]) => mockStages(...a) }))
+vi.mock('@/lib/hooks/useSpaceMembers', () => ({ useSpaceMembers: (...a: unknown[]) => mockMembers(...a) }))
+vi.mock('@/components/layout/AppShell', () => ({ useInspector: () => ({ setInspector }) }))
+vi.mock('next/navigation', () => ({ useSearchParams: () => searchParamsRef.current }))
+vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
+// jsdom には高さが無く、仮想化すると 1 行も描かれない。ここでは全行を描く
+vi.mock('@tanstack/react-virtual', () => ({
+  useVirtualizer: ({ count }: { count: number }) => ({
+    getTotalSize: () => count * 44,
+    getVirtualItems: () =>
+      Array.from({ length: count }, (_, index) => ({ key: index, index, start: index * 44, size: 44 })),
+    measure: () => {},
+  }),
+}))
+
+const STATUSES = [
+  { id: 'st1', space_id: 's1', org_id: 'o1', api_name: 'not_started', label: '未着手', sort_order: 1, is_default: true, is_closed: false },
+  { id: 'st2', space_id: 's1', org_id: 'o1', api_name: 'in_progress', label: '進行中', sort_order: 2, is_default: false, is_closed: false },
+  { id: 'st3', space_id: 's1', org_id: 'o1', api_name: 'completed', label: '完了', sort_order: 3, is_default: false, is_closed: true },
+] as unknown as CrmTaskStatus[]
+
+const ACCOUNTS = [{ id: 'a1', name: '株式会社アルファ', archived_at: null }] as unknown as CrmAccount[]
+const CONTACTS = [{ id: 'c1', name: '佐藤 花子', account_id: 'a1' }] as unknown as CrmContact[]
+const OPPS = [{ id: 'p1', name: '基幹刷新', account_id: 'a1', stage_name: 'quote', is_closed: false }] as unknown as CrmOpportunity[]
+
+// 今日は日本の 2026-12-04
+const ACTIVITIES: CrmActivity[] = [
+  todo({ id: 'over', subject: '期限切れの件', activity_date: '2026-12-01', owner_id: ME, what_opportunity_id: 'p1', who_contact_id: 'c1' }),
+  todo({ id: 'today', subject: '今日の件', activity_date: '2026-12-04', owner_id: ME, what_opportunity_id: null, what_account_id: 'a1', who_contact_id: null }),
+  todo({ id: 'later', subject: '来週の件', activity_date: '2026-12-10', owner_id: ME, status: 'in_progress' }),
+  todo({ id: 'none', subject: '期日なしの件', activity_date: null, owner_id: ME }),
+  todo({ id: 'other', subject: '山田さんの件', activity_date: '2026-12-02', owner_id: 'u-yamada' }),
+  todo({ id: 'done', subject: '終わった件', activity_date: '2026-11-30', owner_id: ME, is_closed: true, status: 'completed', completed_at: '2026-12-02T01:00:00Z' }),
+  todo({ id: 'old-done', subject: '昔に終わった件', owner_id: ME, is_closed: true, status: 'completed', completed_at: '2026-09-01T01:00:00Z' }),
+]
+
+function setup(opts: { canWrite?: boolean; activities?: CrmActivity[]; pending?: boolean } = {}) {
+  const { canWrite = true, activities = ACTIVITIES, pending = false } = opts
+  mockPerms.mockReturnValue({ enabledForOrg: true, canManage: false, meId: ME })
+  mockMine.mockReturnValue({ rows: [{ space_id: 's1', can_write: canWrite }], isPending: false, isLoadingError: false })
+  mockActivities.mockReturnValue({
+    activities,
+    isPending: pending,
+    isLoadingError: false,
+    error: null,
+    truncated: false,
+    createTodo,
+    updateActivity,
+    deleteActivity: vi.fn(),
+  })
+  mockStatuses.mockReturnValue({
+    statuses: STATUSES,
+    defaultStatus: STATUSES[0],
+    closedStatus: STATUSES[2],
+    statusLabels: new Map(STATUSES.map((s) => [s.api_name, s.label])),
+    isPending: false,
+    isLoadingError: false,
+    error: null,
+  })
+  mockAccounts.mockReturnValue({ accounts: ACCOUNTS, isPending: false, isLoadingError: false, error: null, truncated: false, updateAccount: vi.fn(), archiveAccount: vi.fn(), deleteAccount: vi.fn() })
+  mockContacts.mockReturnValue({ contacts: CONTACTS, isPending: false, isLoadingError: false, error: null, truncated: false, createContact: vi.fn(), updateContact: vi.fn(), deleteContact: vi.fn() })
+  mockOpps.mockReturnValue({ opportunities: OPPS, isPending: false, isLoadingError: false, error: null, truncated: false, createOpportunity: vi.fn(), updateOpportunity: vi.fn(), deleteOpportunity: vi.fn() })
+  mockStages.mockReturnValue({ stages: [], activeStages: [], isPending: false, isLoadingError: false, error: null })
+  mockSpaceAccess.mockReturnValue({
+    rows: [
+      { space_id: 's1', org_id: 'o1', user_id: ME, can_write: true },
+      { space_id: 's1', org_id: 'o1', user_id: 'u-yamada', can_write: false },
+    ],
+    isPending: false,
+  })
+  mockMembers.mockReturnValue({
+    members: [
+      { id: ME, displayName: '田中', avatarUrl: null, role: 'admin' },
+      { id: 'u-yamada', displayName: '山田', avatarUrl: null, role: 'editor' },
+    ],
+    isPending: false,
+  })
+  return render(<TodosClient orgId="o1" spaceId="s1" />)
+}
+
+const rowIds = () =>
+  ACTIVITIES.map((a) => a.id).filter((id) => screen.queryByTestId(`crm-todo-row-${id}`))
+const headings = () => screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent)
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-04T03:00:00Z') })
+  searchParamsRef.current = new URLSearchParams()
+  updateActivity.mockResolvedValue(undefined)
+  createTodo.mockImplementation(async (input: { subject: string }) => todo({ id: 'new-todo', subject: input.subject }))
+})
+afterEach(() => vi.useRealTimers())
+
+describe('TodosClient — 一覧', () => {
+  it('見出しは 件名 → 期日 → 状況 → 関連 → 名前 → 担当（Portal と同じ並び）', () => {
+    setup()
+    const headers = within(screen.getByTestId('crm-todos-header'))
+      .getAllByText(/./)
+      .map((el) => el.textContent)
+    expect(headers).toEqual(['件名', '期日', '状況', '関連', '名前', '担当'])
+  })
+
+  it('期限切れ・今日・今後・期日なしの 4 つに分け、件数を添える（既定は自分の未完了だけ）', () => {
+    setup()
+    expect(headings()).toEqual(['期限切れ（1 件）', '今日（1 件）', '今後（1 件）', '期日なし（1 件）'])
+    expect(rowIds()).toEqual(['over', 'today', 'later', 'none'])
+  })
+
+  it('空のグループには「ありません」を出す', () => {
+    setup({ activities: [ACTIVITIES[0]] })
+    expect(headings()).toEqual(['期限切れ（1 件）', '今日（0 件）', '今後（0 件）', '期日なし（0 件）'])
+    expect(screen.getAllByText('ありません。')).toHaveLength(3)
+  })
+
+  it('行に 件名・期日（月/日）・状況（表示名）・関連（商談・取引先）・名前（責任者）・担当 を出す', () => {
+    setup()
+    const cells = within(screen.getByTestId('crm-todo-row-over'))
+      .getAllByText(/./)
+      .map((el) => el.textContent)
+    expect(cells).toEqual(['期限切れの件', '12/01', '未着手', '基幹刷新', '佐藤 花子', '田中'])
+    expect(within(screen.getByTestId('crm-todo-row-today')).getByText('株式会社アルファ')).toBeInTheDocument()
+    expect(within(screen.getByTestId('crm-todo-row-later')).getByText('進行中')).toBeInTheDocument()
+  })
+
+  it('期限切れの期日は赤で出す', () => {
+    setup()
+    expect(within(screen.getByTestId('crm-todo-row-over')).getByText('12/01')).toHaveClass('text-red-600')
+    expect(within(screen.getByTestId('crm-todo-row-later')).getByText('12/10')).not.toHaveClass('text-red-600')
+  })
+
+  it('担当を「全員」にすると、ほかの人の ToDo も出る。自分に戻せる', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '全員' }))
+    expect(rowIds()).toEqual(['over', 'today', 'later', 'none', 'other'])
+    fireEvent.click(screen.getByRole('button', { name: '自分' }))
+    expect(rowIds()).toEqual(['over', 'today', 'later', 'none'])
+  })
+
+  it('「完了」に切り替えると、直近 30 日に完了したものだけ出す', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '完了（30日）' }))
+    expect(headings()).toEqual(['完了した ToDo（1 件）'])
+    expect(rowIds()).toEqual(['done'])
+  })
+
+  it('初めて読み込む間だけ骨組みを出す。1 件も無ければ作り方を案内する', () => {
+    const { unmount } = setup({ activities: [], pending: true })
+    expect(screen.getByTestId('crm-todos-skeleton')).toBeInTheDocument()
+    unmount()
+    setup({ activities: [] })
+    expect(screen.getByText(/ToDo がまだありません/)).toBeInTheDocument()
+  })
+})
+
+describe('TodosClient — 完了（ワンクリック）', () => {
+  it('左の四角を押すと、その場で完了の状況にする。行は選ばない', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '「今日の件」を完了にする' }))
+    expect(updateActivity).toHaveBeenCalledWith('today', { status: 'completed' })
+    expect(setInspector).not.toHaveBeenCalledWith(expect.anything())
+  })
+
+  it('完了の一覧では、四角を押すと未完了（既定の状況）に戻る', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '完了（30日）' }))
+    fireEvent.click(screen.getByRole('button', { name: '「終わった件」を未完了に戻す' }))
+    expect(updateActivity).toHaveBeenCalledWith('done', { status: 'not_started' })
+  })
+
+  it('見るだけの人には、四角を押せない形で出す', () => {
+    setup({ canWrite: false })
+    expect(screen.getByRole('button', { name: '「今日の件」を完了にする' })).toBeDisabled()
+  })
+})
+
+describe('TodosClient — 作成（上の 1 行）', () => {
+  it('件名を打って Enter で作る。担当は自分。入力欄は空に戻り、Inspector が開く', async () => {
+    setup()
+    const input = screen.getByLabelText('ToDo の件名を入力')
+    fireEvent.change(input, { target: { value: '資料を送る' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(createTodo).toHaveBeenCalledWith({ subject: '資料を送る', owner_id: ME })
+    expect(input).toHaveValue('')
+    await vi.waitFor(() => expect(setInspector).toHaveBeenCalled())
+  })
+
+  it('件名が空のまま・日本語の変換を確定する Enter では作らない', () => {
+    setup()
+    const input = screen.getByLabelText('ToDo の件名を入力')
+    fireEvent.keyDown(input, { key: 'Enter' })
+    fireEvent.change(input, { target: { value: 'しりょう' } })
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true })
+    expect(createTodo).not.toHaveBeenCalled()
+  })
+
+  it('見るだけの人には作成欄を出さない', () => {
+    setup({ canWrite: false })
+    expect(screen.queryByLabelText('ToDo の件名を入力')).toBeNull()
+  })
+})
+
+describe('TodosClient — Inspector', () => {
+  it('行を押すと、右の Inspector にその ToDo が出る（関連先つき）', () => {
+    setup()
+    expect(setInspector).not.toHaveBeenCalledWith(expect.anything())
+    fireEvent.click(screen.getByTestId('crm-todo-row-over'))
+    const last = setInspector.mock.calls[setInspector.mock.calls.length - 1][0]
+    render(<>{last}</>)
+    expect(screen.getByTestId('crm-activity-inspector')).toBeInTheDocument()
+    expect(screen.getByLabelText('件名')).toHaveValue('期限切れの件')
+    expect(within(screen.getByTestId('crm-activity-inspector')).getByRole('button', { name: /基幹刷新/ })).toBeInTheDocument()
+  })
+
+  it('URL の ?todo= で開いた行を Inspector に出す', () => {
+    searchParamsRef.current = new URLSearchParams('todo=later')
+    setup()
+    const last = setInspector.mock.calls[setInspector.mock.calls.length - 1][0]
+    render(<>{last}</>)
+    expect(screen.getByLabelText('件名')).toHaveValue('来週の件')
+  })
+})
