@@ -310,3 +310,96 @@ describe('useCrmAccounts — 直す・アーカイブ・消す（楽観的）', 
     await waitFor(() => expect(result.current.accounts.map((a) => a.id)).toEqual(['a', 'b', 'c']))
   })
 })
+
+describe('useCrmAccounts — 取得中に書いたとき、遅れて届いた取得結果で戻さない', () => {
+  /** 一覧の取得を好きなときに返せるようにして、保存の復元直後に取得が走っている状態を作る */
+  function setupWithSlowList(onWrite: (call: RecordedCall) => { data: unknown; error: unknown }) {
+    const list = deferred()
+    const mock = setup((call) => {
+      if (hasOp(call, 'delete') || hasOp(call, 'insert') || hasOp(call, 'update')) return onWrite(call)
+      return list.promise
+    })
+    const qc = newClient()
+    qc.setQueryData(crmQueryKeys.accounts(SPACE), [account({ id: 'a' }), account({ id: 'b' })])
+    // 復元後に「古い」印が付いた状態（マウントで取り直しが走る）
+    void qc.invalidateQueries({ queryKey: crmQueryKeys.accounts(SPACE), refetchType: 'none' })
+    return { mock, qc, list }
+  }
+
+  it('取得中に削除しても、遅れて届いた取得結果で行が戻らない', async () => {
+    const { mock, qc, list } = setupWithSlowList(() => ({ data: null, error: null }))
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(mock.calls).toHaveLength(1)) // 取得が始まっている
+
+    await act(async () => { await result.current.deleteAccount('b') })
+    await waitFor(() => expect(result.current.accounts.map((a) => a.id)).toEqual(['a']))
+
+    // 削除より前の状態の一覧が、あとから届く
+    await act(async () => { list.resolve({ data: [account({ id: 'a' }), account({ id: 'b' })], error: null }) })
+    await new Promise((r) => setTimeout(r, 50))
+    expect(result.current.accounts.map((a) => a.id)).toEqual(['a'])
+  })
+
+  it('取得中に作っても、遅れて届いた取得結果で作った行が消えない', async () => {
+    const { mock, qc, list } = setupWithSlowList(() => ({ data: account({ id: 'new' }), error: null }))
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+
+    await act(async () => { await result.current.createAccount({ name: '新しい取引先' }) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(3))
+
+    await act(async () => { list.resolve({ data: [account({ id: 'a' }), account({ id: 'b' })], error: null }) })
+    await new Promise((r) => setTimeout(r, 50))
+    expect(result.current.accounts).toHaveLength(3)
+  })
+
+  it('取得中に直しても、遅れて届いた取得結果で元の値に戻らない', async () => {
+    const { mock, qc, list } = setupWithSlowList(() => ({ data: account({ id: 'a', name: '直した' }), error: null }))
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+
+    await act(async () => { await result.current.updateAccount('a', { name: '直した' }) })
+    await waitFor(() => expect(result.current.accounts.find((r) => r.id === 'a')?.name).toBe('直した'))
+
+    await act(async () => { list.resolve({ data: [account({ id: 'a' }), account({ id: 'b' })], error: null }) })
+    await new Promise((r) => setTimeout(r, 50))
+    expect(result.current.accounts.find((r) => r.id === 'a')?.name).toBe('直した')
+  })
+
+  it('成功後は「古い」印だけ付け、5,000 件の取り直しは走らせない', async () => {
+    const mock = setup((call) => {
+      if (hasOp(call, 'delete')) return { data: null, error: null }
+      return { data: [account({ id: 'a' }), account({ id: 'b' })], error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(2))
+    const before = mock.calls.length
+
+    await act(async () => { await result.current.deleteAccount('b') })
+
+    expect(mock.calls.length).toBe(before + 1) // 消す通信の1本だけ。一覧は取り直さない
+    expect(qc.getQueryState(crmQueryKeys.accounts(SPACE))?.isInvalidated).toBe(true)
+  })
+})
+
+describe('useCrmAccounts — 最初の読み込み中に作ったとき', () => {
+  it('止めた最初の読み込みを書いたあとに取り直し、一覧が作った行だけのまま残らない', async () => {
+    let listCalls = 0
+    const first = deferred()
+    const mock = setup((call) => {
+      if (hasOp(call, 'insert')) return { data: account({ id: 'new' }), error: null }
+      listCalls += 1
+      if (listCalls === 1) return first.promise // 最初の読み込みは止まったまま
+      return { data: [account({ id: 'new' }), account({ id: 'a' }), account({ id: 'b' })], error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+
+    await act(async () => { await result.current.createAccount({ name: '新しい取引先' }) })
+
+    await waitFor(() => expect(result.current.accounts.map((a) => a.id)).toEqual(['new', 'a', 'b']))
+    expect(listCalls).toBe(2)
+  })
+})
