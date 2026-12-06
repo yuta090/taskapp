@@ -253,4 +253,35 @@ describe('buildPushMessage', () => {
       expect(msg.url).toBe('/org-1/project/space-1/settings')
     })
   })
+
+  // CRM の ToDo の通知は task_id を持たず payload.link（/<orgId>/project/<spaceId>/crm/todos?todo=...）が行き先。
+  // 見出しは件名（payload.subject）入りにして、プッシュだけ見ても何の ToDo か分かるようにする。
+  describe('CRM の ToDo の通知', () => {
+    it('アラームの見出しに件名を入れる', () => {
+      const msg = buildPushMessage(
+        makeRow({ type: 'crm_todo_reminder', payload: { subject: '見積を送る' } }),
+        'internal'
+      )
+      expect(msg.title).toBe('ToDo のアラーム: 見積を送る')
+    })
+
+    it('期日の見出しに件名を入れる', () => {
+      const msg = buildPushMessage(
+        makeRow({ type: 'crm_todo_due', payload: { subject: '見積を送る' } }),
+        'internal'
+      )
+      expect(msg.title).toBe('今日が期日の ToDo: 見積を送る')
+    })
+
+    it('payload.link を行き先にする', () => {
+      const msg = buildPushMessage(
+        makeRow({
+          type: 'crm_todo_due',
+          payload: { subject: 'a', link: '/org-1/project/space-1/crm/todos?todo=act-1' },
+        }),
+        'internal'
+      )
+      expect(msg.url).toBe('/org-1/project/space-1/crm/todos?todo=act-1')
+    })
+  })
 })

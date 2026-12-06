@@ -38,6 +38,7 @@ import {
   statusChangeFailureMessage,
 } from '@/lib/tasks/completeFailure'
 import { patchTaskRowInProjectCache } from '@/lib/tasks/taskRowCache'
+import { crmTodoNotificationTitle } from '@/lib/notifications/crmTodo'
 import type { NotificationWithPayload } from '@/lib/hooks/useNotifications'
 import type { Task, TaskStatus } from '@/types/database'
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -91,6 +92,8 @@ function getNotificationIcon(type: string, urgent?: boolean) {
     case 'ball_passed':
       return <ArrowRight className={`${iconClass} text-indigo-500`} />
     case 'due_date_reminder':
+    case 'crm_todo_reminder':
+    case 'crm_todo_due':
       return <Warning className={`${iconClass} text-orange-500`} />
     case 'meeting_reminder':
     case 'meeting_scheduled':
@@ -811,7 +814,7 @@ export function NotificationInspector({
           </div>
           <div className="flex-1 min-w-0">
             <h2 className="text-base font-medium text-gray-900">
-              {payload.title || '通知'}
+              {crmTodoNotificationTitle(notification.type, payload) || payload.title || '通知'}
             </h2>
             <p className="text-xs text-gray-500 mt-0.5">
               {formatDateTime(notification.created_at)}

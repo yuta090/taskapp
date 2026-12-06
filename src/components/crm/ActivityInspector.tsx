@@ -12,6 +12,7 @@ import {
   sortedStatuses,
   toJstInputValue,
 } from '@/lib/crm/activityFields'
+import { reminderPatch } from '@/lib/crm/todoReminder'
 import type { CrmActivity, CrmActivityUpdate, CrmTaskStatus } from '@/types/database'
 
 export interface ActivityOwnerOption {
@@ -225,6 +226,46 @@ export function ActivityInspector({
                   <span className={LABEL_CLASS}>期日</span>
                   <p className="text-sm text-gray-900 min-h-5">
                     {activity.activity_date ? activity.activity_date.replaceAll('-', '/') : <span className="text-gray-400">未設定</span>}
+                  </p>
+                </div>
+              )}
+
+              {/* アラーム: オンにすると既定は期日の 9:00（期日が無ければ明日の 9:00）。時刻は直せる */}
+              {canEdit ? (
+                <div className="space-y-2">
+                  <label className="flex items-center gap-2 text-sm text-gray-900">
+                    <input
+                      type="checkbox"
+                      aria-label="アラーム"
+                      checked={activity.is_reminder_set}
+                      onChange={(e) => void onUpdate(reminderPatch(e.target.checked, activity.activity_date))}
+                      className="rounded border-gray-300"
+                    />
+                    アラーム
+                  </label>
+                  {activity.is_reminder_set && (
+                    <EventTimeInput
+                      label="アラームの日時"
+                      value={activity.reminder_at}
+                      allDay={false}
+                      canEdit
+                      onCommit={(iso) => {
+                        if (iso == null) return false
+                        void onUpdate({ reminder_at: iso })
+                        return true
+                      }}
+                    />
+                  )}
+                </div>
+              ) : (
+                <div>
+                  <span className={LABEL_CLASS}>アラーム</span>
+                  <p className="text-sm text-gray-900 min-h-5">
+                    {activity.is_reminder_set && activity.reminder_at ? (
+                      toJstInputValue(activity.reminder_at, false).replaceAll('-', '/').replace('T', ' ')
+                    ) : (
+                      <span className="text-gray-400">なし</span>
+                    )}
                   </p>
                 </div>
               )}

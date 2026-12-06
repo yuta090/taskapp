@@ -9,11 +9,12 @@ import { LeadInspector } from '@/components/crm/LeadInspector'
 import { OpportunityInspector } from '@/components/crm/OpportunityInspector'
 import { ActivityInspector, type ActivityRelated } from '@/components/crm/ActivityInspector'
 import type { ActivitySectionData } from '@/components/crm/ActivitySection'
+import { offerNextTodo } from '@/components/crm/offerNextTodo'
 import type { CustomFieldsSectionData } from '@/components/crm/CustomFieldsSection'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
-import { useCrmActivities } from '@/lib/hooks/useCrmActivities'
+import { useCrmActivities, CRM_OPEN_ACTIVITIES_MAX_ROWS } from '@/lib/hooks/useCrmActivities'
 import { useCrmTaskStatuses } from '@/lib/hooks/useCrmTaskStatuses'
 import { useCrmContacts } from '@/lib/hooks/useCrmContacts'
 import { useCrmCustomFieldDefs } from '@/lib/hooks/useCrmCustomFieldDefs'
@@ -22,6 +23,7 @@ import { useCrmOpportunityContactRoles } from '@/lib/hooks/useCrmOpportunityCont
 import { useCrmLeads } from '@/lib/hooks/useCrmLeads'
 import { useCrmLeadStatuses } from '@/lib/hooks/useCrmLeadStatuses'
 import { defaultEventRange } from '@/lib/crm/activityFields'
+import { NEXT_TODO_SUBJECT } from '@/lib/crm/nextTodo'
 import { convertErrorMessage } from '@/lib/crm/leadFields'
 import { sortCustomFieldDefs, type CustomFieldSobject } from '@/lib/crm/customFields'
 import { useCrmOpportunities } from '@/lib/hooks/useCrmOpportunities'
@@ -433,7 +435,21 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
               await updateActivity(id, patch)
             } catch (err) {
               toast.error(errorText(err, '保存できませんでした'))
+              return
             }
+            // 未完了の ToDo を完了の状況にしたときだけ、次の ToDo を提案する（押すまでは作らない）
+            if (activity.sobject !== 'Task' || activity.is_closed || patch.status == null) return
+            if (!taskStatuses.find((s) => s.api_name === patch.status)?.is_closed) return
+            offerNextTodo({
+              completed: { ...activity, is_closed: true },
+              open: openActivities,
+              truncated: openActivities.length >= CRM_OPEN_ACTIVITIES_MAX_ROWS,
+              onCreate: (relation) => {
+                createTodo({ subject: NEXT_TODO_SUBJECT, owner_id: meId, ...relation })
+                  .then((created) => go({ kind: 'activity', id: created.id }))
+                  .catch((err) => toast.error(errorText(err, 'ToDo を作れませんでした')))
+              },
+            })
           }}
           onDelete={async () => {
             try {

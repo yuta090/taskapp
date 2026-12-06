@@ -26,6 +26,7 @@ import { useUnreadNotificationCount } from '@/lib/hooks/useUnreadNotificationCou
 import { INBOX_UNREAD_LIMIT } from '@/lib/notifications/inboxLimits'
 import { isActionableNotification } from '@/lib/notifications/classify'
 import { notificationOpenLink } from '@/lib/notifications/openLink'
+import { crmTodoNotificationTitle } from '@/lib/notifications/crmTodo'
 import { useInspector } from '@/components/layout'
 import { AnnouncementBell } from '@/components/announcement/AnnouncementBell'
 import { NotificationInspector } from '@/components/notification/NotificationInspector'
@@ -40,7 +41,7 @@ export const NOTIFICATION_TYPE_GROUPS: ReadonlyArray<{ label: string; types: Rea
   { label: 'クライアント連絡', types: ['client_question', 'client_feedback', 'client_approved'] },
   { label: '確認依頼', types: ['confirmation_request', 'urgent_confirmation'] },
   { label: 'タスク割り当て', types: ['task_assigned', 'ball_passed'] },
-  { label: '期限リマインド', types: ['due_date_reminder'] },
+  { label: '期限リマインド', types: ['due_date_reminder', 'crm_todo_reminder', 'crm_todo_due'] },
   { label: '会議関連', types: ['meeting_reminder', 'meeting_scheduled', 'meeting_ended'] },
   { label: 'タスク完了', types: ['task_completed', 'github_pr_merged'] },
   { label: '仕様決定', types: ['spec_decision_needed'] },
@@ -158,6 +159,8 @@ function getNotificationIcon(type: string) {
     case 'ball_passed':
       return <ArrowRight />
     case 'due_date_reminder':
+    case 'crm_todo_reminder':
+    case 'crm_todo_due':
       return <Warning />
     case 'meeting_reminder':
     case 'meeting_scheduled':
@@ -254,7 +257,7 @@ const NotificationItem = memo(function NotificationItem({ notification, isSelect
                 isUnread ? 'font-medium text-gray-900' : 'text-gray-500'
               }`}
             >
-              {payload.title || '通知'}
+              {crmTodoNotificationTitle(notification.type, payload) || payload.title || '通知'}
             </TruncatedText>
             {badge}
           </div>

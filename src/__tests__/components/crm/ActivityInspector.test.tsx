@@ -248,3 +248,50 @@ describe('ActivityInspector — その他の項目', () => {
     expect(screen.queryByRole('region', { name: 'その他の項目' })).toBeNull()
   })
 })
+
+describe('ActivityInspector — アラーム', () => {
+  it('オンにすると、期日の 9:00（日本時間）で保存する', () => {
+    setup()
+    expect(screen.queryByLabelText('アラームの日時')).toBeNull()
+    fireEvent.click(screen.getByLabelText('アラーム'))
+    expect(handlers.onUpdate).toHaveBeenCalledWith({ is_reminder_set: true, reminder_at: '2026-12-10T09:00:00+09:00' })
+  })
+
+  it('期日が無ければ、日本の明日の 9:00 で保存する', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-07T03:00:00Z'))
+    try {
+      setup({}, todo({ id: 't1', activity_date: null }))
+      fireEvent.click(screen.getByLabelText('アラーム'))
+      expect(handlers.onUpdate).toHaveBeenCalledWith({ is_reminder_set: true, reminder_at: '2026-12-08T09:00:00+09:00' })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('オンのときは日時を出し、直して外れると保存する', () => {
+    setup({}, todo({ id: 't1', is_reminder_set: true, reminder_at: '2026-12-10T09:00:00+09:00' }))
+    const input = screen.getByLabelText('アラームの日時')
+    expect(input).toHaveValue('2026-12-10T09:00')
+    fireEvent.change(input, { target: { value: '2026-12-09T17:30' } })
+    fireEvent.blur(input)
+    expect(handlers.onUpdate).toHaveBeenCalledWith({ reminder_at: '2026-12-09T17:30:00+09:00' })
+  })
+
+  it('オフにすると、時刻も消して保存する', () => {
+    setup({}, todo({ id: 't1', is_reminder_set: true, reminder_at: '2026-12-10T09:00:00+09:00' }))
+    fireEvent.click(screen.getByLabelText('アラーム'))
+    expect(handlers.onUpdate).toHaveBeenCalledWith({ is_reminder_set: false, reminder_at: null })
+  })
+
+  it('見るだけの人には入力欄を出さず、日時だけ見せる', () => {
+    setup({ canEdit: false }, todo({ id: 't1', is_reminder_set: true, reminder_at: '2026-12-10T09:00:00+09:00' }))
+    expect(screen.queryByLabelText('アラーム')).toBeNull()
+    expect(screen.getByText('2026/12/10 09:00')).toBeInTheDocument()
+  })
+
+  it('行動（Event）にはアラームを出さない', () => {
+    setup({}, event({ id: 'e1' }))
+    expect(screen.queryByLabelText('アラーム')).toBeNull()
+  })
+})

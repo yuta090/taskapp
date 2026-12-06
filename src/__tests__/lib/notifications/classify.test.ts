@@ -31,3 +31,11 @@ describe('isActionableNotification', () => {
     expect(ACTIONABLE_TYPES_ARRAY).not.toContain('file_uploaded')
   })
 })
+
+describe('CRM の ToDo の通知', () => {
+  it('期限リマインドと同じく「要対応」には入れない', () => {
+    expect(isActionableNotification('due_date_reminder')).toBe(false)
+    expect(isActionableNotification('crm_todo_reminder')).toBe(false)
+    expect(isActionableNotification('crm_todo_due')).toBe(false)
+  })
+})

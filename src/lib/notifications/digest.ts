@@ -2,6 +2,8 @@
 // cron(notification-digest) が「直近分の in_app 通知」と「本人の受信設定」を渡し、
 // 送るべき中身（種類別セクション）を得る。方針=即時送信は作らず1日1通のまとめのみ。
 
+import { crmTodoNotificationTitle } from './crmTodo'
+
 export type EmailCategory =
   | 'task_assigned'
   | 'task_mentioned'
@@ -51,6 +53,8 @@ const TYPE_TO_CATEGORY: Record<string, EmailCategory> = {
   ball_passed: 'task_assigned',
   task_completed: 'task_assigned',
   due_date_reminder: 'task_assigned',
+  crm_todo_reminder: 'task_assigned',
+  crm_todo_due: 'task_assigned',
   github_pr_merged: 'task_assigned',
   // メンション / コメント
   mention: 'task_mentioned',
@@ -151,7 +155,7 @@ export interface Digest {
 function itemTitle(n: DigestNotification): string {
   const p = n.payload ?? {}
   const pick = (k: string) => (typeof p[k] === 'string' && (p[k] as string).length > 0 ? (p[k] as string) : null)
-  return pick('title') || pick('task_title') || pick('meeting_title') || pick('message') || '(タイトルなし)'
+  return crmTodoNotificationTitle(n.type, p) || pick('title') || pick('task_title') || pick('meeting_title') || pick('message') || '(タイトルなし)'
 }
 
 /**
