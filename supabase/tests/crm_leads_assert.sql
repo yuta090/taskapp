@@ -597,7 +597,7 @@ select test.check('fp_authenticated_crm_functions', (
   select coalesce(string_agg(p.proname, ',' order by p.proname), '') from pg_proc p
    where p.pronamespace = 'public'::regnamespace and p.proname like '%crm%'
      and p.proname not like 'app\_can\_%'
-     and has_function_privilege('authenticated', p.oid, 'execute')), 'rpc_api_key_set_crm_enabled,rpc_crm_enable_space,rpc_crm_import,rpc_crm_lead_convert');
+     and has_function_privilege('authenticated', p.oid, 'execute')), 'rpc_api_key_set_crm_enabled,rpc_crm_enable_space,rpc_crm_import,rpc_crm_lead_convert,rpc_crm_search');
 select test.check('fp_service_role_crm_functions', (
   select coalesce(string_agg(p.proname, ',' order by p.proname), '') from pg_proc p
    where p.pronamespace = 'public'::regnamespace and p.proname like '%crm%'

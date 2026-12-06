@@ -5,6 +5,9 @@
  * 判定は状況の名前ではなく属性（is_default / is_closed）で行う（状況は space ごとに直せるため）。
  */
 import { todayJstYmd } from '@/lib/crm/followUp'
+import { localTimestamp } from '@/lib/crm/time'
+import { formatDateToLocalString } from '@/lib/gantt/dateUtils'
+import { jstNow } from '@/lib/datetime/jstNow'
 import type { CrmActivity, CrmActivityUpdate, CrmTaskStatus } from '@/types/database'
 
 type StatusLike = Pick<CrmTaskStatus, 'api_name' | 'sort_order' | 'is_default' | 'is_closed'>
@@ -131,6 +134,122 @@ export function groupTodosByDue<T extends TodoGroupRow>(rows: readonly T[], now:
 export function formatDueMonthDay(date: string | null | undefined): string {
   if (!date) return ''
   return date.slice(5).replace('-', '/')
+}
+
+const pad2 = (n: number) => String(n).padStart(2, '0')
+
+/** 日本時間の「YYYY-MM-DDTHH:mm:ss」（時差なし）。読めなければ空。並べ替えの鍵に使う */
+function jstDateTimeKey(iso: string): string {
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime()) ? '' : jstKeyOf(d)
+}
+
+function jstKeyOf(d: Date): string {
+  const j = jstNow(d)
+  return `${formatDateToLocalString(j)}T${pad2(j.getHours())}:${pad2(j.getMinutes())}:${pad2(j.getSeconds())}`
+}
+
+/** 時刻（ミリ秒）を、日本時間の時差（+09:00）つきの文字列にする */
+function msToJstIso(ms: number): string {
+  return `${jstKeyOf(new Date(ms))}+09:00`
+}
+
+export interface TimelineRow {
+  sobject: 'Task' | 'Event'
+  is_closed: boolean
+  /** ToDo の期日（YYYY-MM-DD） */
+  activity_date: string | null
+  /** 行動の開始 */
+  start_at: string | null
+  completed_at?: string | null
+  created_at: string
+}
+
+export interface ActivityTimeline<T> {
+  /** 今後の予定と期限切れ: 未完了の ToDo（期日の昇順・期日なしは最後）と、開始が今以降の行動 */
+  upcoming: T[]
+  /** 過去の活動: 完了した ToDo と、開始が過去の行動（新しい順） */
+  past: T[]
+}
+
+const byCreatedDesc = (a: { created_at: string }, b: { created_at: string }): number =>
+  a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0
+
+/**
+ * ToDo と行動を 1 つの時系列にして、「今後の予定と期限切れ」と「過去の活動」に分ける。
+ * 日付は日本時間で比べる（実行環境が UTC でもずれない）。同じ日は、時刻の無い ToDo を行動より先（今後）／あと（過去）に置く。
+ * 開始が「ちょうど今」の行動は今後。開始が読めない行動は過去の最後。
+ */
+export function splitActivityTimeline<T extends TimelineRow>(rows: readonly T[], now: Date = new Date()): ActivityTimeline<T> {
+  const nowMs = now.getTime()
+  const upcoming: Array<{ row: T; key: string }> = []
+  const undated: T[] = []
+  const past: Array<{ row: T; key: string }> = []
+  for (const row of rows) {
+    if (row.sobject === 'Event') {
+      const startMs = row.start_at ? new Date(row.start_at).getTime() : Number.NaN
+      const key = row.start_at ? jstDateTimeKey(row.start_at) : ''
+      if (!Number.isNaN(startMs) && startMs >= nowMs) upcoming.push({ row, key })
+      else past.push({ row, key })
+    } else if (!row.is_closed) {
+      if (row.activity_date == null) undated.push(row)
+      else upcoming.push({ row, key: `${row.activity_date}T00:00:00` })
+    } else {
+      past.push({ row, key: `${doneSortDate({ ...row, completed_at: row.completed_at ?? null })}T00:00:00` })
+    }
+  }
+  upcoming.sort((a, b) => (a.key !== b.key ? (a.key < b.key ? -1 : 1) : byCreatedDesc(a.row, b.row)))
+  past.sort((a, b) => (a.key !== b.key ? (a.key < b.key ? 1 : -1) : byCreatedDesc(a.row, b.row)))
+  undated.sort(byCreatedDesc)
+  return { upcoming: [...upcoming.map((x) => x.row), ...undated], past: past.map((x) => x.row) }
+}
+
+/** 行動の開始の表示。「12/8 14:00」（日本時間）。終日は「12/8」。空・読めない値は空 */
+export function formatEventStart(startAt: string | null | undefined, isAllDay: boolean): string {
+  if (!startAt) return ''
+  const d = new Date(startAt)
+  if (Number.isNaN(d.getTime())) return ''
+  const j = jstNow(d)
+  const day = `${j.getMonth() + 1}/${j.getDate()}`
+  return isAllDay ? day : `${day} ${pad2(j.getHours())}:${pad2(j.getMinutes())}`
+}
+
+/** DB の時刻を、入力欄（datetime-local は分まで・終日の date は日付だけ）の値にする（日本時間）。読めなければ空 */
+export function toJstInputValue(iso: string | null | undefined, isAllDay: boolean): string {
+  if (!iso) return ''
+  const key = jstDateTimeKey(iso)
+  if (key === '') return ''
+  return isAllDay ? key.slice(0, 10) : key.slice(0, 16)
+}
+
+/** 入力欄の値（日本時間の datetime-local か date）を、時差（+09:00）つきの文字列にする。日付だけなら 0:00。読めなければ null */
+export function fromJstInputValue(value: string): string | null {
+  const m = /^(\d{4}-\d{2}-\d{2})(?:T(\d{2}:\d{2}))?$/.exec(value)
+  if (!m) return null
+  const out = `${m[1]}T${m[2] ?? '00:00'}:00+09:00`
+  return Number.isNaN(new Date(out).getTime()) ? null : out
+}
+
+/** 開始を動かしたとき、終了も同じ幅だけずらした値（終了が開始より前にならないように）。読めなければ終了のまま */
+export function shiftEnd(oldStart: string, newStart: string, end: string): string {
+  const a = new Date(oldStart).getTime()
+  const b = new Date(newStart).getTime()
+  const e = new Date(end).getTime()
+  if (Number.isNaN(a) || Number.isNaN(b) || Number.isNaN(e)) return end
+  return msToJstIso(e + (b - a))
+}
+
+/** 時刻に時間を足して、日本時間の時差（+09:00）つきの文字列にする。読めなければそのまま */
+export function plusHours(iso: string, hours: number): string {
+  const ms = new Date(iso).getTime()
+  return Number.isNaN(ms) ? iso : msToJstIso(ms + hours * 3_600_000)
+}
+
+/** 新しい行動の既定の時間: 開始は次の正時、終了はその 1 時間後（端末の時刻。UTC に変換しない） */
+export function defaultEventRange(now: Date = new Date()): { start_at: string; end_at: string } {
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours() + 1, 0, 0, 0)
+  const end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours() + 2, 0, 0, 0)
+  return { start_at: localTimestamp(start), end_at: localTimestamp(end) }
 }
 
 /**

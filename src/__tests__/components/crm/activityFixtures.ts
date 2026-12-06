@@ -36,3 +36,16 @@ export function todo(over: Partial<CrmActivity> & { id: string }): CrmActivity {
     ...over,
   } as CrmActivity
 }
+
+/** 行動（Event）のテスト用の行。期日・状況は持たない */
+export function event(over: Partial<CrmActivity> & { id: string }): CrmActivity {
+  return todo({
+    sobject: 'Event',
+    subject: '打ち合わせ',
+    activity_date: null,
+    status: null,
+    start_at: '2026-12-08T14:00:00+09:00',
+    end_at: '2026-12-08T15:00:00+09:00',
+    ...over,
+  })
+}

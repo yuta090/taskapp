@@ -467,6 +467,7 @@ describe('AccountInspector — 活動の節', () => {
     statusLabels: new Map([['not_started', '未着手']]),
     onOpen: vi.fn(),
     onCreate: vi.fn(),
+    onCreateEvent: vi.fn(),
     ...over,
   })
 
@@ -476,6 +477,7 @@ describe('AccountInspector — 活動の節', () => {
     fireEvent.click(screen.getByTestId('crm-activity-row-t1'))
     expect(section.onOpen).toHaveBeenCalledWith('t1')
     fireEvent.click(screen.getByRole('button', { name: '活動を記録' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'ToDo' }))
     const input = screen.getByLabelText('ToDo の件名')
     fireEvent.change(input, { target: { value: '電話する' } })
     fireEvent.keyDown(input, { key: 'Enter' })

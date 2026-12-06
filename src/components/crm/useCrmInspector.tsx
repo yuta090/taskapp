@@ -18,6 +18,7 @@ import { useCrmContacts } from '@/lib/hooks/useCrmContacts'
 import { useCrmOpportunityContactRoles } from '@/lib/hooks/useCrmOpportunityContactRoles'
 import { useCrmLeads } from '@/lib/hooks/useCrmLeads'
 import { useCrmLeadStatuses } from '@/lib/hooks/useCrmLeadStatuses'
+import { defaultEventRange } from '@/lib/crm/activityFields'
 import { convertErrorMessage } from '@/lib/crm/leadFields'
 import { useCrmOpportunities } from '@/lib/hooks/useCrmOpportunities'
 import { useCrmOpportunityStages } from '@/lib/hooks/useCrmOpportunityStages'
@@ -135,7 +136,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
   const stageLabels = useMemo(() => new Map(stages.map((s) => [s.api_name, s.label])), [stages])
   // 活動のパネルを出すときは、未完了の一覧も読む（全件は作った新しい順 10,000 件までなので、古い未完了の ToDo を開けるように。
   // ToDo タブが読んでいれば同じキャッシュで、取り直さない）
-  const { activities, openActivities, createTodo, updateActivity, deleteActivity } = useCrmActivities({
+  const { activities, openActivities, createTodo, createEvent, updateActivity, deleteActivity } = useCrmActivities({
     spaceId,
     orgId,
     meId,
@@ -214,6 +215,15 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
           go({ kind: 'activity', id: created.id })
         } catch (err) {
           toast.error(errorText(err, 'ToDo を作れませんでした'))
+        }
+      },
+      // 開始は次の正時・終了はその 1 時間後（端末の時刻）。作ったあと活動の Inspector で直せる
+      onCreateEvent: async (subject) => {
+        try {
+          const created = await createEvent({ subject, owner_id: meId, ...defaultEventRange(), ...relation })
+          go({ kind: 'activity', id: created.id })
+        } catch (err) {
+          toast.error(errorText(err, '行動を作れませんでした'))
         }
       },
     })
@@ -529,6 +539,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     createContact,
     createOpportunity,
     createTodo,
+    createEvent,
     updateActivity,
     deleteActivity,
     updateOpportunity,

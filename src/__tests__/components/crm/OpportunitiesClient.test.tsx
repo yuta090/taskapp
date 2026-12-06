@@ -31,6 +31,7 @@ const createOpportunity = vi.fn()
 const updateOpportunity = vi.fn()
 const deleteOpportunity = vi.fn()
 const createTodo = vi.fn()
+const createEvent = vi.fn()
 const roleOps = { addRole: vi.fn(), setRole: vi.fn(), setPrimary: vi.fn(), removeRole: vi.fn() }
 const searchParamsRef = { current: new URLSearchParams() }
 
@@ -293,6 +294,7 @@ function setup(
     openLoadingError,
     openTruncated,
     createTodo,
+    createEvent,
     updateActivity: vi.fn(),
     deleteActivity: vi.fn(),
   })
@@ -716,10 +718,33 @@ describe('OpportunitiesClient — 抜け漏れ（要対応）', () => {
     render(<>{lastInspector()}</>)
     expect(screen.getByRole('region', { name: '活動' })).toHaveTextContent('見積もりを送る')
     fireEvent.click(screen.getByRole('button', { name: '活動を記録' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'ToDo' }))
     const input = screen.getByLabelText('ToDo の件名')
     fireEvent.change(input, { target: { value: '電話する' } })
     fireEvent.keyDown(input, { key: 'Enter' })
     expect(createTodo).toHaveBeenCalledWith({ subject: '電話する', owner_id: ME, what_opportunity_id: 'p1' })
+    expect(createEvent).not.toHaveBeenCalled()
+  })
+
+  it('「活動を記録」→「行動」で、商談につけた行動を作る（開始は次の正時・終了は 1 時間後）', async () => {
+    setupFollowUp()
+    createEvent.mockResolvedValue(todo({ id: 'new-event', sobject: 'Event' }))
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+    render(<>{lastInspector()}</>)
+    fireEvent.click(screen.getByRole('button', { name: '活動を記録' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '行動' }))
+    const input = screen.getByLabelText('行動の件名')
+    fireEvent.change(input, { target: { value: '訪問する' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(createTodo).not.toHaveBeenCalled()
+    expect(createEvent).toHaveBeenCalledTimes(1)
+    const arg = createEvent.mock.calls[0][0] as { subject: string; owner_id: string; what_opportunity_id: string; start_at: string; end_at: string }
+    expect(arg).toMatchObject({ subject: '訪問する', owner_id: ME, what_opportunity_id: 'p1' })
+    const start = new Date(arg.start_at)
+    expect(start.getMinutes()).toBe(0)
+    expect(new Date(arg.end_at).getTime() - start.getTime()).toBe(3_600_000)
+    expect(start.getTime()).toBeGreaterThan(Date.now())
+    expect(start.getTime() - Date.now()).toBeLessThanOrEqual(3_600_000)
   })
 
   it('活動の行を押すと Inspector が ToDo に替わり、「← 基幹刷新」で戻れる', () => {
