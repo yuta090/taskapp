@@ -125,7 +125,7 @@ begin
   );
 end $$;
 
-revoke all on function public.rpc_crm_search(uuid, text) from public, anon, authenticated;
+revoke all on function public.rpc_crm_search(uuid, text) from public, anon, authenticated, service_role;
 grant execute on function public.rpc_crm_search(uuid, text) to authenticated;
 
 comment on function public.rpc_crm_search(uuid, text) is
