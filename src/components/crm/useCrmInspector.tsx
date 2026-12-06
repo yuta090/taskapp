@@ -15,6 +15,7 @@ import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
 import { useCrmActivities } from '@/lib/hooks/useCrmActivities'
 import { useCrmTaskStatuses } from '@/lib/hooks/useCrmTaskStatuses'
 import { useCrmContacts } from '@/lib/hooks/useCrmContacts'
+import { useCrmOpportunityContactRoles } from '@/lib/hooks/useCrmOpportunityContactRoles'
 import { useCrmLeads } from '@/lib/hooks/useCrmLeads'
 import { useCrmLeadStatuses } from '@/lib/hooks/useCrmLeadStatuses'
 import { defaultEventRange } from '@/lib/crm/activityFields'
@@ -99,10 +100,22 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
   const needActivities =
     shownKinds.has('account') || shownKinds.has('contact') || shownKinds.has('opportunity') || shownKinds.has('activity')
   const needLeads = shownKinds.has('lead')
-  const needContacts = shownKinds.has('account') || shownKinds.has('contact') || shownKinds.has('activity')
+  // 商談のパネルは責任者の名前と、追加の候補（同じ取引先の責任者）を出すので、責任者の全件も読む
+  const needContacts =
+    shownKinds.has('account') || shownKinds.has('contact') || shownKinds.has('activity') || shownKinds.has('opportunity')
   const needOpportunities = shownKinds.has('account') || shownKinds.has('opportunity') || shownKinds.has('activity')
   const { accounts, updateAccount, archiveAccount, deleteAccount } = useCrmAccounts({ spaceId, orgId, meId })
   const { contacts, createContact, updateContact, deleteContact } = useCrmContacts({ spaceId, orgId, meId, enabled: needContacts })
+  // 商談の責任者は、今開いている商談 1 件の分だけ読む（商談を開くまで・ほかのパネルの間は読まない）
+  const openOpportunityId = current?.kind === 'opportunity' ? current.id : ''
+  const {
+    roles: contactRoles,
+    isPending: contactRolesPending,
+    addRole,
+    setRole,
+    setPrimary,
+    removeRole,
+  } = useCrmOpportunityContactRoles({ spaceId, orgId, opportunityId: openOpportunityId, meId, enabled: openOpportunityId !== '' })
   const { opportunities, createOpportunity, updateOpportunity, deleteOpportunity } = useCrmOpportunities({
     spaceId,
     orgId,
@@ -302,6 +315,40 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
           owners={owners}
           canEdit={canWrite}
           canDelete={canWrite && canManage}
+          contactRolesSection={{
+            roles: contactRoles,
+            isPending: contactRolesPending,
+            contacts,
+            onAdd: async (contactId) => {
+              try {
+                await addRole(contactId)
+              } catch (err) {
+                toast.error(errorText(err, '責任者を追加できませんでした'))
+              }
+            },
+            onSetRole: async (roleId, role) => {
+              try {
+                await setRole(roleId, role)
+              } catch (err) {
+                toast.error(errorText(err, '保存できませんでした'))
+              }
+            },
+            onSetPrimary: async (roleId, isPrimary) => {
+              try {
+                await setPrimary(roleId, isPrimary)
+              } catch (err) {
+                toast.error(errorText(err, '保存できませんでした'))
+              }
+            },
+            onRemove: async (roleId) => {
+              try {
+                await removeRole(roleId)
+              } catch (err) {
+                toast.error(errorText(err, '外せませんでした'))
+              }
+            },
+            onOpenContact: (contactId) => go({ kind: 'contact', id: contactId }),
+          }}
           activitySection={activitySectionFor((a) => a.what_opportunity_id === id, { what_opportunity_id: id })}
           back={backProp}
           onOpenAccount={(accountId) => go({ kind: 'account', id: accountId })}
@@ -466,6 +513,11 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     backTarget,
     accounts,
     contacts,
+    contactRoles,
+    addRole,
+    setRole,
+    setPrimary,
+    removeRole,
     opportunities,
     leads,
     convertedLeads,

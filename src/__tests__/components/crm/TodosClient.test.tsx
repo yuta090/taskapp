@@ -46,6 +46,19 @@ vi.mock('@/lib/hooks/useCrmTaskStatuses', () => ({ useCrmTaskStatuses: (...a: un
 vi.mock('@/lib/hooks/useCrmAccounts', () => ({ useCrmAccounts: (...a: unknown[]) => mockAccounts(...a) }))
 vi.mock('@/lib/hooks/useCrmContacts', () => ({ useCrmContacts: (...a: unknown[]) => mockContacts(...a) }))
 vi.mock('@/lib/hooks/useCrmOpportunities', () => ({ useCrmOpportunities: (...a: unknown[]) => mockOpps(...a) }))
+// 商談の責任者（商談の Inspector だけが使う。この画面の対象ではないので空で足りる）
+vi.mock('@/lib/hooks/useCrmOpportunityContactRoles', () => ({
+  useCrmOpportunityContactRoles: () => ({
+    roles: [],
+    isPending: false,
+    isLoadingError: false,
+    error: null,
+    addRole: vi.fn(),
+    setRole: vi.fn(),
+    setPrimary: vi.fn(),
+    removeRole: vi.fn(),
+  }),
+}))
 vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({ useCrmOpportunityStages: (...a: unknown[]) => mockStages(...a) }))
 // リード（Inspector がリードのパネルを出すときだけ使う。この画面の対象ではないので空で足りる）
 vi.mock('@/lib/hooks/useCrmLeads', () => ({
