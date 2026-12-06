@@ -13,7 +13,7 @@ import {
   toJstInputValue,
 } from '@/lib/crm/activityFields'
 import { reminderPatch } from '@/lib/crm/todoReminder'
-import { runReminderSave, useReminderSaving } from '@/lib/crm/reminderSaveLock'
+import { runReminderSave, useReminderSaving } from '@/components/crm/reminderSaveLock'
 import type { CrmActivity, CrmActivityUpdate, CrmTaskStatus } from '@/types/database'
 
 export interface ActivityOwnerOption {
