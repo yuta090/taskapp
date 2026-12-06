@@ -2068,6 +2068,19 @@ export interface Database {
         }
         Returns: undefined
       }
+      rpc_crm_search: {
+        Args: {
+          p_space: string
+          p_q: string
+        }
+        Returns: Array<{
+          kind: 'account' | 'contact' | 'lead' | 'opportunity'
+          id: string
+          title: string
+          subtitle: string
+          extra: string
+        }>
+      }
       rpc_crm_lead_convert: {
         Args: {
           p_lead: string

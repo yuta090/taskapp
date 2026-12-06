@@ -22,6 +22,11 @@ vi.mock('@/lib/hooks/useCrmAccess', () => ({
 const mockPathname = vi.fn()
 vi.mock('next/navigation', () => ({ usePathname: () => mockPathname() }))
 vi.mock('@/components/announcement/AnnouncementBell', () => ({ AnnouncementBell: () => null }))
+vi.mock('@/components/crm/CrmSearchBox', () => ({
+  CrmSearchBox: ({ orgId, spaceId }: { orgId: string; spaceId: string }) => (
+    <div data-testid="search-box">{`${orgId}/${spaceId}`}</div>
+  ),
+}))
 
 const MESSAGE = '権限がありません（組織の管理者に依頼してください）'
 
@@ -57,6 +62,18 @@ describe('CrmShell', () => {
     expect(screen.getByRole('link', { name: 'ToDo' })).toHaveAttribute('href', '/o1/project/s1/crm/todos')
     expect(screen.getByRole('link', { name: '商談' })).toHaveAttribute('href', '/o1/project/s1/crm/opportunities')
     expect(screen.getByRole('link', { name: 'リード' })).toHaveAttribute('href', '/o1/project/s1/crm/leads')
+  })
+
+  it('タブの行に検索欄を出す（チェックが無ければ出さない）', () => {
+    setup()
+    const nav = screen.getByRole('navigation', { name: '営業のタブ' })
+    expect(within(nav).getByTestId('search-box')).toHaveTextContent('o1/s1')
+  })
+
+  it('チェックが無ければ検索欄も出さない', () => {
+    mockMine.mockReturnValue({ rows: [], isPending: false, isLoadingError: false })
+    setup()
+    expect(screen.queryByTestId('search-box')).toBeNull()
   })
 
   it('チェックがあれば中身を出す', () => {
