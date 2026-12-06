@@ -550,6 +550,8 @@ select test.check('bf_setup_access', test.pg(format(
   'insert into public.crm_space_access (space_id, org_id, user_id, can_write) values (%L, %L, %L, true)', :'S5', :'O1', :'sadm')), 'rows:1');
 select test.check('bf_before', test.pg(format('select count(*) from public.crm_lead_statuses where space_id = %L', :'S5')), '0');
 \i :target_migration
+-- さらに後続の PR13（選択肢の設定）も流し直す（リードのトリガー関数・変換の本体の最終の定義に戻す）
+\i :picklist_migration
 select test.check('bf_after', test.pg(format('select count(*) from public.crm_lead_statuses where space_id = %L', :'S5')), '4');
 select test.check('bf_after_default', test.pg(format(
   'select api_name from public.crm_lead_statuses where space_id = %L and is_default', :'S5')), '未対応');
@@ -597,15 +599,15 @@ select test.check('fp_authenticated_crm_functions', (
   select coalesce(string_agg(p.proname, ',' order by p.proname), '') from pg_proc p
    where p.pronamespace = 'public'::regnamespace and p.proname like '%crm%'
      and p.proname not like 'app\_can\_%'
-     and has_function_privilege('authenticated', p.oid, 'execute')), 'app_list_readable_crm_spaces,rpc_api_key_set_crm_enabled,rpc_crm_enable_space,rpc_crm_import,rpc_crm_lead_convert,rpc_crm_search');
+     and has_function_privilege('authenticated', p.oid, 'execute')), 'app_list_readable_crm_spaces,crm_check_custom_fields,crm_merge_custom_fields,crm_update_record,rpc_api_key_set_crm_enabled,rpc_crm_custom_field_def_create,rpc_crm_custom_field_def_delete,rpc_crm_custom_field_def_reorder,rpc_crm_custom_field_def_update,rpc_crm_enable_space,rpc_crm_import,rpc_crm_lead_convert,rpc_crm_lead_status_create,rpc_crm_lead_status_delete,rpc_crm_lead_status_reorder,rpc_crm_lead_status_update,rpc_crm_search,rpc_crm_stage_create,rpc_crm_stage_delete,rpc_crm_stage_reorder,rpc_crm_stage_update,rpc_crm_task_status_create,rpc_crm_task_status_delete,rpc_crm_task_status_reorder,rpc_crm_task_status_update');
 select test.check('fp_service_role_crm_functions', (
   select coalesce(string_agg(p.proname, ',' order by p.proname), '') from pg_proc p
    where p.pronamespace = 'public'::regnamespace and p.proname like '%crm%'
      and p.proname not like 'app\_can\_%'
-     and has_function_privilege('service_role', p.oid, 'execute')), 'crm_authorize,crm_confirm_delete,crm_consume_write_quota,crm_dry_run_delete,crm_merge_custom_fields,crm_owner_eligible,rpc_crm_import,rpc_crm_lead_convert_as');
+     and has_function_privilege('service_role', p.oid, 'execute')), 'crm_authorize,crm_check_custom_fields,crm_confirm_delete,crm_consume_write_quota,crm_dry_run_delete,crm_merge_custom_fields,crm_owner_eligible,crm_update_record,rpc_crm_import,rpc_crm_lead_convert_as');
 select test.check('fp_definer_three', (select string_agg(format('%s:%s:%s', p.proname, p.prosecdef, array_to_string(p.proconfig, ';')), ',' order by p.proname collate "C")
   from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname like '%crm_lead_convert%'),
-  '_crm_lead_convert_impl:t:search_path=public,rpc_crm_lead_convert:t:search_path=public,rpc_crm_lead_convert_as:t:search_path=public');
+  '_crm_lead_convert_impl:t:search_path=pg_catalog, pg_temp,rpc_crm_lead_convert:t:search_path=public,rpc_crm_lead_convert_as:t:search_path=public');
 
 select test.check('tp_select',  test.tbl_priv('authenticated', 'public.crm_leads', 'select'), 'true');
 select test.check('tp_delete',  test.tbl_priv('authenticated', 'public.crm_leads', 'delete'), 'true');
@@ -636,7 +638,7 @@ select test.check('tp_act_update_who_lead', test.col_priv('authenticated', 'publ
 select test.check('cat_crm_tables', (
   select coalesce(string_agg(relname, ',' order by relname), '') from pg_class
    where relnamespace = 'public'::regnamespace and relkind in ('r', 'p') and relname like 'crm\_%'),
-  'crm_accounts,crm_activities,crm_contacts,crm_lead_statuses,crm_leads,crm_opportunities,crm_opportunity_contact_roles,crm_opportunity_stages,crm_space_access,crm_task_statuses');
+  'crm_accounts,crm_activities,crm_contacts,crm_custom_field_defs,crm_lead_statuses,crm_leads,crm_opportunities,crm_opportunity_contact_roles,crm_opportunity_stages,crm_space_access,crm_task_statuses');
 select test.check('cat_lead_policies', (select coalesce(string_agg(policyname || '/' || permissive, ',' order by policyname), '')
   from pg_policies where tablename = 'crm_leads'),
   'crm_leads_delete/PERMISSIVE,crm_leads_insert/PERMISSIVE,crm_leads_select/PERMISSIVE,crm_leads_update/PERMISSIVE,mfa_required_when_enrolled/RESTRICTIVE');
@@ -658,7 +660,7 @@ select test.pg('grant insert (who_lead_id), update (who_lead_id) on table public
 select test.check('cat_who_lead_grant_kept', test.col_priv('authenticated', 'public.crm_activities', 'who_lead_id', 'insert'), 'true');
 select test.check('cat_lead_triggers', (select coalesce(string_agg(tgname, ',' order by tgname), '') from pg_trigger
   where tgrelid = to_regclass('public.crm_leads') and not tgisinternal),
-  'change_log_capture,crm_leads_sync_status,crm_touch');
+  'change_log_capture,crm_custom_fields_guard,crm_leads_sync_status,crm_touch,crm_untouch_on_rename');
 
 -- =============================================================================
 -- 集計

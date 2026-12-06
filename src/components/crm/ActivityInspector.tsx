@@ -2,6 +2,7 @@
 
 import { useState } from 'react'
 import { X as XIcon } from '@phosphor-icons/react'
+import { CustomFieldsSection, type CustomFieldsSectionData } from '@/components/crm/CustomFieldsSection'
 import { Field, INPUT_CLASS, LABEL_CLASS } from '@/components/crm/InspectorField'
 import {
   ACTIVITY_PRIORITIES,
@@ -11,6 +12,8 @@ import {
   sortedStatuses,
   toJstInputValue,
 } from '@/lib/crm/activityFields'
+import { reminderPatch } from '@/lib/crm/todoReminder'
+import { runReminderSave, useReminderSaving } from '@/components/crm/reminderSaveLock'
 import type { CrmActivity, CrmActivityUpdate, CrmTaskStatus } from '@/types/database'
 
 export interface ActivityOwnerOption {
@@ -104,6 +107,8 @@ interface ActivityInspectorProps {
   onDelete: () => Promise<void> | void
   onClose: () => void
   onOpenRelated?: (target: { kind: ActivityRelated['kind']; id: string }) => void
+  /** その他の項目（カスタム項目）の節。渡さなければ出さない */
+  customFieldsSection?: CustomFieldsSectionData
   /** 別の画面（商談・取引先・責任者の Inspector）から開いたときの戻り先 */
   back?: { label: string; onBack: () => void }
 }
@@ -124,16 +129,25 @@ export function ActivityInspector({
   onDelete,
   onClose,
   onOpenRelated,
+  customFieldsSection,
   back,
 }: ActivityInspectorProps) {
   const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [timeError, setTimeError] = useState<string | null>(null)
+  // アラームの保存（オン・オフ・日時）の最中の ToDo。終わる前に次の保存を送ると、遅れて届く先の保存が後から上書きするため、
+  // その ToDo のチェックボックスと日時は終わるまで操作できない
+  // 保存中の印はパネルの外に持つ（閉じて開き直しても、保存が終わるまで操作させない）
+  const reminderSaving = useReminderSaving(activity.id)
   const isEvent = activity.sobject === 'Event'
   const kindLabel = isEvent ? '行動' : 'ToDo'
   const orderedStatuses = sortedStatuses(statuses)
   const statusLabel = orderedStatuses.find((s) => s.api_name === activity.status)?.label ?? activity.status ?? ''
   const ownerKnown = activity.owner_id == null || owners.some((o) => o.id === activity.owner_id)
   const ownerName = activity.owner_id == null ? '' : (owners.find((o) => o.id === activity.owner_id)?.name ?? '（確認できない人）')
+
+  const saveReminder = (patch: CrmActivityUpdate) => {
+    runReminderSave(activity.id, () => onUpdate(patch))
+  }
 
   // 開始を動かしたら、終了も同じ幅だけずらす（終了が開始より前にならない）
   const commitStart = (iso: string | null): boolean => {
@@ -221,6 +235,47 @@ export function ActivityInspector({
                   <span className={LABEL_CLASS}>期日</span>
                   <p className="text-sm text-gray-900 min-h-5">
                     {activity.activity_date ? activity.activity_date.replaceAll('-', '/') : <span className="text-gray-400">未設定</span>}
+                  </p>
+                </div>
+              )}
+
+              {/* アラーム: オンにすると既定は期日の 9:00（期日が無ければ明日の 9:00）。時刻は直せる */}
+              {canEdit ? (
+                <div className="space-y-2">
+                  <label className="flex items-center gap-2 text-sm text-gray-900">
+                    <input
+                      type="checkbox"
+                      aria-label="アラーム"
+                      checked={activity.is_reminder_set}
+                      disabled={reminderSaving}
+                      onChange={(e) => saveReminder(reminderPatch(e.target.checked, activity.activity_date))}
+                      className="rounded border-gray-300"
+                    />
+                    アラーム
+                  </label>
+                  {activity.is_reminder_set && (
+                    <EventTimeInput
+                      label="アラームの日時"
+                      value={activity.reminder_at}
+                      allDay={false}
+                      canEdit={!reminderSaving}
+                      onCommit={(iso) => {
+                        if (iso == null) return false
+                        saveReminder({ reminder_at: iso })
+                        return true
+                      }}
+                    />
+                  )}
+                </div>
+              ) : (
+                <div>
+                  <span className={LABEL_CLASS}>アラーム</span>
+                  <p className="text-sm text-gray-900 min-h-5">
+                    {activity.is_reminder_set && activity.reminder_at ? (
+                      toJstInputValue(activity.reminder_at, false).replaceAll('-', '/').replace('T', ' ')
+                    ) : (
+                      <span className="text-gray-400">なし</span>
+                    )}
                   </p>
                 </div>
               )}
@@ -358,6 +413,8 @@ export function ActivityInspector({
             </ul>
           )}
         </section>
+
+        {customFieldsSection && <CustomFieldsSection {...customFieldsSection} canEdit={canEdit} />}
 
         {canDelete && (
           <section aria-label="削除" className="pt-2">

@@ -14,15 +14,17 @@ type Call = { method: string; args: unknown[] }
 let calls: Call[] = []
 let fromTable: string | null = null
 let result: { data: unknown; error: unknown } = { data: [], error: null }
+/** 表ごとに答えを変えたいとき（カスタム項目の定義の表と、本体の表） */
+let resultByTable: Record<string, { data: unknown; error: unknown }> = {}
 let checkAuthSpy = vi.fn()
 let order: string[] = []
 
-function makeChain() {
+function makeChain(table: string) {
   const proxy: unknown = new Proxy(
     {},
     {
       get(_t, prop: string) {
-        if (prop === 'then') return (resolve: (v: unknown) => void) => resolve(result)
+        if (prop === 'then') return (resolve: (v: unknown) => void) => resolve(resultByTable[table] ?? result)
         return (...args: unknown[]) => {
           calls.push({ method: prop, args })
           if (prop === 'range') order.push('range')
@@ -39,7 +41,7 @@ vi.mock('../supabase/client.js', () => ({
     from: (table: string) => {
       fromTable = table
       order.push('from')
-      return makeChain()
+      return makeChain(table)
     },
   }),
 }))
@@ -82,6 +84,7 @@ beforeEach(() => {
   fromTable = null
   order = []
   result = { data: [], error: null }
+  resultByTable = {}
   checkAuthSpy = vi.fn(async () => ({ ctx, role: 'admin' }))
   assertSpy.mockReset()
   assertSpy.mockResolvedValue(undefined)
@@ -93,7 +96,7 @@ describe('crm_describe', () => {
     await crmDescribe({ spaceId: SPACE })
     expect(checkAuthSpy).toHaveBeenCalledWith(SPACE, 'read', 'crm_describe', 'crm')
     expect(assertSpy).toHaveBeenCalledWith(ctx, SPACE, 'read')
-    expect(order).toEqual(['checkAuth', 'assertCrmAccess'])
+    expect(order).toEqual(['checkAuth', 'assertCrmAccess', 'from'])
   })
 
   it('assertCrmAccess が断ったら中身を返さない', async () => {
@@ -116,9 +119,56 @@ describe('crm_describe', () => {
     await expect(crmDescribe({ spaceId: SPACE, object: 'Event' })).rejects.toMatchObject({ status: 400 })
   })
 
-  it('DB の表は読まない', async () => {
+  it('読む表は、この space のカスタム項目の定義だけ', async () => {
     await crmDescribe({ spaceId: SPACE })
-    expect(fromTable).toBeNull()
+    expect(fromTable).toBe('crm_custom_field_defs')
+    expect(callsOf('eq')).toContainEqual(['space_id', SPACE])
+  })
+
+  it('標準の項目は custom:false', async () => {
+    const r = await crmDescribe({ spaceId: SPACE })
+    const account = r.objects.find((o) => o.name === 'Account')!
+    expect(account.fields.every((f) => f.custom === false)).toBe(true)
+  })
+
+  it('定義したカスタム項目を、その種類の項目の最後に足す（絞り込みには使えない）', async () => {
+    resultByTable.crm_custom_field_defs = {
+      data: [
+        { sobject: 'Account', api_name: 'Memo__c', label: 'メモ', data_type: 'textarea', picklist_values: [], sort_order: 1 },
+        { sobject: 'Account', api_name: 'Rank__c', label: 'ランク', data_type: 'picklist', picklist_values: ['A', 'B'], sort_order: 2 },
+        { sobject: 'Lead', api_name: 'Lv__c', label: '温度', data_type: 'number', picklist_values: [], sort_order: 1 },
+      ],
+      error: null,
+    }
+    const r = await crmDescribe({ spaceId: SPACE })
+    const account = r.objects.find((o) => o.name === 'Account')!
+    const customs = account.fields.filter((f) => f.custom)
+    expect(customs).toEqual([
+      { name: 'Memo__c', label: 'メモ', type: 'textarea', readOnly: false, filterable: false, custom: true },
+      { name: 'Rank__c', label: 'ランク', type: 'picklist', readOnly: false, filterable: false, custom: true, picklistValues: ['A', 'B'] },
+    ])
+    expect(account.fields[account.fields.length - 1].name).toBe('Rank__c')
+    expect(r.objects.find((o) => o.name === 'Lead')!.fields.filter((f) => f.custom).map((f) => f.name)).toEqual(['Lv__c'])
+    expect(r.objects.find((o) => o.name === 'Contact')!.fields.some((f) => f.custom)).toBe(false)
+  })
+
+  it('object で絞ったときは、その種類のカスタム項目だけ', async () => {
+    resultByTable.crm_custom_field_defs = {
+      data: [
+        { sobject: 'Account', api_name: 'Rank__c', label: 'ランク', data_type: 'text', picklist_values: [], sort_order: 1 },
+        { sobject: 'Lead', api_name: 'Lv__c', label: '温度', data_type: 'number', picklist_values: [], sort_order: 1 },
+      ],
+      error: null,
+    }
+    const r = await crmDescribe({ spaceId: SPACE, object: 'Lead' })
+    expect(r.objects).toHaveLength(1)
+    expect(r.objects[0].fields.filter((f) => f.custom).map((f) => f.name)).toEqual(['Lv__c'])
+  })
+
+  it('定義を読めなかったら、中身を隠したエラーにする', async () => {
+    resultByTable.crm_custom_field_defs = { data: null, error: { code: 'XX000', message: 'internal detail' } }
+    const err = (await crmDescribe({ spaceId: SPACE }).catch((e: unknown) => e)) as Error
+    expect(err.message).not.toContain('internal detail')
   })
 })
 
@@ -249,6 +299,81 @@ describe('crm_query: 読み方', () => {
     const err = (await crmQuery({ spaceId: SPACE, object: 'Account' }).catch((e: unknown) => e)) as Error
     expect(err.message).not.toContain('secret-table')
     expect(err.message).toContain('営業データの取得に失敗しました')
+  })
+})
+
+describe('crm_query: カスタム項目', () => {
+  const defs = {
+    data: [{ sobject: 'Account', api_name: 'Rank__c', label: 'ランク', data_type: 'text', picklist_values: [], sort_order: 1 }],
+    error: null,
+  }
+
+  it('定義した項目を fields に書くと、その値を返す。値が無い行は null', async () => {
+    resultByTable.crm_custom_field_defs = defs
+    resultByTable.crm_accounts = {
+      data: [accountRow({ id: 'a', custom_fields: { Rank__c: 'A' } }), accountRow({ id: 'b', custom_fields: null })],
+      error: null,
+    }
+    const r = await crmQuery({ spaceId: SPACE, object: 'Account', fields: ['Name', 'Rank__c'] })
+    expect(r.records[0]).toMatchObject({ Id: 'a', Name: '株式会社テスト', Rank__c: 'A' })
+    expect(r.records[1]).toMatchObject({ Id: 'b', Rank__c: null })
+    expect(Object.keys(r.records[0]).sort()).toEqual(['Id', 'Name', 'Rank__c', 'attributes'])
+    // 定義は、この space・この種類のものだけ読む
+    expect(callsOf('eq')).toContainEqual(['space_id', SPACE])
+    expect(callsOf('eq')).toContainEqual(['sobject', 'Account'])
+    // 本体の表からは custom_fields の列も読む
+    expect(callsOf('select').some((a) => String(a[0]).split(',').includes('custom_fields'))).toBe(true)
+  })
+
+  it('綴りだけ違うキーが保存されていても、定義の名前で返す。定義の名前のキーがあればそちらの値を使う', async () => {
+    resultByTable.crm_custom_field_defs = defs
+    resultByTable.crm_accounts = {
+      data: [
+        accountRow({ id: 'a', custom_fields: { rank__c: 'lower' } }),
+        accountRow({ id: 'b', custom_fields: { rank__c: 'lower', Rank__c: 'exact' } }),
+        accountRow({ id: 'c', custom_fields: { Rank__c: 'exact', RANK__C: 'upper' } }),
+      ],
+      error: null,
+    }
+    const r = await crmQuery({ spaceId: SPACE, object: 'Account', fields: ['Rank__c'] })
+    expect(r.records.map((x) => x.Rank__c)).toEqual(['lower', 'exact', 'exact'])
+    for (const rec of r.records) expect(Object.keys(rec).sort()).toEqual(['Id', 'Rank__c', 'attributes'])
+  })
+
+  it('定義の無い __c を fields に書くと 400（標準の項目と同じ扱い）', async () => {
+    resultByTable.crm_custom_field_defs = { data: [], error: null }
+    await expect(crmQuery({ spaceId: SPACE, object: 'Account', fields: ['Unknown__c'] })).rejects.toMatchObject({ status: 400 })
+  })
+
+  it('条件に使うと 400「カスタム項目は絞り込みに使えません」', async () => {
+    resultByTable.crm_custom_field_defs = defs
+    const err = await crmQuery({
+      spaceId: SPACE,
+      object: 'Account',
+      conditions: [{ field: 'Rank__c', operator: '=', value: 'A' }],
+    }).catch((e: unknown) => e)
+    expect(err).toMatchObject({ status: 400 })
+    expect((err as Error).message).toContain('カスタム項目は絞り込みに使えません')
+    expect(callsOf('range')).toEqual([])
+  })
+
+  it('並び順に使っても 400', async () => {
+    resultByTable.crm_custom_field_defs = defs
+    const err = await crmQuery({ spaceId: SPACE, object: 'Account', order: 'Rank__c desc' }).catch((e: unknown) => e)
+    expect(err).toMatchObject({ status: 400 })
+    expect((err as Error).message).toContain('カスタム項目は絞り込みに使えません')
+  })
+
+  it('標準の項目だけの検索では、定義の表を読まない', async () => {
+    await crmQuery({ spaceId: SPACE, object: 'Account', fields: ['Name', 'NameKana__c'] })
+    expect(fromTable).toBe('crm_accounts')
+    expect(order.filter((o) => o === 'from')).toHaveLength(1)
+  })
+
+  it('定義を読めなかったら、中身を隠したエラーにする', async () => {
+    resultByTable.crm_custom_field_defs = { data: null, error: { code: 'XX000', message: 'internal detail' } }
+    const err = (await crmQuery({ spaceId: SPACE, object: 'Account', fields: ['Rank__c'] }).catch((e: unknown) => e)) as Error
+    expect(err.message).not.toContain('internal detail')
   })
 })
 

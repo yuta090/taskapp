@@ -84,6 +84,9 @@ function shouldDehydrateQuery(query: Query): boolean {
   // 営業機能の一覧のサーバー検索(['crm', 'search', 種類, spaceId, 検索語, 範囲])も同じ理由で載せない。
   // 1件あたり最大201行。全件の一覧(['crm', 'accounts', …] など)は永続する
   if (query.queryKey[0] === 'crm' && query.queryKey[1] === 'search') return false
+  // 選択肢の設定画面の一覧(['crm', 'picklist-settings', …])も載せない。楽観更新の途中の並びを
+  // 持つので、残すと次に開いたとき DB と違う並びから並べ替えを始め、誤って競合になる
+  if (query.queryKey[0] === 'crm' && query.queryKey[1] === 'picklist-settings') return false
   // GitHub Issue の紐付け候補検索(useIssueLinkCandidates)も同じ理由で、入力が空でない
   // ものは載せない(['space-github-issue-candidates', repoIds, 検索語])。打鍵の切れ目
   // ごとに別キーが生まれるため。候補の一覧(検索語が空)はキャッシュ優先で載せてよい

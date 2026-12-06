@@ -111,7 +111,15 @@ function script(opts: { reads?: Record<string, unknown>; write?: Result; spaces?
     const read = opts.reads?.[c.table]
     return { data: read === undefined ? null : read, error: null }
   }
+  // 更新は DB の関数（crm_update_record）が 1 回で書く。その答えも write で決める
+  rpc.mockImplementation(async (name: string) =>
+    name === 'crm_update_record' ? (opts.write ?? { data: { id: ACCOUNT, name: 'x' }, error: null }) : { data: null, error: null }
+  )
 }
+
+/** crm_update_record に渡した引数（呼んでいなければ undefined） */
+const updateArgs = () => rpc.mock.calls.find((c) => c[0] === 'crm_update_record')?.[1] as Record<string, unknown> | undefined
+const updateCalls = () => rpc.mock.calls.filter((c) => c[0] === 'crm_update_record')
 
 const failure = async (p: Promise<unknown>) => (await p.catch((e: unknown) => e)) as Error & { status?: number }
 
@@ -119,7 +127,7 @@ beforeEach(() => {
   calls = []
   order = []
   handler = () => ({ data: null, error: null })
-  rpc.mockReset()
+  rpc.mockReset().mockResolvedValue({ data: null, error: null })
   checkAuthSpy.mockReset().mockResolvedValue({ ctx, role: 'admin' })
   assertSpy.mockReset().mockResolvedValue(undefined)
   quotaSpy.mockReset().mockResolvedValue(undefined)
@@ -218,6 +226,17 @@ describe('crm_upsert: 作る', () => {
     await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Name: 'x', Region__c: '関東' } })
     const payload = opsOf(callsTo('crm_accounts')[0], 'insert')[0][0] as Record<string, unknown>
     expect(payload.custom_fields).toEqual({ Region__c: '関東' })
+    // 検査は表の trigger が行う。事前の検査の呼び出しは無い
+    expect(rpc).not.toHaveBeenCalled()
+  })
+
+  it('作るときに、表の trigger が独自の項目の型違いを断ったら 400（理由をそのまま返す）', async () => {
+    const message = 'custom_field_invalid: Rank__c: 数で渡してください'
+    script({ write: { data: null, error: { code: '22023', message } } })
+    const err = await failure(crmUpsert({ spaceId: SPACE, object: 'Account', record: { Name: 'x', Rank__c: '文字' } }))
+    expect(err).toMatchObject({ name: 'ToolUserError', status: 400 })
+    expect(err.message).toBe(message)
+    expect(rpc).not.toHaveBeenCalled()
   })
 
   it('Id が SF の Id で、同じ space に無ければ、その Id を sf_id にして作る', async () => {
@@ -235,7 +254,7 @@ describe('crm_upsert: 作る', () => {
     script({ reads: { crm_accounts: { id: ACCOUNT } } })
     await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: SF15, Name: 'a' } })
     await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: SF18, Name: 'b' } })
-    const [l15, , l18] = callsTo('crm_accounts')
+    const [l15, l18] = callsTo('crm_accounts')
     expect(has(l15, 'or', sfOr(SF15))).toBe(true)
     expect(has(l18, 'or', sfOr(SF18))).toBe(true)
     expect(sfOr(SF15)).toBe(sfOr(SF18))
@@ -265,13 +284,19 @@ describe('crm_upsert: 更新', () => {
   it('uuid の Id は更新。探すのも書くのも space_id で絞る', async () => {
     script({ reads: { crm_accounts: { id: ACCOUNT, custom_fields: {} } } })
     const r = await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: ACCOUNT, Phone: '03-1111-1111', AnnualRevenue: null } })
-    const [lookup, write] = callsTo('crm_accounts')
+    const [lookup] = callsTo('crm_accounts')
     expect(has(lookup, 'eq', 'space_id', SPACE)).toBe(true)
     expect(has(lookup, 'eq', 'id', ACCOUNT)).toBe(true)
-    expect(opsOf(write, 'update')[0][0]).toEqual({ phone: '03-1111-1111', annual_revenue: null })
-    expect(rpc).not.toHaveBeenCalled()
-    expect(has(write, 'eq', 'id', ACCOUNT)).toBe(true)
-    expect(has(write, 'eq', 'space_id', SPACE)).toBe(true)
+    expect(updateArgs()).toEqual({
+      p_space: SPACE,
+      p_object: 'Account',
+      p_id: ACCOUNT,
+      p_std: { phone: '03-1111-1111', annual_revenue: null },
+      p_set: {},
+      p_remove: [],
+    })
+    // 表への直接の書き込みは無い（DB の関数が 1 回で書く）
+    expect(calls.some(isWrite)).toBe(false)
     expect(r.operation).toBe('updated')
   })
 
@@ -285,19 +310,18 @@ describe('crm_upsert: 更新', () => {
   it('SF の Id が同じ space にあれば、その行を更新する', async () => {
     script({ reads: { crm_accounts: { id: ACCOUNT, custom_fields: {} } } })
     const r = await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: SF18, Name: '新しい名前' } })
-    const [lookup, write] = callsTo('crm_accounts')
+    const [lookup] = callsTo('crm_accounts')
     expect(has(lookup, 'or', sfOr(SF18))).toBe(true)
-    expect(opsOf(write, 'update')[0][0]).toEqual({ name: '新しい名前' })
-    expect(has(write, 'eq', 'id', ACCOUNT)).toBe(true)
+    expect(updateArgs()).toMatchObject({ p_space: SPACE, p_id: ACCOUNT, p_std: { name: '新しい名前' } })
     expect(r.operation).toBe('updated')
   })
 
-  it('Task の更新は sobject=Task でも絞る（行事は触らない）', async () => {
+  it('Task の探すところは sobject=Task で絞る。書くのは Task 用の更新（行事は DB の関数が触らない）', async () => {
     script({ reads: { crm_activities: { id: ACCOUNT, custom_fields: {} } } })
     await crmUpsert({ spaceId: SPACE, object: 'Task', record: { Id: ACCOUNT, Status: '完了' } })
-    const [lookup, write] = callsTo('crm_activities')
+    const [lookup] = callsTo('crm_activities')
     expect(has(lookup, 'eq', 'sobject', 'Task')).toBe(true)
-    expect(has(write, 'eq', 'sobject', 'Task')).toBe(true)
+    expect(updateArgs()).toMatchObject({ p_object: 'Task', p_id: ACCOUNT, p_std: { status: '完了' } })
   })
 
   it('取引開始済みのリードは 409 で断る', async () => {
@@ -308,47 +332,58 @@ describe('crm_upsert: 更新', () => {
     expect(calls.some(isWrite)).toBe(false)
   })
 
-  it('未変換のリードの更新は is_converted=false でも絞る', async () => {
+  it('未変換のリードは Lead 用の更新を呼ぶ（取引開始済みの除外は DB の関数の中）', async () => {
     script({ reads: { crm_leads: { id: LEAD, custom_fields: {}, is_converted: false } } })
     await crmUpsert({ spaceId: SPACE, object: 'Lead', record: { Id: LEAD, Company: 'x' } })
-    expect(has(callsTo('crm_leads')[1], 'eq', 'is_converted', false)).toBe(true)
+    expect(updateArgs()).toMatchObject({ p_object: 'Lead', p_id: LEAD, p_std: { company: 'x' } })
   })
 
   it('独自の項目の足し合わせは DB に任せる（読んでから書き戻さない）。null はその項目を消す', async () => {
     script({ reads: { crm_accounts: { id: ACCOUNT } } })
     rpc.mockResolvedValue({ data: { id: ACCOUNT, name: 'x', custom_fields: { A__c: 1, C__c: 3 } }, error: null })
     const r = await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: ACCOUNT, B__c: null, C__c: 3 } })
-    expect(rpc).toHaveBeenCalledWith('crm_merge_custom_fields', {
+    expect(rpc).toHaveBeenCalledTimes(1)
+    expect(rpc).toHaveBeenCalledWith('crm_update_record', {
       p_space: SPACE,
       p_object: 'Account',
       p_id: ACCOUNT,
+      p_std: {},
       p_set: { C__c: 3 },
       p_remove: ['B__c'],
     })
-    // 独自の項目だけなら、表への直接の書き込みは無い。今の値を読みもしない
+    // 表への直接の書き込みは無い。今の値を読みもしない
     expect(calls.some(isWrite)).toBe(false)
     expect(opsOf(callsTo('crm_accounts')[0], 'select')[0][0]).toBe('id')
     expect(r).toMatchObject({ operation: 'updated', Id: ACCOUNT })
     expect(r.record).toMatchObject({ C__c: 3 })
   })
 
-  it('列と独自の項目を一緒に書くときは、列を先に書き、そのあと DB で足し合わせる', async () => {
-    const seq: string[] = []
-    handler = (c) => {
-      if (isWrite(c)) {
-        seq.push('update')
-        return { data: { id: ACCOUNT, name: 'y', custom_fields: {} }, error: null }
-      }
-      return { data: { id: ACCOUNT }, error: null }
-    }
-    rpc.mockImplementation(async () => {
-      seq.push('merge')
-      return { data: { id: ACCOUNT, name: 'y', custom_fields: { C__c: 3 } }, error: null }
-    })
+  it('列と独自の項目を一緒に書くときも、DB の関数を 1 回だけ呼ぶ（事前の検査も、列だけの更新も、足し合わせも呼ばない）', async () => {
+    script({ reads: { crm_accounts: { id: ACCOUNT } } })
+    rpc.mockResolvedValue({ data: { id: ACCOUNT, name: 'y', custom_fields: { C__c: 3 } }, error: null })
     const r = await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: ACCOUNT, Name: 'y', C__c: 3 } })
-    expect(seq).toEqual(['update', 'merge'])
-    expect(opsOf(callsTo('crm_accounts')[1], 'update')[0][0]).toEqual({ name: 'y' })
+    expect(rpc.mock.calls.map((c) => c[0])).toEqual(['crm_update_record'])
+    expect(updateArgs()).toMatchObject({ p_std: { name: 'y' }, p_set: { C__c: 3 }, p_remove: [] })
+    expect(calls.some(isWrite)).toBe(false)
     expect(r.record).toMatchObject({ Name: 'y', C__c: 3 })
+  })
+
+  it('独自の項目が型に合わないときは、DB の関数が断った 400 をそのまま返す（標準の項目も書かれない）', async () => {
+    const message = 'custom_field_invalid: Rank__c: 数で渡してください'
+    script({ reads: { crm_accounts: { id: ACCOUNT } }, write: { data: null, error: { code: '22023', message } } })
+    const err = await failure(crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: ACCOUNT, Name: '新しい名前', Rank__c: '文字' } }))
+    expect(err).toMatchObject({ name: 'ToolUserError', status: 400 })
+    expect(err.message).toBe(message)
+    expect(updateCalls()).toHaveLength(1)
+    expect(rpc.mock.calls.map((c) => c[0])).toEqual(['crm_update_record'])
+    expect(calls.some(isWrite)).toBe(false)
+  })
+
+  it('独自の項目を消すだけ（null）のときも、同じ関数を呼ぶ', async () => {
+    script({ reads: { crm_accounts: { id: ACCOUNT } } })
+    rpc.mockResolvedValue({ data: { id: ACCOUNT, name: 'x', custom_fields: {} }, error: null })
+    await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: ACCOUNT, B__c: null } })
+    expect(rpc).toHaveBeenCalledWith('crm_update_record', expect.objectContaining({ p_set: {}, p_remove: ['B__c'] }))
   })
 
   it('足し合わせの対象が無ければ（直前に消えた・変換された）404', async () => {
@@ -409,7 +444,7 @@ describe('crm_upsert: 参照は同じ space の行だけ', () => {
   it('参照を null にすると外す（更新）', async () => {
     script({ reads: { crm_contacts: { id: CONTACT, custom_fields: {} } } })
     await crmUpsert({ spaceId: SPACE, object: 'Contact', record: { Id: CONTACT, AccountId: null } })
-    expect(opsOf(callsTo('crm_contacts')[1], 'update')[0][0]).toEqual({ account_id: null })
+    expect(updateArgs()).toMatchObject({ p_object: 'Contact', p_std: { account_id: null } })
     expect(callsTo('crm_accounts')).toEqual([])
   })
 
@@ -448,8 +483,8 @@ describe('crm_upsert: 参照は同じ space の行だけ', () => {
   it('OwnerId を null にして更新すると、担当者を外す（確認は呼ばない）', async () => {
     script({ reads: { crm_accounts: { id: ACCOUNT } } })
     await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: ACCOUNT, OwnerId: null } })
-    expect(opsOf(callsTo('crm_accounts')[1], 'update')[0][0]).toEqual({ owner_id: null })
-    expect(rpc).not.toHaveBeenCalled()
+    expect(updateArgs()).toMatchObject({ p_object: 'Account', p_std: { owner_id: null }, p_set: {}, p_remove: [] })
+    expect(rpc.mock.calls.map((c) => c[0])).toEqual(['crm_update_record'])
   })
 
   it('Task の WhatId（uuid）は商談 → 取引先の順に探し、列は 2 つとも明示する', async () => {
@@ -485,7 +520,7 @@ describe('crm_upsert: 参照は同じ space の行だけ', () => {
   it('Task の WhatId を null にすると、両方の列を空にする', async () => {
     script({ reads: { crm_activities: { id: ACCOUNT, custom_fields: {} } } })
     await crmUpsert({ spaceId: SPACE, object: 'Task', record: { Id: ACCOUNT, WhatId: null } })
-    expect(opsOf(callsTo('crm_activities')[1], 'update')[0][0]).toEqual({ what_opportunity_id: null, what_account_id: null })
+    expect(updateArgs()).toMatchObject({ p_object: 'Task', p_std: { what_opportunity_id: null, what_account_id: null } })
   })
 })
 
@@ -525,6 +560,13 @@ describe('crm_upsert: DB の断りは日本語にする', () => {
     expect(err.message).not.toContain('does not match')
   })
 
+  it('無効なフェーズを指定した（22023・stage is not active）は 400。有効なフェーズを指定するよう案内し、DB の文は出さない', async () => {
+    const err = await run('22023', 'crm_opportunities: stage 提案 is not active')
+    expect(err).toMatchObject({ name: 'ToolUserError', status: 400 })
+    expect(err.message).toBe('このフェーズは無効です。有効なフェーズを指定してください')
+    expect(err.message).not.toContain('is not active')
+  })
+
   it('取引開始済みのリードに ToDo を付ける（22023・lead already converted）は 409。状況の案内は出さない', async () => {
     const err = await run('22023', 'lead already converted')
     expect(err).toMatchObject({ name: 'ToolUserError', status: 409 })
@@ -532,6 +574,21 @@ describe('crm_upsert: DB の断りは日本語にする', () => {
     expect(err.message).toContain('ToDo')
     expect(err.message).not.toContain('crm_convert_lead')
     expect(err.message).not.toContain('lead already converted')
+  })
+
+  it('カスタム項目の値の誤り（22023・custom_field_invalid）は 400。DB の理由をそのまま返す', async () => {
+    const message = 'custom_field_invalid: Rank__c: 数で渡してください'
+    const err = await run('22023', message)
+    expect(err).toMatchObject({ name: 'ToolUserError', status: 400 })
+    expect(err.message).toBe(message)
+  })
+
+  it('更新（crm_update_record）の中で断られたときも、同じ 400', async () => {
+    const message = 'custom_field_invalid: Stage__c: 選択肢（A / B 社）のどれかにしてください'
+    script({ reads: { crm_accounts: { id: ACCOUNT } }, write: { data: null, error: { code: '22023', message } } })
+    const err = await failure(crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: ACCOUNT, Stage__c: 'C' } }))
+    expect(err).toMatchObject({ name: 'ToolUserError', status: 400 })
+    expect(err.message).toBe(message)
   })
 
   it('原因の分からない 22023 は、状況の案内を出さず、中身を隠した一般のエラー', async () => {

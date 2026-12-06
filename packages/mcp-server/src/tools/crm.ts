@@ -23,6 +23,7 @@ import {
   CRM_QUERY_MAX_CONDITIONS,
   CRM_QUERY_MAX_LIMIT,
   encodeCursor,
+  nonStandardFieldNames,
   planCrmQuery,
 } from '../lib/crmQuery.js'
 import { planCrmWrite, type CrmRefRequest, type CrmScalar } from '../lib/crmWrite.js'
@@ -39,6 +40,32 @@ import { planCrmWrite, type CrmRefRequest, type CrmScalar } from '../lib/crmWrit
  * 項目名は schema.ts にある SF の名前だけ（packages/mcp-server/src/lib/crmSf.ts に写してある）。
  * crm_delete は消す道具なので CLI だけ（リモート MCP には出さない）。
  */
+
+/** カスタム項目の定義 1 件（crm_custom_field_defs の行のうち、MCP が使う列） */
+interface CustomFieldDefRow {
+  sobject: string
+  api_name: string
+  label: string
+  data_type: string
+  picklist_values: string[] | null
+  sort_order: number
+}
+
+/**
+ * この space のカスタム項目の定義を、並び順どおりに読む（表は service role で読むので、必ず space_id で絞る）。
+ * sobject を渡すと、その種類のものだけ
+ */
+async function loadCustomFieldDefs(spaceId: string, context: string, sobject?: CrmObjectName): Promise<CustomFieldDefRow[]> {
+  const supabase = getSupabaseClient()
+  let query = supabase
+    .from('crm_custom_field_defs')
+    .select('sobject, api_name, label, data_type, picklist_values, sort_order')
+    .eq('space_id', spaceId)
+  if (sobject) query = query.eq('sobject', sobject)
+  const { data, error } = await query.order('sort_order', { ascending: true }).order('api_name', { ascending: true })
+  if (error) throw hideDbError(error, context, 'カスタム項目の定義の取得に失敗しました')
+  return (data ?? []) as unknown as CustomFieldDefRow[]
+}
 
 const objectDescription = `種類（${CRM_OBJECT_NAMES.join(' / ')}）。Task は ToDo`
 
@@ -63,18 +90,35 @@ export async function crmDescribe(input: z.infer<typeof crmDescribeSchema>) {
     names = [input.object]
   }
 
+  const defs = await loadCustomFieldDefs(input.spaceId, 'crm_describe')
+
   return {
     objects: names.map((name) => ({
       name,
       label: CRM_OBJECTS[name].label,
-      fields: CRM_OBJECTS[name].fields.map((f) => ({
-        name: f.sf,
-        label: f.label,
-        type: f.type,
-        readOnly: f.readOnly,
-        // 条件・並び順に使えるのは、表の列が 1 つに決まる項目だけ
-        filterable: f.columns.length === 1,
-      })),
+      fields: [
+        ...CRM_OBJECTS[name].fields.map((f) => ({
+          name: f.sf,
+          label: f.label,
+          type: f.type as string,
+          readOnly: f.readOnly,
+          // 条件・並び順に使えるのは、表の列が 1 つに決まる項目だけ
+          filterable: f.columns.length === 1,
+          custom: false,
+        })),
+        // この space で定義したカスタム項目（custom_fields に入る）。読み書きできるが、条件・並び順には使えない
+        ...defs
+          .filter((d) => d.sobject === name)
+          .map((d) => ({
+            name: d.api_name,
+            label: d.label,
+            type: d.data_type,
+            readOnly: false,
+            filterable: false,
+            custom: true,
+            ...(d.data_type === 'picklist' ? { picklistValues: d.picklist_values ?? [] } : {}),
+          })),
+      ],
     })),
     operators: [...CRM_OPERATORS],
     query: {
@@ -102,7 +146,9 @@ export const crmQuerySchema = z.object({
   fields: z
     .array(z.string())
     .optional()
-    .describe('返す項目（SF の項目名）。省略すると全項目。Id は必ず返す。使える項目は crm_describe で確かめる'),
+    .describe(
+      '返す項目（SF の項目名）。省略すると標準の全項目。カスタム項目は fields に名前を書いたときだけ返す。Id は必ず返す。使える項目は crm_describe で確かめる'
+    ),
   conditions: z
     .array(conditionSchema)
     .optional()
@@ -130,7 +176,12 @@ export async function crmQuery(input: z.infer<typeof crmQuerySchema>): Promise<C
   const { ctx } = await checkAuth(input.spaceId, 'read', 'crm_query', 'crm')
   await assertCrmAccess(ctx, input.spaceId, 'read')
 
-  const plan = planCrmQuery(input.spaceId, input)
+  // fields・条件・並び順に標準の項目に無い名前があるときだけ、カスタム項目の定義を読む
+  const customNames =
+    isCrmObjectName(input.object) && nonStandardFieldNames(input).length > 0
+      ? (await loadCustomFieldDefs(input.spaceId, 'crm_query', input.object)).map((d) => d.api_name)
+      : []
+  const plan = planCrmQuery(input.spaceId, input, customNames)
 
   const supabase = getSupabaseClient()
   // 行は必ず space_id で絞る（service role は RLS を通らない）
@@ -179,13 +230,24 @@ export async function crmQuery(input: z.infer<typeof crmQuerySchema>): Promise<C
   const rows = (data ?? []) as unknown as Array<Record<string, unknown>>
   const hasMore = rows.length > plan.limit
   const wanted = new Set(plan.fields)
+  const wantedCustom = new Map(plan.customFields.map((n) => [n.toLowerCase(), n]))
 
   const records = rows.slice(0, plan.limit).map((row) => {
     const record = toSfRecord(plan.object, row)
     // 同じ列から複数の項目が決まる（更新日時と SystemModstamp など）ので、頼まれた項目だけに絞る
     for (const key of Object.keys(record)) {
-      if (key !== 'attributes' && !wanted.has(key)) delete record[key]
+      if (key === 'attributes') continue
+      const custom = wantedCustom.get(key.toLowerCase())
+      if (custom !== undefined && custom !== key) {
+        // 保存されている名前の大文字小文字が定義と違っても、定義の API 名で返す（定義の名前のキーがあれば、その値を使う）
+        if (!Object.prototype.hasOwnProperty.call(record, custom)) record[custom] = record[key]
+        delete record[key]
+      } else if (custom === undefined && !wanted.has(key)) {
+        delete record[key]
+      }
     }
+    // 頼まれたカスタム項目は、値が無い行でも null で出す（行ごとに形が変わらないように）
+    for (const name of plan.customFields) if (!(name in record)) record[name] = null
     return record
   })
 
@@ -315,8 +377,16 @@ function mapWriteError(error: { code?: string; message?: string }, context: stri
       )
     case '22023': {
       const message = error.message ?? ''
+      // カスタム項目の値が定義の型・選択肢に合わない。DB の文は「どの項目が・なぜ」だけで内部の情報を含まないのでそのまま返す
+      if (message.startsWith('custom_field_invalid:')) {
+        return new ToolUserError(message, 400, { cause: error })
+      }
       if (message.includes('lead already converted')) {
         return new ToolUserError('取引開始済みのリードには、ToDo を付けられません', 409, { cause: error })
+      }
+      // 無効にしたフェーズへ商談を置こうとした（設定画面で無効にしたもの）
+      if (message.includes('is not active')) {
+        return new ToolUserError('このフェーズは無効です。有効なフェーズを指定してください', 400, { cause: error })
       }
       if (message.includes('does not match is_converted')) {
         return new ToolUserError(
@@ -503,31 +573,20 @@ export async function crmUpsert(input: z.infer<typeof crmUpsertSchema>): Promise
     }
     const gone = () => new ToolUserError('レコードが見つかりません（直前に消された・取引開始済みになった可能性があります）', 404)
 
-    let row: Record<string, unknown> | null = null
-    // 列の更新。独自の項目は今の値を読んで書き戻さず（同時の更新を消してしまう）、あとで DB が 1 回の更新で足し合わせる
-    if (Object.keys(payload).length > 0) {
-      let q = supabase.from(spec.table).update(payload).eq('id', existing.id).eq('space_id', input.spaceId)
-      if (isTask) q = q.eq('sobject', 'Task')
-      if (isLead) q = q.eq('is_converted', false)
-      const { data, error } = (await q.select('*').maybeSingle()) as DbResult
-      if (error) throw mapWriteError(error, 'crm_upsert (update)')
-      if (!data) throw gone()
-      row = data as Record<string, unknown>
-    }
-    if (hasCustom) {
-      const { data, error } = await supabase.rpc('crm_merge_custom_fields', {
-        p_space: input.spaceId,
-        p_object: plan.object,
-        p_id: existing.id,
-        p_set: customSet,
-        p_remove: customRemove,
-      })
-      if (error) throw mapWriteError(error, 'crm_upsert (custom_fields)')
-      if (!data) throw gone()
-      row = data as Record<string, unknown>
-    }
-    const result = row as Record<string, unknown>
-    return { success: true, operation: 'updated', Id: String(result.id), record: toSfRecord(plan.object, result) }
+    // 標準の列と独自の項目を、DB の 1 回の呼び出しで書く（独自の項目の型・選択肢が外れたら、標準の列も書かない）。
+    // 独自の項目は今の値を読んで書き戻さず（同時の更新を消してしまう）、DB が 1 回の更新で足し合わせる
+    const { data, error } = await supabase.rpc('crm_update_record', {
+      p_space: input.spaceId,
+      p_object: plan.object,
+      p_id: existing.id,
+      p_std: payload,
+      p_set: customSet,
+      p_remove: customRemove,
+    })
+    if (error) throw mapWriteError(error, 'crm_upsert (update)')
+    if (!data) throw gone()
+    const row = data as Record<string, unknown>
+    return { success: true, operation: 'updated', Id: String(row.id), record: toSfRecord(plan.object, row) }
   }
 
   const { data: space, error: spaceError } = (await supabase
@@ -557,6 +616,7 @@ export async function crmUpsert(input: z.infer<typeof crmUpsertSchema>): Promise
   if (insert.owner_id == null) insert.owner_id = ctx.userId
   if (plan.sfIdKey) insert.sf_id = plan.sfIdKey
   const custom = Object.fromEntries(Object.entries(plan.customFields).filter(([, v]) => v !== null))
+  // 独自の項目の型・選択肢は、表の trigger が確かめる（外れたら custom_field_invalid の 400）
   if (Object.keys(custom).length > 0) insert.custom_fields = custom
 
   const { data, error } = (await supabase.from(spec.table).insert(insert).select('*').single()) as DbResult
@@ -715,7 +775,7 @@ export const crmTools = [
   {
     name: 'crm_query',
     description:
-      '営業データ（取引先 Account・責任者 Contact・商談 Opportunity・リード Lead・ToDo Task）を SF 形式で読む。SOQL は使えず、fields・conditions・order・limit・cursor で指定する（読むだけ）',
+      '営業データ（取引先 Account・責任者 Contact・商談 Opportunity・リード Lead・ToDo Task）を SF 形式で読む。SOQL は使えず、fields・conditions・order・limit・cursor で指定する。カスタム項目は fields に名前を書いたときだけ返す（読むだけ）',
     inputSchema: crmQuerySchema,
     handler: crmQuery,
   },  {

@@ -1613,7 +1613,7 @@ export interface Database {
           /** 取引開始済み（変換の関数がこの状況を入れる） */
           is_converted: boolean
         }
-        // クライアントは読むだけ（設定画面は PR13）。書けるのは service_role だけ
+        // クライアントは読むだけ。設定の変更は rpc_crm_*_create / update / delete / reorder から（設定画面）
         Insert: {
           id?: string
           space_id: string
@@ -1764,7 +1764,7 @@ export interface Database {
           default_probability: number
           forecast_category: string
         }
-        // クライアントは読むだけ（設定画面は PR13）。書けるのは service_role だけ
+        // クライアントは読むだけ。設定の変更は rpc_crm_*_create / update / delete / reorder から（設定画面）
         Insert: {
           id?: string
           space_id: string
@@ -1920,7 +1920,7 @@ export interface Database {
           /** 完了（ToDo の is_closed に写る） */
           is_closed: boolean
         }
-        // クライアントは読むだけ（設定画面は PR13）。書けるのは service_role だけ
+        // クライアントは読むだけ。設定の変更は rpc_crm_*_create / update / delete / reorder から（設定画面）
         Insert: {
           id?: string
           space_id: string
@@ -1937,6 +1937,56 @@ export interface Database {
           sort_order?: number
           is_default?: boolean
           is_closed?: boolean
+        }
+      }
+      crm_custom_field_defs: {
+        Row: {
+          id: string
+          space_id: string
+          org_id: string
+          created_by: string | null
+          updated_by: string | null
+          created_at: string
+          updated_at: string
+          /** 付ける種類（Account / Contact / Opportunity / Lead / Task） */
+          sobject: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          /** custom_fields のキー（英数字と _ で最後が __c） */
+          api_name: string
+          /** 表示名。画面には必ずこちらを出す */
+          label: string
+          data_type:
+            | 'text'
+            | 'textarea'
+            | 'number'
+            | 'currency'
+            | 'percent'
+            | 'date'
+            | 'datetime'
+            | 'checkbox'
+            | 'picklist'
+            | 'email'
+            | 'phone'
+            | 'url'
+          /** 選択リストの選択肢（ほかの型は空の配列） */
+          picklist_values: string[]
+          sort_order: number
+        }
+        // クライアントは読むだけ。書くのは rpc_crm_custom_field_def_create / update / delete
+        Insert: {
+          id?: string
+          space_id: string
+          org_id: string
+          sobject: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          api_name: string
+          label: string
+          data_type: string
+          picklist_values?: string[]
+          sort_order?: number
+        }
+        Update: {
+          label?: string
+          picklist_values?: string[]
+          sort_order?: number
         }
       }
       crm_activities: {
@@ -1983,7 +2033,7 @@ export interface Database {
           is_all_day: boolean
           location: string | null
         }
-        // クライアントが書けない列: created_by / updated_by / created_at / updated_at / account_id / is_closed / completed_at / who_lead_id（PR5 まで）
+        // クライアントが書けない列: created_by / updated_by / created_at / updated_at / account_id / is_closed / completed_at（who_lead_id は PR5 で insert を開けた）
         Insert: {
           id?: string
           space_id: string
@@ -1995,6 +2045,7 @@ export interface Database {
           description?: string
           owner_id?: string | null
           who_contact_id?: string | null
+          who_lead_id?: string | null
           what_account_id?: string | null
           what_opportunity_id?: string | null
           activity_date?: string | null
@@ -2099,6 +2150,193 @@ export interface Database {
           subtitle: string
           extra: string
         }>
+      }
+      rpc_crm_stage_create: {
+        Args: {
+          p_space: string
+          p_api_name: string
+          p_label?: string | null
+          p_default_probability?: number | null
+          p_is_closed?: boolean | null
+          p_is_won?: boolean | null
+          p_is_post_win?: boolean | null
+          p_forecast_category?: string | null
+          p_is_default?: boolean | null
+          p_is_active?: boolean | null
+        }
+        /** フェーズを足す（付けられる人・二要素認証済み）。並びは最後。名前の重複は 23505、不変条件に反する変更は 22023（message は picklist: で始まる） */
+        Returns: Tables['crm_opportunity_stages']['Row']
+      }
+      rpc_crm_stage_update: {
+        Args: {
+          p_id: string
+          p_api_name?: string | null
+          p_label?: string | null
+          p_is_active?: boolean | null
+          p_is_closed?: boolean | null
+          p_is_won?: boolean | null
+          p_is_post_win?: boolean | null
+          p_is_default?: boolean | null
+          p_default_probability?: number | null
+          p_forecast_category?: string | null
+        }
+        /** null は「変えない」。名前を変えると、使っている商談の stage_name も外部キーの cascade で追従する（確度・売上予測分類は上書きしない） */
+        Returns: Tables['crm_opportunity_stages']['Row']
+      }
+      rpc_crm_stage_delete: {
+        Args: {
+          p_id: string
+        }
+        /** 使われていないフェーズだけ消せる。使われていたら 22023（無効にするよう案内する） */
+        Returns: undefined
+      }
+      rpc_crm_stage_reorder: {
+        Args: {
+          p_space: string
+          p_ids: string[]
+          /** 画面が見ていた並び。今の並びと違えば 40001 */
+          p_prev_ids?: string[] | null
+        }
+        /** space のフェーズの id を全部、新しい順で渡す。1 回で並べ替える */
+        Returns: Tables['crm_opportunity_stages']['Row'][]
+      }
+      rpc_crm_lead_status_create: {
+        Args: {
+          p_space: string
+          p_api_name: string
+          p_label?: string | null
+          p_is_converted?: boolean | null
+          p_is_default?: boolean | null
+        }
+        Returns: Tables['crm_lead_statuses']['Row']
+      }
+      rpc_crm_lead_status_update: {
+        Args: {
+          p_id: string
+          p_api_name?: string | null
+          p_label?: string | null
+          p_is_default?: boolean | null
+          p_is_converted?: boolean | null
+        }
+        Returns: Tables['crm_lead_statuses']['Row']
+      }
+      rpc_crm_lead_status_delete: {
+        Args: {
+          p_id: string
+        }
+        Returns: undefined
+      }
+      rpc_crm_lead_status_reorder: {
+        Args: {
+          p_space: string
+          p_ids: string[]
+          /** 画面が見ていた並び。今の並びと違えば 40001 */
+          p_prev_ids?: string[] | null
+        }
+        Returns: Tables['crm_lead_statuses']['Row'][]
+      }
+      rpc_crm_task_status_create: {
+        Args: {
+          p_space: string
+          p_api_name: string
+          p_label?: string | null
+          p_is_closed?: boolean | null
+          p_is_default?: boolean | null
+        }
+        Returns: Tables['crm_task_statuses']['Row']
+      }
+      rpc_crm_task_status_update: {
+        Args: {
+          p_id: string
+          p_api_name?: string | null
+          p_label?: string | null
+          p_is_default?: boolean | null
+          p_is_closed?: boolean | null
+        }
+        Returns: Tables['crm_task_statuses']['Row']
+      }
+      rpc_crm_task_status_delete: {
+        Args: {
+          p_id: string
+        }
+        Returns: undefined
+      }
+      rpc_crm_task_status_reorder: {
+        Args: {
+          p_space: string
+          p_ids: string[]
+          /** 画面が見ていた並び。今の並びと違えば 40001 */
+          p_prev_ids?: string[] | null
+        }
+        Returns: Tables['crm_task_statuses']['Row'][]
+      }
+      rpc_crm_custom_field_def_create: {
+        Args: {
+          p_space: string
+          p_sobject: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          p_api_name: string
+          p_label: string
+          p_data_type: string
+          p_picklist_values?: string[] | null
+        }
+        Returns: Tables['crm_custom_field_defs']['Row']
+      }
+      rpc_crm_custom_field_def_update: {
+        Args: {
+          p_id: string
+          p_label?: string | null
+          p_picklist_values?: string[] | null
+          p_sort_order?: number | null
+        }
+        Returns: Tables['crm_custom_field_defs']['Row']
+      }
+      rpc_crm_custom_field_def_delete: {
+        Args: {
+          p_id: string
+        }
+        Returns: undefined
+      }
+      crm_check_custom_fields: {
+        Args: {
+          p_space: string
+          p_object: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          p_set?: Json | null
+        }
+        /** 定義の型・選択肢に合わない値があれば 22023（custom_field_invalid: 項目名: 理由）。合えば何も返さない */
+        Returns: undefined
+      }
+      crm_update_record: {
+        Args: {
+          p_space: string
+          p_object: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          p_id: string
+          p_std?: Json | null
+          p_set?: Json | null
+          p_remove?: string[] | null
+        }
+        /** 標準の列（許可リストの列だけ）と独自の項目を 1 回で書く。更新後の行。行が無い・書けないときは null。独自の項目が外れたら 22023 で、列も書かない */
+        Returns: Json | null
+      }
+      rpc_crm_custom_field_def_reorder: {
+        Args: {
+          p_space: string
+          p_sobject: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          /** その種類の定義の id を、新しい順にすべて渡す（過不足があると 22023） */
+          p_ids: string[]
+        }
+        /** 並べ替えたあとの、その種類の定義（sort_order 順） */
+        Returns: Tables['crm_custom_field_defs']['Row'][]
+      }
+      crm_merge_custom_fields: {
+        Args: {
+          p_space: string
+          p_object: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          p_id: string
+          p_set?: Json | null
+          p_remove?: string[] | null
+        }
+        /** 更新後の行（その表の 1 行ぶん）。行が無い・書けない行（取引開始済みのリード）は null */
+        Returns: Json | null
       }
       rpc_crm_lead_convert: {
         Args: {
@@ -2267,6 +2505,7 @@ export type CrmOpportunityContactRole = Tables['crm_opportunity_contact_roles'][
 export type CrmOpportunityContactRoleInsert = Tables['crm_opportunity_contact_roles']['Insert']
 export type CrmOpportunityContactRoleUpdate = Tables['crm_opportunity_contact_roles']['Update']
 export type CrmTaskStatus = Tables['crm_task_statuses']['Row']
+export type CrmCustomFieldDef = Tables['crm_custom_field_defs']['Row']
 export type CrmActivity = Tables['crm_activities']['Row']
 export type CrmActivityInsert = Tables['crm_activities']['Insert']
 export type CrmActivityUpdate = Tables['crm_activities']['Update']

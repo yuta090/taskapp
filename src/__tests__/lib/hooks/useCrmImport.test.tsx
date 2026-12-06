@@ -71,6 +71,45 @@ describe('useCrmImport', () => {
     expect(invalidate).not.toHaveBeenCalled()
   })
 
+  it('確定が通信エラーで終わったら（保存されたか分からない）、成功時と同じく一覧を古くする', async () => {
+    const { invalidate, hook } = setup(() => ({ data: null, error: { message: 'Failed to fetch' } }))
+    await expect(
+      hook.result.current.run({ sobject: 'Task', rows: [{ subject: 'x' }], match: null, commit: true })
+    ).rejects.toThrow()
+    const keys = invalidate.mock.calls.map((c) => (c[0] as { queryKey: unknown }).queryKey)
+    expect(keys).toEqual([crmQueryKeys.activities(SPACE), crmQueryKeys.openActivities(SPACE)])
+  })
+
+  it('RPC が例外を投げた（通信が切れた）確定でも一覧を古くし、元の例外をそのまま投げる', async () => {
+    const boom = new TypeError('Failed to fetch')
+    const { invalidate, hook } = setup(() => {
+      throw boom
+    })
+    await expect(
+      hook.result.current.run({ sobject: 'Task', rows: [{ subject: 'x' }], match: null, commit: true })
+    ).rejects.toBe(boom)
+    const keys = invalidate.mock.calls.map((c) => (c[0] as { queryKey: unknown }).queryKey)
+    expect(keys).toEqual([crmQueryKeys.activities(SPACE), crmQueryKeys.openActivities(SPACE)])
+  })
+
+  it('RPC が例外を投げた予行は、一覧を古くしない', async () => {
+    const { invalidate, hook } = setup(() => {
+      throw new TypeError('Failed to fetch')
+    })
+    await expect(
+      hook.result.current.run({ sobject: 'Task', rows: [{ subject: 'x' }], match: null, commit: false })
+    ).rejects.toThrow('Failed to fetch')
+    expect(invalidate).not.toHaveBeenCalled()
+  })
+
+  it('予行が通信エラーで終わっても、一覧は古くしない（何も保存していない）', async () => {
+    const { invalidate, hook } = setup(() => ({ data: null, error: { message: 'Failed to fetch' } }))
+    await expect(
+      hook.result.current.run({ sobject: 'Task', rows: [{ subject: 'x' }], match: null, commit: false })
+    ).rejects.toThrow()
+    expect(invalidate).not.toHaveBeenCalled()
+  })
+
   it('RPC が例外を返したら、日本語の文で投げる', async () => {
     const { hook } = setup(() => ({ data: null, error: { code: '42501', message: 'not allowed' } }))
     await expect(

@@ -96,8 +96,8 @@ describe('活動のキャッシュを、DB の連鎖（cascade）に合わせる
       a({ id: '4', who_contact_id: 'c2', account_id: 'old' }),
     ]
     qc.setQueryData(crmQueryKeys.activities(SPACE), rows)
-    qc.setQueryData(crmQueryKeys.openActivities(SPACE), rows)
-    const open = () => qc.getQueryData<CrmActivity[]>(crmQueryKeys.openActivities(SPACE))
+    qc.setQueryData(crmQueryKeys.openActivities(SPACE), { rows, truncated: true })
+    const open = () => qc.getQueryData<{ rows: CrmActivity[]; truncated: boolean }>(crmQueryKeys.openActivities(SPACE))?.rows
 
     syncActivitiesAfterOpportunityDelete(qc, SPACE, 'o1')
     expect(open()?.map((r) => r.id)).toEqual(['2', '3', '4'])
@@ -107,6 +107,8 @@ describe('活動のキャッシュを、DB の連鎖（cascade）に合わせる
     expect(open()?.find((r) => r.id === '3')?.who_contact_id).toBeNull()
     syncActivitiesAfterAccountDelete(qc, SPACE, 'acc', [])
     expect(open()?.map((r) => r.id)).toEqual(['3', '4'])
+    // 切れたかどうかの印は、手元の直しでは変えない
+    expect(qc.getQueryData<{ truncated: boolean }>(crmQueryKeys.openActivities(SPACE))?.truncated).toBe(true)
   })
 
   it('キャッシュが無いときは何もしない（取りに行かない）', () => {

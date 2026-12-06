@@ -3,6 +3,7 @@
 import { useState } from 'react'
 import { X as XIcon } from '@phosphor-icons/react'
 import { LeadConvertPanel } from '@/components/crm/LeadConvertPanel'
+import { CustomFieldsSection, type CustomFieldsSectionData } from '@/components/crm/CustomFieldsSection'
 import { Field, INPUT_CLASS, LABEL_CLASS } from '@/components/crm/InspectorField'
 import type { AccountSearchRow } from '@/lib/crm/accountSearch'
 import { switchableLeadStatuses } from '@/lib/crm/leadFields'
@@ -40,6 +41,8 @@ interface LeadInspectorProps {
   onOpenContact: (contactId: string) => void
   /** 取引開始済みのリードから、作られた商談を開く */
   onOpenOpportunity: (opportunityId: string) => void
+  /** その他の項目（カスタム項目）の節。渡さなければ出さない */
+  customFieldsSection?: CustomFieldsSectionData
   back?: LeadBack
 }
 
@@ -83,6 +86,7 @@ export function LeadInspector({
   onOpenAccount,
   onOpenContact,
   onOpenOpportunity,
+  customFieldsSection,
   back,
 }: LeadInspectorProps) {
   const [confirmingDelete, setConfirmingDelete] = useState(false)
@@ -285,6 +289,8 @@ export function LeadInspector({
         </section>
 
         <section className="space-y-3">{text('description', '説明', { multiline: true })}</section>
+
+        {customFieldsSection && <CustomFieldsSection {...customFieldsSection} canEdit={editable} />}
 
         {canDelete && (
           <section aria-label="操作" className="pt-2 border-t border-gray-100 space-y-2">

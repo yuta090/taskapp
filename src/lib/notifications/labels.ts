@@ -81,6 +81,14 @@ export const NOTIFICATION_TYPE_META: Readonly<Record<string, NotificationTypeMet
     label: '期限リマインダー',
     description: '期限が近い・過ぎたタスクのお知らせ',
   },
+  crm_todo_reminder: {
+    label: 'ToDo のアラーム',
+    description: 'CRM の ToDo に付けたアラームの時刻が来た通知',
+  },
+  crm_todo_due: {
+    label: 'ToDo の期日',
+    description: 'CRM の ToDo の期日の当日のお知らせ',
+  },
   file_uploaded: {
     label: 'ファイル',
     description: 'タスクにファイルが追加された通知',

@@ -9,17 +9,23 @@ import { LeadInspector } from '@/components/crm/LeadInspector'
 import { OpportunityInspector } from '@/components/crm/OpportunityInspector'
 import { ActivityInspector, type ActivityRelated } from '@/components/crm/ActivityInspector'
 import type { ActivitySectionData } from '@/components/crm/ActivitySection'
+import { offerNextTodo } from '@/components/crm/offerNextTodo'
+import type { CustomFieldsSectionData } from '@/components/crm/CustomFieldsSection'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
 import { useCrmActivities } from '@/lib/hooks/useCrmActivities'
 import { useCrmTaskStatuses } from '@/lib/hooks/useCrmTaskStatuses'
 import { useCrmContacts } from '@/lib/hooks/useCrmContacts'
+import { useCrmCustomFieldDefs } from '@/lib/hooks/useCrmCustomFieldDefs'
+import { useCrmCustomFieldValue } from '@/lib/hooks/useCrmCustomFieldValue'
 import { useCrmOpportunityContactRoles } from '@/lib/hooks/useCrmOpportunityContactRoles'
 import { useCrmLeads } from '@/lib/hooks/useCrmLeads'
 import { useCrmLeadStatuses } from '@/lib/hooks/useCrmLeadStatuses'
 import { defaultEventRange } from '@/lib/crm/activityFields'
+import { NEXT_TODO_SUBJECT } from '@/lib/crm/nextTodo'
 import { convertErrorMessage } from '@/lib/crm/leadFields'
+import { sortCustomFieldDefs, type CustomFieldSobject } from '@/lib/crm/customFields'
 import { useCrmOpportunities } from '@/lib/hooks/useCrmOpportunities'
 import { useCrmOpportunityStages } from '@/lib/hooks/useCrmOpportunityStages'
 import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
@@ -136,7 +142,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
   const stageLabels = useMemo(() => new Map(stages.map((s) => [s.api_name, s.label])), [stages])
   // 活動のパネルを出すときは、未完了の一覧も読む（全件は作った新しい順 10,000 件までなので、古い未完了の ToDo を開けるように。
   // ToDo タブが読んでいれば同じキャッシュで、取り直さない）
-  const { activities, openActivities, createTodo, createEvent, updateActivity, deleteActivity } = useCrmActivities({
+  const { activities, openActivities, openPending, openLoadingError, openTruncated, createTodo, createEvent, updateActivity, deleteActivity } = useCrmActivities({
     spaceId,
     orgId,
     meId,
@@ -145,6 +151,9 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
   })
   const { statuses: taskStatuses, statusLabels: taskStatusLabels } = useCrmTaskStatuses({ spaceId, enabled: needActivities })
   const { owners } = useCrmOwners({ spaceId, orgId, meId })
+  // 「その他の項目」（カスタム項目）。Inspector を開いている間だけ定義を読む（一覧を開いただけでは読まない）
+  const { defs: customFieldDefs, isPending: customFieldDefsPending } = useCrmCustomFieldDefs({ spaceId, enabled: current !== null })
+  const saveCustomFieldValue = useCrmCustomFieldValue({ spaceId })
 
   const currentKey = keyOf(current)
   const backTarget = trail.length > 0 ? trail[trail.length - 1] : null
@@ -228,6 +237,25 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
       },
     })
 
+    // 「その他の項目」の節: 定義がまだ読めていない間は出さない（案内が一瞬出るのを避ける）
+    const customFieldsSectionFor = (
+      sobject: CustomFieldSobject,
+      rowId: string,
+      values: unknown
+    ): CustomFieldsSectionData | undefined =>
+      customFieldDefsPending
+        ? undefined
+        : {
+            defs: sortCustomFieldDefs(customFieldDefs.filter((d) => d.sobject === sobject)),
+            values,
+            canManage,
+            settingsHref: `/${orgId}/project/${spaceId}/settings`,
+            onSave: async (apiName, value) => {
+              const result = await saveCustomFieldValue(sobject, rowId, apiName, value)
+              return result.ok ? null : result.message
+            },
+          }
+
     if (current.kind === 'account') {
       const account = accounts.find((a) => a.id === current.id)
       if (!account) {
@@ -246,6 +274,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
           onOpenContact={(contactId) => go({ kind: 'contact', id: contactId })}
           opportunities={opportunities.filter((o) => o.account_id === id)}
           activitySection={activitySectionFor((a) => a.account_id === id, { what_account_id: id })}
+          customFieldsSection={customFieldsSectionFor('Account', id, account.custom_fields)}
           stageLabels={stageLabels}
           onOpenOpportunity={(opportunityId) => go({ kind: 'opportunity', id: opportunityId })}
           onCreateOpportunity={async (name) => {
@@ -350,6 +379,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
             onOpenContact: (contactId) => go({ kind: 'contact', id: contactId }),
           }}
           activitySection={activitySectionFor((a) => a.what_opportunity_id === id, { what_opportunity_id: id })}
+          customFieldsSection={customFieldsSectionFor('Opportunity', id, opportunity.custom_fields)}
           back={backProp}
           onOpenAccount={(accountId) => go({ kind: 'account', id: accountId })}
           onUpdate={async (patch: CrmOpportunityUpdate) => {
@@ -395,6 +425,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
           statuses={taskStatuses}
           owners={owners}
           related={related}
+          customFieldsSection={activity.sobject === 'Task' ? customFieldsSectionFor('Task', id, activity.custom_fields) : undefined}
           canEdit={canWrite}
           canDelete={canWrite}
           back={backProp}
@@ -404,7 +435,21 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
               await updateActivity(id, patch)
             } catch (err) {
               toast.error(errorText(err, '保存できませんでした'))
+              return
             }
+            // 未完了の ToDo を完了の状況にしたときだけ、次の ToDo を提案する（押すまでは作らない）
+            if (activity.sobject !== 'Task' || activity.is_closed || patch.status == null) return
+            if (!taskStatuses.find((s) => s.api_name === patch.status)?.is_closed) return
+            offerNextTodo({
+              completed: { ...activity, is_closed: true },
+              open: openActivities,
+              openReady: !openPending && !openLoadingError && !openTruncated,
+              onCreate: (relation) => {
+                createTodo({ subject: NEXT_TODO_SUBJECT, owner_id: meId, ...relation })
+                  .then((created) => go({ kind: 'activity', id: created.id }))
+                  .catch((err) => toast.error(errorText(err, 'ToDo を作れませんでした')))
+              },
+            })
           }}
           onDelete={async () => {
             try {
@@ -437,6 +482,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
           meId={meId}
           canEdit={canWrite}
           canDelete={canWrite && canManage}
+          customFieldsSection={customFieldsSectionFor('Lead', id, lead.custom_fields)}
           back={backProp}
           onOpenAccount={(accountId) => go({ kind: 'account', id: accountId })}
           onOpenContact={(contactId) => go({ kind: 'contact', id: contactId })}
@@ -486,6 +532,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
         owners={owners}
         canEdit={canWrite}
         activitySection={activitySectionFor((a) => a.who_contact_id === id, { who_contact_id: contact.id })}
+        customFieldsSection={customFieldsSectionFor('Contact', id, contact.custom_fields)}
         back={backProp}
         onOpenAccount={(accountId) => go({ kind: 'account', id: accountId })}
         onUpdate={async (patch: CrmContactUpdate) => {
@@ -524,11 +571,19 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     leadStatuses,
     activities,
     openActivities,
+    openPending,
+    openLoadingError,
+    openTruncated,
     taskStatuses,
     taskStatusLabels,
     stages,
     stageLabels,
     owners,
+    customFieldDefs,
+    customFieldDefsPending,
+    saveCustomFieldValue,
+    orgId,
+    spaceId,
     canWrite,
     canManage,
     meId,

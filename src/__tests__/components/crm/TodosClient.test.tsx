@@ -1,9 +1,12 @@
 import React from 'react'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, fireEvent, within } from '@testing-library/react'
+import { render, screen, fireEvent, within, waitFor } from '@testing-library/react'
 import { TodosClient } from '@/app/(internal)/[orgId]/project/[spaceId]/crm/todos/TodosClient'
 import { event, todo } from './activityFixtures'
 import type { CrmAccount, CrmActivity, CrmContact, CrmOpportunity, CrmTaskStatus } from '@/types/database'
+import { parseCsv } from '@/lib/crm/csv'
+import { NEXT_TODO_SUBJECT } from '@/lib/crm/nextTodo'
+import { toast } from 'sonner'
 
 /**
  * ToDo タブ（期日で 期限切れ / 今日 / 今後 / 期日なし に分けた一覧 + Inspector）。
@@ -61,9 +64,11 @@ vi.mock('@/lib/hooks/useCrmOpportunityContactRoles', () => ({
 }))
 vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({ useCrmOpportunityStages: (...a: unknown[]) => mockStages(...a) }))
 // リード（Inspector がリードのパネルを出すときだけ使う。この画面の対象ではないので空で足りる）
+// 手元のキャッシュにあるリード（書き出しの Who.Email に使う）
+let cachedLeads: Array<{ id: string; email: string | null }> = []
 vi.mock('@/lib/hooks/useCrmLeads', () => ({
   useCrmLeads: () => ({
-    leads: [],
+    leads: cachedLeads,
     convertedLeads: [],
     isPending: false,
     isLoadingError: false,
@@ -75,6 +80,11 @@ vi.mock('@/lib/hooks/useCrmLeads', () => ({
     convertLead: vi.fn(),
   }),
 }))
+vi.mock('@/lib/hooks/useCrmCustomFieldDefs', () => ({
+  useCrmCustomFieldDefs: () => ({ defs: [], defsOf: () => [], isPending: false, isLoadingError: false, error: null }),
+  useCrmCustomFieldDefsLoader: () => async () => [],
+}))
+vi.mock('@/lib/hooks/useCrmCustomFieldValue', () => ({ useCrmCustomFieldValue: () => vi.fn() }))
 vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({
   useCrmLeadStatuses: () => ({
     statuses: [],
@@ -89,7 +99,7 @@ vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({
 vi.mock('@/lib/hooks/useSpaceMembers', () => ({ useSpaceMembers: (...a: unknown[]) => mockMembers(...a) }))
 vi.mock('@/components/layout/AppShell', () => ({ useInspector: () => ({ setInspector }) }))
 vi.mock('next/navigation', () => ({ useSearchParams: () => searchParamsRef.current }))
-vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
+vi.mock('sonner', () => ({ toast: Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn() }) }))
 // jsdom には高さが無く、仮想化すると 1 行も描かれない。ここでは全行を描く
 vi.mock('@tanstack/react-virtual', () => ({
   useVirtualizer: ({ count }: { count: number }) => ({
@@ -112,13 +122,13 @@ const OPPS = [{ id: 'p1', name: '基幹刷新', account_id: 'a1', stage_name: 'q
 
 // 今日は日本の 2026-12-04
 const ACTIVITIES: CrmActivity[] = [
-  todo({ id: 'over', subject: '期限切れの件', activity_date: '2026-12-01', owner_id: ME, what_opportunity_id: 'p1', who_contact_id: 'c1' }),
-  todo({ id: 'today', subject: '今日の件', activity_date: '2026-12-04', owner_id: ME, what_opportunity_id: null, what_account_id: 'a1', who_contact_id: null }),
-  todo({ id: 'later', subject: '来週の件', activity_date: '2026-12-10', owner_id: ME, status: 'in_progress' }),
-  todo({ id: 'none', subject: '期日なしの件', activity_date: null, owner_id: ME }),
-  todo({ id: 'other', subject: '山田さんの件', activity_date: '2026-12-02', owner_id: 'u-yamada' }),
-  todo({ id: 'done', subject: '終わった件', activity_date: '2026-11-30', owner_id: ME, is_closed: true, status: 'completed', completed_at: '2026-12-02T01:00:00Z' }),
-  todo({ id: 'old-done', subject: '昔に終わった件', owner_id: ME, is_closed: true, status: 'completed', completed_at: '2026-09-01T01:00:00Z' }),
+  todo({ id: 'over', subject: '期限切れの件', activity_date: '2026-12-01', owner_id: ME, what_opportunity_id: 'p1', account_id: null, who_contact_id: 'c1' }),
+  todo({ id: 'today', subject: '今日の件', activity_date: '2026-12-04', owner_id: ME, what_opportunity_id: null, what_account_id: 'a1', account_id: 'a1', who_contact_id: null }),
+  todo({ id: 'later', subject: '来週の件', activity_date: '2026-12-10', owner_id: ME, status: 'in_progress', account_id: null }),
+  todo({ id: 'none', subject: '期日なしの件', activity_date: null, owner_id: ME, account_id: null }),
+  todo({ id: 'other', subject: '山田さんの件', activity_date: '2026-12-02', owner_id: 'u-yamada', account_id: null }),
+  todo({ id: 'done', subject: '終わった件', activity_date: '2026-11-30', owner_id: ME, is_closed: true, status: 'completed', completed_at: '2026-12-02T01:00:00Z', account_id: null }),
+  todo({ id: 'old-done', subject: '昔に終わった件', owner_id: ME, is_closed: true, status: 'completed', completed_at: '2026-09-01T01:00:00Z', account_id: null }),
 ]
 
 function setup(
@@ -193,6 +203,7 @@ const headings = () => screen.getAllByRole('heading', { level: 2 }).map((h) => h
 
 beforeEach(() => {
   vi.clearAllMocks()
+  cachedLeads = []
   vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-04T03:00:00Z') })
   searchParamsRef.current = new URLSearchParams()
   updateActivity.mockResolvedValue(undefined)
@@ -333,6 +344,85 @@ describe('TodosClient — 完了（ワンクリック）', () => {
   })
 })
 
+describe('TodosClient — 完了のあとの「次の ToDo を作る」', () => {
+  const nextAction = () => {
+    const call = vi.mocked(toast).mock.calls.find(([, opts]) => (opts as { action?: unknown } | undefined)?.action)
+    return (call?.[1] as { action: { label: string; onClick: () => void } } | undefined)?.action
+  }
+
+  it('同じ関連先に未完了の ToDo が他に無ければ、完了のあとに出す。押すと関連先を引き継いで作り、Inspector を開く', async () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '「今日の件」を完了にする' }))
+    await waitFor(() => expect(nextAction()).toBeDefined())
+    expect(nextAction()!.label).toBe('次の ToDo を作る')
+    nextAction()!.onClick()
+    await waitFor(() =>
+      expect(createTodo).toHaveBeenCalledWith({ subject: NEXT_TODO_SUBJECT, owner_id: ME, what_account_id: 'a1' })
+    )
+    await waitFor(() => expect(setInspector).toHaveBeenCalled())
+  })
+
+  it('商談と責任者も引き継ぐ', async () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '「期限切れの件」を完了にする' }))
+    await waitFor(() => expect(nextAction()).toBeDefined())
+    nextAction()!.onClick()
+    await waitFor(() =>
+      expect(createTodo).toHaveBeenCalledWith({
+        subject: NEXT_TODO_SUBJECT,
+        owner_id: ME,
+        what_opportunity_id: 'p1',
+        who_contact_id: 'c1',
+      })
+    )
+  })
+
+  it('同じ商談に未完了の ToDo が他にあれば出さない', async () => {
+    const twin = todo({ id: 'twin', subject: '同じ商談の別件', owner_id: 'u-yamada', what_opportunity_id: 'p1', account_id: null })
+    setup({ activities: [...ACTIVITIES, twin] })
+    fireEvent.click(screen.getByRole('button', { name: '「期限切れの件」を完了にする' }))
+    await waitFor(() => expect(updateActivity).toHaveBeenCalled())
+    expect(nextAction()).toBeUndefined()
+  })
+
+  it('完了の一覧から未完了に戻したときは出さない', async () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '完了（30日）' }))
+    fireEvent.click(screen.getByRole('button', { name: '「終わった件」を未完了に戻す' }))
+    await waitFor(() => expect(updateActivity).toHaveBeenCalled())
+    expect(nextAction()).toBeUndefined()
+  })
+
+  it('完了にできなかったときは出さない', async () => {
+    updateActivity.mockRejectedValueOnce(new Error('失敗'))
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '「今日の件」を完了にする' }))
+    await waitFor(() => expect(toast.error).toHaveBeenCalled())
+    expect(nextAction()).toBeUndefined()
+  })
+
+  it('未完了の一覧が打ち切られているときは、判定できないので出さない', async () => {
+    setup({ openTruncated: true })
+    fireEvent.click(screen.getByRole('button', { name: '「今日の件」を完了にする' }))
+    await waitFor(() => expect(updateActivity).toHaveBeenCalled())
+    expect(nextAction()).toBeUndefined()
+  })
+
+  it('未完了の一覧がまだ読み込み中のときは、判定できないので出さない', async () => {
+    setup({ openPending: true, pending: false })
+    fireEvent.click(screen.getByRole('button', { name: '「今日の件」を完了にする' }))
+    await waitFor(() => expect(updateActivity).toHaveBeenCalled())
+    expect(nextAction()).toBeUndefined()
+  })
+
+  it('未完了の一覧の取得に失敗しているときは、判定できないので出さない', async () => {
+    setup({ openLoadingError: true })
+    fireEvent.click(screen.getByRole('button', { name: '「今日の件」を完了にする' }))
+    await waitFor(() => expect(updateActivity).toHaveBeenCalled())
+    expect(nextAction()).toBeUndefined()
+  })
+})
+
 describe('TodosClient — 作成（上の 1 行）', () => {
   it('件名を打って Enter で作る。担当は自分。入力欄は空に戻り、Inspector が開く', async () => {
     setup()
@@ -389,5 +479,82 @@ describe('TodosClient — Inspector', () => {
     const last = setInspector.mock.calls[setInspector.mock.calls.length - 1][0]
     render(<>{last}</>)
     expect(screen.getByLabelText('件名')).toHaveValue('来週の件')
+  })
+})
+
+// 一覧の「CSV で書き出す」: 保存は差し替えて、書き出した中身を見る
+const mockDownload = vi.fn()
+vi.mock('@/lib/crm/download', () => ({ downloadTextFile: (...a: unknown[]) => mockDownload(...a) }))
+
+async function exportedCsv() {
+  await waitFor(() => expect(mockDownload).toHaveBeenCalled())
+  const [fileName, text] = mockDownload.mock.calls[0] as [string, string]
+  const [headers, ...rows] = parseCsv(text)
+  return { fileName, headers, rows, cell: (row: number, header: string) => rows[row][headers.indexOf(header)] }
+}
+
+describe('TodosClient — CSV で書き出す', () => {
+  it('見ている行（自分の未完了）の全件を書き出す。関連先・責任者は uuid と名前（メール）の両方', async () => {
+    setup()
+    const button = screen.getByRole('button', { name: 'CSV で書き出す' })
+    const shown = rowIds().length
+    expect(button).toHaveAttribute('title', expect.stringContaining(`${shown} 件`))
+    fireEvent.click(button)
+    const { fileName, headers, rows, cell } = await exportedCsv()
+    expect(fileName).toMatch(/^crm-task-\d{8}-\d{4}\.csv$/)
+    expect(rows).toHaveLength(shown)
+
+    const today = rows.findIndex((_, i) => cell(i, 'Id') === 'today')
+    expect(cell(today, 'WhatId')).toBe('a1')
+    expect(cell(today, 'Account.Name')).toBe('株式会社アルファ')
+
+    expect(cell(today, 'What.Type')).toBe('Account')
+
+    // 商談に付いた ToDo は、WhatId に商談の uuid・What.Type=Opportunity・Opportunity.Name に名前
+    const over = rows.findIndex((_, i) => cell(i, 'Id') === 'over')
+    expect(cell(over, 'WhatId')).toBe('p1')
+    expect(cell(over, 'What.Type')).toBe('Opportunity')
+    expect(cell(over, 'Opportunity.Name')).toBe('基幹刷新')
+    expect(cell(over, 'WhoId')).toBe('c1')
+    expect(cell(over, 'Who.Type')).toBe('Contact')
+    expect(headers.indexOf('WhoId')).toBeLessThan(headers.indexOf('Who.Email'))
+  })
+
+  it('相手がリードの ToDo は、WhoId にリードの uuid・Who.Type=Lead・Who.Email に手元にあるリードのメール', async () => {
+    cachedLeads = [{ id: 'l1', email: 'lead@example.com' }]
+    setup({ activities: [todo({ id: 'lead-todo', subject: 'リードへ連絡', owner_id: ME, who_lead_id: 'l1', who_contact_id: null })] })
+    fireEvent.click(screen.getByRole('button', { name: 'CSV で書き出す' }))
+    const { rows, cell } = await exportedCsv()
+    expect(cell(0, 'WhoId')).toBe('l1')
+    expect(cell(0, 'Who.Type')).toBe('Lead')
+    expect(cell(0, 'Who.Email')).toBe('lead@example.com')
+    expect(rows).toHaveLength(1)
+  })
+
+  it('リードが手元に無ければ Who.Email は空（uuid・種類の列は出る。ここでは読みに行かない）', async () => {
+    cachedLeads = []
+    setup({ activities: [todo({ id: 'lead-todo', subject: 'リードへ連絡', owner_id: ME, who_lead_id: 'l1', who_contact_id: null })] })
+    fireEvent.click(screen.getByRole('button', { name: 'CSV で書き出す' }))
+    const { cell } = await exportedCsv()
+    expect(cell(0, 'WhoId')).toBe('l1')
+    expect(cell(0, 'Who.Email')).toBe('')
+  })
+
+  it('「完了」の見方では、完了した ToDo だけを書き出す', async () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '完了（30日）' }))
+    fireEvent.click(screen.getByRole('button', { name: 'CSV で書き出す' }))
+    const { rows, cell } = await exportedCsv()
+    expect(rows.map((_, i) => cell(i, 'Id'))).toEqual(['done'])
+  })
+
+  it('0 件のときは押せない', () => {
+    setup({ activities: [], openActivities: [] })
+    expect(screen.getByRole('button', { name: 'CSV で書き出す' })).toBeDisabled()
+  })
+
+  it('見るだけの人でも押せる', () => {
+    setup({ canWrite: false })
+    expect(screen.getByRole('button', { name: 'CSV で書き出す' })).toBeEnabled()
   })
 })

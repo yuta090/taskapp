@@ -33,6 +33,8 @@ if [ "${#targets[@]}" -ne 1 ]; then echo "target migration not found or ambiguou
 TARGET="${targets[0]}"
 # 本体（crm_opportunities_sync_stage）を差し替えた後続の migration。本体を流し直したら、これも流し直す
 FIXES=("$MIG"/*_crm_opp_explicit_probability.sql)
+# さらに後続の PR13（選択肢の設定）。商談のトリガー関数を definer に差し替えるので、流し直したら最後にこれも流し直す（最終の定義で確かめる）
+PICKS=("$MIG"/*_crm_picklist_settings.sql)
 
 pg_isready -h "$HOST" -p "$PORT" -q || { echo "Postgres が $HOST:$PORT で起動していません"; exit 1; }
 
@@ -66,6 +68,7 @@ if [ "$RED" != "1" ]; then
   echo "== target migration again (idempotent, one transaction): $(basename "$TARGET") =="
   apply_tx "$TARGET"
   for f in "${FIXES[@]}"; do [ -f "$f" ] && apply_tx "$f"; done
+  for f in "${PICKS[@]}"; do [ -f "$f" ] && apply_tx "$f"; done
 fi
 
 echo "== seed =="
@@ -78,8 +81,10 @@ set +e
 ASSERT_TARGET="$TARGET"
 ASSERT_FIX="${FIXES[0]:-/dev/null}"
 [ -f "$ASSERT_FIX" ] || ASSERT_FIX="/dev/null"
-if [ "$RED" = "1" ]; then ASSERT_TARGET="/dev/null"; ASSERT_FIX="/dev/null"; fi
-PGOPTIONS='--client-min-messages=notice' psql "$conn" -v ON_ERROR_STOP=1 -v target_migration="$ASSERT_TARGET" -v fix_migration="$ASSERT_FIX" -f "$TST/crm_opportunities_assert.sql" > "$OUT" 2>&1
+ASSERT_PICK="${PICKS[0]:-/dev/null}"
+[ -f "$ASSERT_PICK" ] || ASSERT_PICK="/dev/null"
+if [ "$RED" = "1" ]; then ASSERT_TARGET="/dev/null"; ASSERT_FIX="/dev/null"; ASSERT_PICK="/dev/null"; fi
+PGOPTIONS='--client-min-messages=notice' psql "$conn" -v ON_ERROR_STOP=1 -v target_migration="$ASSERT_TARGET" -v fix_migration="$ASSERT_FIX" -v picklist_migration="$ASSERT_PICK" -f "$TST/crm_opportunities_assert.sql" > "$OUT" 2>&1
 rc=$?
 set -e
 if [ "$rc" -ne 0 ] || grep -q "ERROR" "$OUT"; then

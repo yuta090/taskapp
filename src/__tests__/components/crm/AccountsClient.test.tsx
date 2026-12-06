@@ -4,6 +4,7 @@ import { render, screen, fireEvent, within, waitFor, act } from '@testing-librar
 import { toast } from 'sonner'
 import { AccountsClient } from '@/app/(internal)/[orgId]/project/[spaceId]/crm/accounts/AccountsClient'
 import type { CrmAccount } from '@/types/database'
+import { parseCsv } from '@/lib/crm/csv'
 
 /**
  * 取引先タブ（一覧 + Inspector）。
@@ -126,6 +127,11 @@ vi.mock('@/lib/hooks/useCrmLeads', () => ({
     convertLead: vi.fn(),
   }),
 }))
+vi.mock('@/lib/hooks/useCrmCustomFieldDefs', () => ({
+  useCrmCustomFieldDefs: () => ({ defs: [], defsOf: () => [], isPending: false, isLoadingError: false, error: null }),
+  useCrmCustomFieldDefsLoader: () => async () => [],
+}))
+vi.mock('@/lib/hooks/useCrmCustomFieldValue', () => ({ useCrmCustomFieldValue: () => vi.fn() }))
 vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({
   useCrmLeadStatuses: () => ({
     statuses: [],
@@ -597,5 +603,50 @@ describe('AccountsClient — 上限を超えた space のサーバー検索', ()
     // 手元の a2 は「ベータ商事」
     expect(screen.getByText('ベータ商事')).toBeInTheDocument()
     expect(screen.queryByText('古い名前のベータ')).toBeNull()
+  })
+})
+
+// 一覧の「CSV で書き出す」: 保存は差し替えて、書き出した中身を見る
+const mockDownload = vi.fn()
+vi.mock('@/lib/crm/download', () => ({ downloadTextFile: (...a: unknown[]) => mockDownload(...a) }))
+
+async function exportedCsv() {
+  await waitFor(() => expect(mockDownload).toHaveBeenCalled())
+  const [fileName, text] = mockDownload.mock.calls[0] as [string, string]
+  const [headers, ...rows] = parseCsv(text)
+  return { fileName, headers, rows, cell: (row: number, header: string) => rows[row][headers.indexOf(header)] }
+}
+
+describe('AccountsClient — CSV で書き出す', () => {
+  it('いま出ている行（アーカイブを除いた 2 件）を、件数つきのボタンから書き出す。親取引先の名前も入る', async () => {
+    setup({ accounts: [...ACCOUNTS, acc({ id: 'a4', name: '子会社', parent_id: 'a1' })] })
+    const button = screen.getByRole('button', { name: 'CSV で書き出す' })
+    expect(button).toHaveAttribute('title', expect.stringContaining('3 件'))
+    fireEvent.click(button)
+    const { fileName, headers, rows, cell } = await exportedCsv()
+    expect(fileName).toMatch(/^crm-account-\d{8}-\d{4}\.csv$/)
+    expect(rows.map((_, i) => cell(i, 'Name')).sort()).toEqual(['子会社', '株式会社アルファ', 'ベータ商事'].sort())
+    const child = rows.findIndex((_, i) => cell(i, 'Name') === '子会社')
+    expect(cell(child, 'ParentId')).toBe('a1')
+    expect(cell(child, 'Parent.Name')).toBe('株式会社アルファ')
+    expect(headers.indexOf('ParentId')).toBeLessThan(headers.indexOf('Parent.Name'))
+  })
+
+  it('検索で絞った行だけを書き出す', async () => {
+    setup()
+    fireEvent.change(screen.getByRole('searchbox', { name: '取引先を絞り込む' }), { target: { value: 'ベータ' } })
+    fireEvent.click(screen.getByRole('button', { name: 'CSV で書き出す' }))
+    const { rows, cell } = await exportedCsv()
+    expect(rows.map((_, i) => cell(i, 'Name'))).toEqual(['ベータ商事'])
+  })
+
+  it('0 件のときは押せない', () => {
+    setup({ accounts: [] })
+    expect(screen.getByRole('button', { name: 'CSV で書き出す' })).toBeDisabled()
+  })
+
+  it('見るだけの人でも押せる', () => {
+    setup({ canWrite: false })
+    expect(screen.getByRole('button', { name: 'CSV で書き出す' })).toBeEnabled()
   })
 })

@@ -19,6 +19,7 @@ import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
 import { useCrmServerSearch } from '@/lib/hooks/useCrmServerSearch'
 import { useDebouncedValue } from '@/lib/hooks/useDebouncedValue'
 import { ServerSearchStatus } from '@/components/crm/ServerSearchStatus'
+import { CsvExportButton } from '@/components/crm/CsvExportButton'
 import { CRM_SEARCH_DEBOUNCE_MS, isServerSearchQuery, matchingAccountIds, overlayLocalRows } from '@/lib/crm/serverSearch'
 import type { OwnerFilter } from '@/lib/crm/accountSearch'
 import {
@@ -372,6 +373,9 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
 
       <div className="flex items-center gap-4 px-4 py-1.5 border-b border-gray-100 text-xs text-gray-500">
         <span className="tabular-nums">{`${visible.length} 件 / 合計 ${formatAmountYen(totalAmount) || '¥0'}`}</span>
+        <div className="ml-auto">
+          <CsvExportButton spaceId={spaceId} sobject="Opportunity" rows={visible} getLookups={() => ({ accountNameById })} />
+        </div>
       </div>
 
       {useServerSearch && (

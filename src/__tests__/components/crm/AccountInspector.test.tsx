@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, within } from '@testing-library/react'
 import { AccountInspector } from '@/components/crm/AccountInspector'
 import { todo } from './activityFixtures'
+import type { CustomFieldsSectionData } from '@/components/crm/CustomFieldsSection'
 import type { CrmAccount, CrmContact, CrmOpportunity } from '@/types/database'
 
 /**
@@ -493,5 +494,23 @@ describe('AccountInspector — 活動の節', () => {
     setup({ activitySection: activitySection(), canEdit: false })
     expect(screen.getByRole('region', { name: '活動' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '活動を記録' })).toBeNull()
+  })
+})
+
+const customFieldsSection = (): CustomFieldsSectionData => ({
+  defs: [{ id: 'd1', api_name: 'Rank__c', label: 'ランク', data_type: 'text', picklist_values: [], sort_order: 1 }],
+  values: { Rank__c: 'A' },
+  canManage: false,
+  settingsHref: '/o1/project/s1/settings',
+  onSave: vi.fn().mockResolvedValue(null),
+})
+
+describe('AccountInspector — その他の項目', () => {
+  it('渡すと、カスタム項目を入力欄で出す。渡さなければ出さない', () => {
+    const { unmount } = setup({ customFieldsSection: customFieldsSection() })
+    expect(screen.getByLabelText('ランク')).toHaveValue('A')
+    unmount()
+    setup()
+    expect(screen.queryByRole('region', { name: 'その他の項目' })).toBeNull()
   })
 })

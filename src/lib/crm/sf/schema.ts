@@ -5,7 +5,8 @@
  * スマホアプリからも共有されうる `src/lib` に置くので、React・Next.js・ブラウザに依存しない。
  *
  * - column は DB の取り込み（rpc_crm_import）が受ける行の鍵。参照は `*_ref`（uuid・sf_id・名前・メールのどれでも引ける）
- * - Task の WhatId / WhoId は、先頭の文字で何を指すかが変わるので、fromSf.ts が分けて送る（column は仮の `what_ref` / `who_ref`）
+ * - Task の WhatId / WhoId は、What.Type / Who.Type の列か、先頭の文字で何を指すかが変わるので、fromSf.ts が分けて送る
+ *   （column は仮の `what_ref` / `who_ref`。`what_type` / `who_type` は送らない印だけの仮の名前）
  * - 日本語ラベルは、右の Inspector の表示名に合わせる
  * - 読み取り専用（DB が決める値・SF が決める値）は readOnly に持ち、取り込まない
  */
@@ -206,8 +207,10 @@ const TASK: SfObjectSchema = {
     f('WhatId', 'what_ref', '関連先（Id）', 'ref'),
     f('Account.Name', 'what_account_ref', '関連先の取引先名', 'ref'),
     f('Opportunity.Name', 'what_opportunity_ref', '関連先の商談名', 'ref'),
+    f('What.Type', 'what_type', '関連先の種類（Account / Opportunity）'),
     f('WhoId', 'who_ref', '責任者・リード（Id）', 'ref'),
-    f('Who.Email', 'who_contact_ref', '責任者のメール', 'ref'),
+    f('Who.Type', 'who_type', '相手の種類（Contact / Lead）'),
+    f('Who.Email', 'who_contact_ref', '責任者・リードのメール', 'ref'),
     f('Contact.Email', 'who_contact_ref', '責任者のメール（Contact）', 'ref'),
     f('Description', 'description', '説明'),
     f('TaskSubtype', 'task_subtype', '種類'),
@@ -261,6 +264,9 @@ export const OPPORTUNITY_CONTACT_ROLE_SCHEMA: SfRelatedObjectSchema = {
   readOnly: COMMON_READ_ONLY.filter((x) => x.sf !== 'LastActivityDate'),
 }
 
+/** CSV の書き出しで sf_id を出す列の見出し。カスタム項目の `SfId__c` と重ならないよう、末尾に __c を付けない専用名 */
+export const TASKAPP_SF_ID_HEADER = 'TaskAppSfId'
+
 export function isSfObjectName(value: unknown): value is SfObjectName {
   return typeof value === 'string' && (SF_OBJECT_NAMES as readonly string[]).includes(value)
 }
@@ -273,10 +279,19 @@ export function findFieldBySfName(sobject: SfObjectName, name: string): SfField 
   return SF_SCHEMAS[sobject].fields.find((x) => norm(x.sf) === key)
 }
 
-/** 日本語ラベル（前後の空白は無視）から項目を引く */
+/** 以前の日本語ラベル（ラベルを変えても、前の見出しの CSV が自動で割り当たるように残す。ラベルを変えたらここへ足す） */
+const LEGACY_LABELS: Partial<Record<SfObjectName, Record<string, string>>> = {
+  Task: { 責任者のメール: 'Who.Email' },
+}
+
+/** 日本語ラベル（前後の空白は無視。以前のラベルも）から項目を引く */
 export function findFieldByLabel(sobject: SfObjectName, label: string): SfField | undefined {
   const key = label.trim()
-  return SF_SCHEMAS[sobject].fields.find((x) => x.label === key)
+  const fields = SF_SCHEMAS[sobject].fields
+  const found = fields.find((x) => x.label === key)
+  if (found) return found
+  const legacy = LEGACY_LABELS[sobject]?.[key]
+  return legacy ? fields.find((x) => x.sf === legacy) : undefined
 }
 
 /** 読み取り専用の項目を SF 名・日本語ラベルから引く（取り込まない一覧） */

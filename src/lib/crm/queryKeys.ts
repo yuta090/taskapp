@@ -19,20 +19,35 @@ export const OPPORTUNITIES_KEY_VERSION = 'v1'
 /** 商談の責任者の一覧の形が変わったら上げる */
 export const OPPORTUNITY_CONTACT_ROLES_KEY_VERSION = 'v1'
 
-/** 商談のフェーズの一覧の形が変わったら上げる */
-export const OPPORTUNITY_STAGES_KEY_VERSION = 'v1'
+/**
+ * 商談のフェーズの一覧の形が変わったら上げる。
+ * v2: 同じ順位の行を order by sort_order, api_name で読むようにした（v1 は api_name を見ずに入れた、DB と違う並びが残りうる）
+ */
+export const OPPORTUNITY_STAGES_KEY_VERSION = 'v2'
 
 /** 活動（ToDo）の一覧の形が変わったら上げる */
 export const ACTIVITIES_KEY_VERSION = 'v1'
 
-/** ToDo の状況の一覧の形が変わったら上げる */
-export const TASK_STATUSES_KEY_VERSION = 'v1'
+/**
+ * 未完了の ToDo の一覧の形が変わったら上げる。
+ * v2: 配列から { rows, truncated } に変えた（保存済みの古い配列を新しい形として読まないため）
+ */
+export const OPEN_ACTIVITIES_KEY_VERSION = 'v2'
+
+/** ToDo の状況の一覧の形が変わったら上げる（v2 の理由は OPPORTUNITY_STAGES_KEY_VERSION と同じ） */
+export const TASK_STATUSES_KEY_VERSION = 'v2'
 
 /** リードの一覧の形が変わったら上げる */
 export const LEADS_KEY_VERSION = 'v1'
 
-/** リード状況の一覧の形が変わったら上げる */
-export const LEAD_STATUSES_KEY_VERSION = 'v1'
+/** リード状況の一覧の形が変わったら上げる（v2 の理由は OPPORTUNITY_STAGES_KEY_VERSION と同じ） */
+export const LEAD_STATUSES_KEY_VERSION = 'v2'
+
+/** カスタム項目の定義の一覧の形が変わったら上げる */
+export const CUSTOM_FIELD_DEFS_KEY_VERSION = 'v1'
+
+/** 選択肢の設定画面だけが読み書きする一覧の形が変わったら上げる */
+export const PICKLIST_SETTINGS_KEY_VERSION = 'v1'
 
 /** 上限を超えた space のサーバー検索の結果の形が変わったら上げる */
 export const SEARCH_KEY_VERSION = 'v1'
@@ -62,17 +77,25 @@ export const crmQueryKeys = {
   /**
    * space の未完了の ToDo だけ（Task・is_closed=false。抜け漏れの判定と ToDo タブの「未完了」用）。
    * 全件（作った新しい順 10,000 件）に入らない古い未完了の ToDo が落ちないよう、別に読む。
-   * 形は activities と同じなので ACTIVITIES_KEY_VERSION を共有する
+   * 形は { rows, truncated }（activities と違う）ので OPEN_ACTIVITIES_KEY_VERSION を使う
    */
-  openActivities: (spaceId: string) => ['crm', 'activities-open', spaceId, ACTIVITIES_KEY_VERSION] as const,
+  openActivities: (spaceId: string) => ['crm', 'activities-open', spaceId, OPEN_ACTIVITIES_KEY_VERSION] as const,
   /** space の ToDo の状況（全件。数は 5 前後なのでページ分けしない） */
   taskStatuses: (spaceId: string) => ['crm', 'task-statuses', spaceId, TASK_STATUSES_KEY_VERSION] as const,
+  /** space のカスタム項目の定義（全種類・全件。数は種類ごとに 100 個まで） */
+  customFieldDefs: (spaceId: string) => ['crm', 'custom-field-defs', spaceId, CUSTOM_FIELD_DEFS_KEY_VERSION] as const,
   /** space のリード（すべて）のキーの先頭。未変換と取引開始済みの両方をまとめて無効にするときに使う */
   leadsAll: (spaceId: string) => ['crm', 'leads', spaceId] as const,
   /** space の未変換のリード（全件）。一覧の既定。Inspector もここから引く */
   leads: (spaceId: string) => ['crm', 'leads', spaceId, 'open', LEADS_KEY_VERSION] as const,
   /** space の取引開始済みのリード。「取引開始済みも」を付けたときだけ読む */
   convertedLeads: (spaceId: string) => ['crm', 'leads', spaceId, 'converted', LEADS_KEY_VERSION] as const,
+  /**
+   * 選択肢の設定画面だけが使う一覧（kind = stage / lead_status / task_status。全件・無効なものも含む）。
+   * 並び・名前・既定などの楽観更新はここにだけ入れる。ほかの画面が読む opportunityStages / leadStatuses / taskStatuses は、
+   * 保存が通ったあとに取り直すだけで、設定画面は書き換えない（保存が断られる前の値で、商談などを作らないため）
+   */
+  picklistSettings: (kind: string, spaceId: string) => ['crm', 'picklist-settings', kind, spaceId, PICKLIST_SETTINGS_KEY_VERSION] as const,
   /** space のリード状況（全件。数は 4 前後なのでページ分けしない） */
   leadStatuses: (spaceId: string) => ['crm', 'lead-statuses', spaceId, LEAD_STATUSES_KEY_VERSION] as const,
   /**
@@ -82,6 +105,10 @@ export const crmQueryKeys = {
    */
   search: (kind: string, spaceId: string, query: string, scope = '') =>
     ['crm', 'search', kind, spaceId, SEARCH_KEY_VERSION, scope, query] as const,
+  /** 種類（accounts / contacts / leads / opportunities）・space のサーバー検索の結果すべて（検索語・条件を問わず）。API 名を変えたときなど、まとめて古くする */
+  searchOf: (kind: string, spaceId: string) => ['crm', 'search', kind, spaceId] as const,
+  /** 横断検索のキーの先頭（その space の横断検索すべて。名前を変えたあとの取り直し用） */
+  globalSearchAll: (spaceId: string) => ['crm', 'search', spaceId] as const,
   /**
    * 横断検索（rpc_crm_search。取引先・責任者・リード・商談を 1 回で探す）の結果。query は前後の空白を除いた検索語。
    * 先頭の 'search' のあとが spaceId なので、上の search（kind が続く）とは重ならない
@@ -103,6 +130,25 @@ export function crmImportInvalidateKeys(spaceId: string, sobject: SfObjectName):
       return [crmQueryKeys.opportunities(spaceId)]
     case 'Lead':
       return [crmQueryKeys.leadsAll(spaceId)]
+    case 'Task':
+      return [crmQueryKeys.activities(spaceId), crmQueryKeys.openActivities(spaceId)]
+  }
+}
+
+/**
+ * カスタム項目の値を書いたとき、手元の行を書き換える一覧のキー（種類ごと）。
+ * 取引開始済みのリードは書けない（DB が弾く）ので、リードは未変換の一覧だけ。
+ */
+export function crmCustomFieldListKeys(spaceId: string, sobject: SfObjectName): ReadonlyArray<readonly unknown[]> {
+  switch (sobject) {
+    case 'Account':
+      return [crmQueryKeys.accounts(spaceId)]
+    case 'Contact':
+      return [crmQueryKeys.contacts(spaceId)]
+    case 'Opportunity':
+      return [crmQueryKeys.opportunities(spaceId)]
+    case 'Lead':
+      return [crmQueryKeys.leads(spaceId)]
     case 'Task':
       return [crmQueryKeys.activities(spaceId), crmQueryKeys.openActivities(spaceId)]
   }

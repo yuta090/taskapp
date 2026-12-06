@@ -31,6 +31,8 @@ targets=("$MIG"/*_crm_leads.sql)
 shopt -u nullglob
 if [ "${#targets[@]}" -ne 1 ]; then echo "target migration not found or ambiguous: ${targets[*]:-none}"; exit 1; fi
 TARGET="${targets[0]}"
+# 後続の PR13（選択肢の設定）。リードのトリガー関数・変換の本体を差し替えるので、流し直したら最後にこれも流し直す（最終の定義で確かめる）
+PICKS=("$MIG"/*_crm_picklist_settings.sql)
 
 pg_isready -h "$HOST" -p "$PORT" -q || { echo "Postgres が $HOST:$PORT で起動していません"; exit 1; }
 
@@ -63,6 +65,7 @@ echo "   applied $n migrations"
 if [ "$RED" != "1" ]; then
   echo "== target migration again (idempotent, one transaction): $(basename "$TARGET") =="
   apply_tx "$TARGET"
+  for f in "${PICKS[@]}"; do [ -f "$f" ] && apply_tx "$f"; done
 fi
 
 echo "== seed =="
@@ -73,8 +76,10 @@ OUT="$WORK/checks.out"
 set +e
 # assert 側が後追い投入の確認で本 migration をもう 1 回流す（\i）。RED のときは何も流さない
 ASSERT_TARGET="$TARGET"
-if [ "$RED" = "1" ]; then ASSERT_TARGET="/dev/null"; fi
-PGOPTIONS='--client-min-messages=notice' psql "$conn" -v ON_ERROR_STOP=1 -v target_migration="$ASSERT_TARGET" -f "$TST/crm_leads_assert.sql" > "$OUT" 2>&1
+ASSERT_PICK="${PICKS[0]:-/dev/null}"
+[ -f "$ASSERT_PICK" ] || ASSERT_PICK="/dev/null"
+if [ "$RED" = "1" ]; then ASSERT_TARGET="/dev/null"; ASSERT_PICK="/dev/null"; fi
+PGOPTIONS='--client-min-messages=notice' psql "$conn" -v ON_ERROR_STOP=1 -v target_migration="$ASSERT_TARGET" -v picklist_migration="$ASSERT_PICK" -f "$TST/crm_leads_assert.sql" > "$OUT" 2>&1
 rc=$?
 set -e
 if [ "$rc" -ne 0 ] || grep -q "ERROR" "$OUT"; then

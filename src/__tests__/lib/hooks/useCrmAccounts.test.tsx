@@ -454,16 +454,14 @@ describe('useCrmAccounts — 取引先を消したとき、その責任者も手
       { id: 't-acc', what_opportunity_id: null, what_account_id: 'a', who_contact_id: null, account_id: 'a' },
     ]
     qc.setQueryData(crmQueryKeys.activities(SPACE), todos)
-    qc.setQueryData(crmQueryKeys.openActivities(SPACE), todos)
+    qc.setQueryData(crmQueryKeys.openActivities(SPACE), { rows: todos, truncated: false })
     const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
     await waitFor(() => expect(result.current.accounts).toHaveLength(1))
 
     await act(async () => { await result.current.deleteAccount('a') })
 
-    for (const key of [crmQueryKeys.activities(SPACE), crmQueryKeys.openActivities(SPACE)]) {
-      expect(qc.getQueryData<Array<{ id: string; who_contact_id: string | null }>>(key)).toEqual([
-        expect.objectContaining({ id: 't-free', who_contact_id: null }),
-      ])
-    }
+    const expected = [expect.objectContaining({ id: 't-free', who_contact_id: null })]
+    expect(qc.getQueryData(crmQueryKeys.activities(SPACE))).toEqual(expected)
+    expect(qc.getQueryData<{ rows: unknown[] }>(crmQueryKeys.openActivities(SPACE))?.rows).toEqual(expected)
   })
 })

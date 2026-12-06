@@ -14,6 +14,7 @@ import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
 import { useCrmServerSearch } from '@/lib/hooks/useCrmServerSearch'
 import { useDebouncedValue } from '@/lib/hooks/useDebouncedValue'
 import { ServerSearchStatus } from '@/components/crm/ServerSearchStatus'
+import { CsvExportButton } from '@/components/crm/CsvExportButton'
 import { CRM_SEARCH_DEBOUNCE_MS, isServerSearchQuery, overlayLocalRows } from '@/lib/crm/serverSearch'
 import { filterAccounts, findSimilarAccounts, type OwnerFilter } from '@/lib/crm/accountSearch'
 import { formatMonthDayJst } from '@/lib/crm/time'
@@ -207,15 +208,23 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
 
       <div className="flex items-center gap-4 px-4 py-1.5 border-b border-gray-100 text-xs text-gray-500">
         <span className="tabular-nums">{visible.length} 件</span>
-        <label className="ml-auto flex items-center gap-1.5 cursor-pointer select-none">
-          <input
-            type="checkbox"
-            checked={showArchived}
-            onChange={(e) => setShowArchived(e.target.checked)}
-            className="h-3.5 w-3.5 rounded border-gray-300 accent-indigo-600"
+        <div className="ml-auto flex items-center gap-4">
+          <CsvExportButton
+            spaceId={spaceId}
+            sobject="Account"
+            rows={visible}
+            getLookups={() => ({ accountNameById: new Map(accounts.map((a) => [a.id, a.name])) })}
           />
-          アーカイブも表示
-        </label>
+          <label className="flex items-center gap-1.5 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={showArchived}
+              onChange={(e) => setShowArchived(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-gray-300 accent-indigo-600"
+            />
+            アーカイブも表示
+          </label>
+        </div>
       </div>
 
       {useServerSearch && (

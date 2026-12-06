@@ -17,9 +17,10 @@ export declare function crmDescribe(input: z.infer<typeof crmDescribeSchema>): P
         fields: {
             name: string;
             label: string;
-            type: import("../lib/crmSf.js").CrmFieldType;
+            type: string;
             readOnly: boolean;
             filterable: boolean;
+            custom: boolean;
         }[];
     }[];
     operators: ("=" | "<" | ">" | "!=" | "<=" | ">=" | "LIKE")[];
@@ -54,25 +55,25 @@ export declare const crmQuerySchema: z.ZodObject<{
     object: string;
     spaceId: string;
     limit?: number | undefined;
+    order?: string | undefined;
     fields?: string[] | undefined;
     conditions?: {
         field: string;
         value: string | number | boolean | null;
         operator: string;
     }[] | undefined;
-    order?: string | undefined;
     cursor?: string | undefined;
 }, {
     object: string;
     spaceId: string;
     limit?: number | undefined;
+    order?: string | undefined;
     fields?: string[] | undefined;
     conditions?: {
         field: string;
         value: string | number | boolean | null;
         operator: string;
     }[] | undefined;
-    order?: string | undefined;
     cursor?: string | undefined;
 }>;
 export interface CrmQueryResult {
@@ -224,25 +225,25 @@ export declare const crmTools: ({
         object: string;
         spaceId: string;
         limit?: number | undefined;
+        order?: string | undefined;
         fields?: string[] | undefined;
         conditions?: {
             field: string;
             value: string | number | boolean | null;
             operator: string;
         }[] | undefined;
-        order?: string | undefined;
         cursor?: string | undefined;
     }, {
         object: string;
         spaceId: string;
         limit?: number | undefined;
+        order?: string | undefined;
         fields?: string[] | undefined;
         conditions?: {
             field: string;
             value: string | number | boolean | null;
             operator: string;
         }[] | undefined;
-        order?: string | undefined;
         cursor?: string | undefined;
     }>;
     handler: typeof crmQuery;
