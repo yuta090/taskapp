@@ -66,7 +66,7 @@ describe('toCsv の形式', () => {
     expect(rows).toHaveLength(0)
   })
 
-  it('列は Id → 書ける項目 → 名前の列 → SfId__c → カスタム項目の順。取り込めない読み取り専用の項目は出さない。uuid の列は名前の列より左', () => {
+  it('列は Id → 書ける項目 → 名前の列 → TaskAppSfId → カスタム項目の順。取り込めない読み取り専用の項目は出さない。uuid の列は名前の列より左', () => {
     const [headers] = parseCsv(
       toCsv('Contact', [{ id: CON1, last_name: '山田', account_id: ACC1, sf_id: '003xx', custom_fields: { Rank__c: 'A' } }])
     )
@@ -75,7 +75,7 @@ describe('toCsv の形式', () => {
     expect(headers).not.toContain('CreatedDate')
     expect(headers).not.toContain('LastModifiedDate')
     expect(headers.indexOf('AccountId')).toBeLessThan(headers.indexOf('Account.Name'))
-    expect(headers.slice(-2)).toEqual(['SfId__c', 'Rank__c'])
+    expect(headers.slice(-2)).toEqual(['TaskAppSfId', 'Rank__c'])
   })
 
   it('日付は YYYY-MM-DD、日時は ISO の UTC、真偽は true / false', () => {
@@ -150,7 +150,7 @@ describe('CSV インジェクション対策', () => {
 })
 
 describe('往復（書き出し → 取り込み側の変換）', () => {
-  it('Account: id・親取引先の uuid・担当・日時・数値・カスタム項目・SfId__c が戻る。親の名前の列も出る', () => {
+  it('Account: id・親取引先の uuid・担当・日時・数値・カスタム項目・sf_id が戻る。親の名前の列も出る', () => {
     const rows = [
       {
         id: ACC1,
@@ -343,13 +343,53 @@ describe('往復（書き出し → 取り込み側の変換）', () => {
   })
 })
 
+describe('sf_id の列（TaskAppSfId）とカスタム項目の SfId__c', () => {
+  const SF = '001xx0000000001'
+
+  it('(a) sf_id とカスタムの SfId__c の両方を持つ行: sf_id は TaskAppSfId の列、SfId__c はカスタム列で、どちらも往復で残る', () => {
+    const { headers, cells, imported } = roundTrip('Account', [
+      { id: ACC1, name: 'A社', sf_id: SF, custom_fields: { SfId__c: 'custom-value', Rank__c: 'A' } },
+    ])
+    expect(headers.filter((h) => h === 'TaskAppSfId')).toHaveLength(1)
+    expect(headers.filter((h) => h === 'SfId__c')).toHaveLength(1)
+    expect(cells[0][headers.indexOf('TaskAppSfId')]).toBe(SF)
+    expect(cells[0][headers.indexOf('SfId__c')]).toBe('custom-value')
+    expect(imported[0]).toEqual({ id: ACC1, name: 'A社', sf_id: SF, custom_fields: { SfId__c: 'custom-value', Rank__c: 'A' } })
+  })
+
+  it('(b) カスタムの SfId__c だけの行（sf_id なし）: TaskAppSfId の列は空で、SfId__c はカスタム値のまま戻り、sf_id にならない', () => {
+    const { headers, cells, imported } = roundTrip('Account', [{ id: ACC1, name: 'A社', sf_id: null, custom_fields: { SfId__c: 'custom-value' } }])
+    expect(cells[0][headers.indexOf('TaskAppSfId')]).toBe('')
+    expect(cells[0][headers.indexOf('SfId__c')]).toBe('custom-value')
+    expect(imported[0]).toEqual({ id: ACC1, name: 'A社', custom_fields: { SfId__c: 'custom-value' } })
+    expect(imported[0]).not.toHaveProperty('sf_id')
+  })
+
+  it('(c) Id・Name・SfId__c を持つ外部の CSV: SfId__c はカスタム値で、Id は uuid の id のまま（sf_id にならない）', () => {
+    const headers = ['Id', 'Name', 'SfId__c']
+    const imported = convertRows('Account', headers, [[ACC1, 'A社', 'external-value']], autoMapHeaders('Account', headers))
+    expect(imported[0]).toEqual({ id: ACC1, name: 'A社', custom_fields: { SfId__c: 'external-value' } })
+  })
+
+  it('別のプロジェクトから移すときも TaskAppSfId は残り（sf_id）、Id だけ外れる。SfId__c はカスタム値のまま', () => {
+    const text = toCsv('Account', [{ id: ACC1, name: 'A社', sf_id: SF, custom_fields: { SfId__c: 'custom-value' } }])
+    const [headers, ...cells] = parseCsv(text)
+    const targets = skipUuidColumns(headers, autoMapHeaders('Account', headers))
+    expect(convertRows('Account', headers, cells, targets)[0]).toEqual({
+      name: 'A社',
+      sf_id: SF,
+      custom_fields: { SfId__c: 'custom-value' },
+    })
+  })
+})
+
 describe('カスタム項目の列', () => {
   it('定義のある項目は、行に値が無くても列を出し（定義の並び）、定義の無い __c の鍵は後ろに足す', () => {
     const defs = [def('B__c', 'text', 2), def('A__c', 'text', 1)]
     const [headers, row] = parseCsv(
       toCsv('Account', [{ id: ACC1, name: 'A', custom_fields: { Z__c: 'z', B__c: 'b', note: 'x' } }], { defs })
     )
-    expect(headers.slice(-4)).toEqual(['SfId__c', 'A__c', 'B__c', 'Z__c'])
+    expect(headers.slice(-4)).toEqual(['TaskAppSfId', 'A__c', 'B__c', 'Z__c'])
     expect(row[headers.indexOf('A__c')]).toBe('')
     expect(row[headers.indexOf('B__c')]).toBe('b')
     expect(row[headers.indexOf('Z__c')]).toBe('z')

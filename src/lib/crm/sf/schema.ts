@@ -264,6 +264,9 @@ export const OPPORTUNITY_CONTACT_ROLE_SCHEMA: SfRelatedObjectSchema = {
   readOnly: COMMON_READ_ONLY.filter((x) => x.sf !== 'LastActivityDate'),
 }
 
+/** CSV の書き出しで sf_id を出す列の見出し。カスタム項目の `SfId__c` と重ならないよう、末尾に __c を付けない専用名 */
+export const TASKAPP_SF_ID_HEADER = 'TaskAppSfId'
+
 export function isSfObjectName(value: unknown): value is SfObjectName {
   return typeof value === 'string' && (SF_OBJECT_NAMES as readonly string[]).includes(value)
 }

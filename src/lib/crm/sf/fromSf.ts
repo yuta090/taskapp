@@ -18,7 +18,14 @@
 import { validateCustomFieldValue, type CustomFieldDefShape } from '@/lib/crm/customFields'
 import { unescapeCsvInjection } from '@/lib/crm/sf/csvInjection'
 import { plainNumberText } from '@/lib/crm/sf/numberText'
-import { findFieldByLabel, findFieldBySfName, findReadOnlyByName, type SfField, type SfObjectName } from '@/lib/crm/sf/schema'
+import {
+  findFieldByLabel,
+  findFieldBySfName,
+  findReadOnlyByName,
+  TASKAPP_SF_ID_HEADER,
+  type SfField,
+  type SfObjectName,
+} from '@/lib/crm/sf/schema'
 
 /** 列ごとの取り込み先 */
 export type MappingTarget =
@@ -210,7 +217,7 @@ const UUID_COLUMN_HEADERS = new Set(['id', 'parentid', 'accountid', 'whatid', 'w
 /**
  * 「別のプロジェクトから移す」: Id と uuid の参照列（ParentId / AccountId / WhatId / WhoId / ContactId / OpportunityId）を「取り込まない」にする。
  * uuid は元の space の行を指すので、移した先では使えない。名前の列（Parent.Name など）で結ばれ、行は新規になる。
- * SfId__c（Id の項目に対応づけた列）は見出しで判定するので残る。もとの配列は書き換えない。
+ * TaskAppSfId（書き出しの sf_id の列。Id の項目に対応づけた列）は見出しで判定するので残る。もとの配列は書き換えない。
  * オフに戻すときは autoMapHeaders をやり直す。
  */
 export function skipUuidColumns(headers: readonly string[], targets: readonly MappingTarget[]): MappingTarget[] {
@@ -223,6 +230,8 @@ export function skipUuidColumns(headers: readonly string[], targets: readonly Ma
 export function autoMapHeader(sobject: SfObjectName, header: string): MappingTarget {
   const h = cleanHeader(header)
   if (h === '') return SKIP_TARGET
+  // 書き出しの sf_id の列。SF の Id なら sf_id として戻る（`SfId__c` は、これまでどおりカスタム項目）
+  if (h.toLowerCase() === TASKAPP_SF_ID_HEADER.toLowerCase()) return fieldTarget('Id')
   const field = findFieldBySfName(sobject, h) ?? findFieldByLabel(sobject, h)
   if (field) return fieldTarget(field.sf)
   if (findReadOnlyByName(sobject, h)) return SKIP_TARGET
@@ -231,10 +240,7 @@ export function autoMapHeader(sobject: SfObjectName, header: string): MappingTar
 }
 
 export function autoMapHeaders(sobject: SfObjectName, headers: readonly string[]): MappingTarget[] {
-  // 書き出しの sf_id の列（SfId__c）は、同じ CSV に Id 列もある（TaskApp の書き出しの形）ときだけ Id の項目に対応づける
-  // （SF の Id なら sf_id として戻る）。Id 列が無い外部の CSV の SfId__c は、これまでどおりカスタム項目
-  const hasIdColumn = headers.some((h) => cleanHeader(h).toLowerCase() === 'id')
-  return headers.map((h) => (hasIdColumn && cleanHeader(h).toLowerCase() === 'sfid__c' ? fieldTarget('Id') : autoMapHeader(sobject, h)))
+  return headers.map((h) => autoMapHeader(sobject, h))
 }
 
 /**

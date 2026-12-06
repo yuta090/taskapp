@@ -5,7 +5,8 @@
  * スマホアプリからも共有されうる `src/lib` に置くので、React・Next.js・ブラウザに依存しない
  * （ファイルとして保存する処理は download.ts）。
  *
- * - 列: Id → schema.ts の書ける項目 → 参照先の名前の列 → SfId__c → カスタム項目。
+ * - 列: Id → schema.ts の書ける項目 → 参照先の名前の列 → TaskAppSfId → カスタム項目。
+ *   sf_id の列は `TaskAppSfId`（カスタム項目の `SfId__c` とは別の列。行の custom_fields に `SfId__c` があればカスタム列として出す）
  *   読み取り専用の項目（CreatedDate・IsClosed など）は、取り込めないので出さない
  *   値の形は toSf.ts と同じ（日付 YYYY-MM-DD・日時は ISO の UTC・真偽は true / false）
  * - 参照は uuid の列（ParentId / AccountId / WhatId / WhoId）と、名前の列（Parent.Name / Account.Name / Opportunity.Name / Who.Email）の
@@ -25,7 +26,7 @@ import { sortCustomFieldDefs } from '@/lib/crm/customFields'
 import { escapeCsvInjection } from '@/lib/crm/sf/csvInjection'
 import { IMPORT_MAX_ROWS } from '@/lib/crm/sf/importResult'
 import { plainNumberText } from '@/lib/crm/sf/numberText'
-import type { SfObjectName } from '@/lib/crm/sf/schema'
+import { TASKAPP_SF_ID_HEADER, type SfObjectName } from '@/lib/crm/sf/schema'
 import { sfColumnSpecs, toSfRecord } from '@/lib/crm/sf/toSf'
 
 /** 参照先の名前を引く表（無ければ名前の列は空） */
@@ -187,7 +188,7 @@ export function toCsv(sobject: SfObjectName, rows: readonly object[], options: T
   const specs = sfColumnSpecs(sobject).filter((s) => !s.readOnly)
   const nameColumns = NAME_COLUMNS[sobject]
 
-  const headers: string[] = [...specs.map((s) => s.sf), ...nameColumns.map((c) => c.header), 'SfId__c']
+  const headers: string[] = [...specs.map((s) => s.sf), ...nameColumns.map((c) => c.header), TASKAPP_SF_ID_HEADER]
   const taken = new Set(headers.map((h) => h.toLowerCase()))
 
   // カスタム項目の列: 定義の並び → 定義に無い __c の鍵（行に出てきた順）。標準の列と同じ名前の鍵は足さない
@@ -220,7 +221,7 @@ export function toCsv(sobject: SfObjectName, rows: readonly object[], options: T
       cells.push(cellText(record[spec.sf]))
     }
     for (const column of nameColumns) cells.push(cellText(column.get(row, lookups)))
-    cells.push(cellText(record.SfId__c))
+    cells.push(cellText(typeof row.sf_id === 'string' && row.sf_id !== '' ? row.sf_id : undefined))
     const bag = perRowCustom[index]
     for (const header of customHeaders) cells.push(cellText(bag.get(header.toLowerCase())))
     lines.push(cells.join(','))

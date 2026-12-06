@@ -668,37 +668,35 @@ describe('全角の記号・先頭の改行の取り込み側', () => {
   })
 })
 
-describe('SfId__c（書き出しの sf_id の列）', () => {
-  it('同じ CSV に Id 列もある（TaskApp の書き出しの形）ときだけ、Id の項目に対応づけ、SF の Id なら sf_id として戻る', () => {
-    expect(autoMapHeaders('Account', ['Id', 'SfId__c'])).toEqual([fieldTarget('Id'), fieldTarget('Id')])
-    expect(autoMapHeaders('Account', ['Name', 'sfid__C', 'id'])).toEqual([fieldTarget('Name'), fieldTarget('Id'), fieldTarget('Id')])
-    expect(convertAuto('Account', ['Id', 'SfId__c'], [UUID, '001xx0000000001'])).toEqual({ id: UUID, sf_id: '001xx0000000001' })
+describe('TaskAppSfId（書き出しの sf_id の列）と SfId__c', () => {
+  it('TaskAppSfId は Id の項目に対応づけ（大文字小文字は無視）、SF の Id なら sf_id として戻る', () => {
+    expect(autoMapHeaders('Account', ['Id', 'TaskAppSfId'])).toEqual([fieldTarget('Id'), fieldTarget('Id')])
+    expect(autoMapHeaders('Account', ['Name', 'taskappsfid'])).toEqual([fieldTarget('Name'), fieldTarget('Id')])
+    expect(convertAuto('Account', ['Id', 'TaskAppSfId'], [UUID, '001xx0000000001'])).toEqual({ id: UUID, sf_id: '001xx0000000001' })
     // Id の列が「取り込まない」でも sf_id だけは戻る（別のプロジェクトから移す）
-    expect(convertRow('Account', ['Id', 'SfId__c'], [UUID, '001xx'], [SKIP_TARGET, fieldTarget('Id')])).toEqual({ sf_id: '001xx' })
+    expect(convertRow('Account', ['Id', 'TaskAppSfId'], [UUID, '001xx'], [SKIP_TARGET, fieldTarget('Id')])).toEqual({ sf_id: '001xx' })
   })
 
-  it('Id 列が無い CSV の SfId__c は、これまでどおりカスタム項目（sf_id として照合に使わない）', () => {
-    expect(autoMapHeaders('Account', ['Name', 'SfId__c'])).toEqual([fieldTarget('Name'), CUSTOM_TARGET])
+  it('SfId__c は Id 列の有無にかかわらず、これまでどおり常にカスタム項目（sf_id として照合に使わない）', () => {
     expect(autoMapHeader('Account', 'SfId__c')).toEqual(CUSTOM_TARGET)
-    const row = convertAuto('Account', ['Name', 'SfId__c'], ['A社', '001xx0000000001'])
+    expect(autoMapHeaders('Account', ['Name', 'SfId__c'])).toEqual([fieldTarget('Name'), CUSTOM_TARGET])
+    expect(autoMapHeaders('Account', ['Id', 'SfId__c'])).toEqual([fieldTarget('Id'), CUSTOM_TARGET])
+    const row = convertAuto('Account', ['Id', 'Name', 'SfId__c'], [UUID, 'A社', 'x'])
+    expect(row).toEqual({ id: UUID, name: 'A社', custom_fields: { SfId__c: 'x' } })
     expect(row).not.toHaveProperty('sf_id')
-    expect(row).not.toHaveProperty('id')
   })
 
-  it('移すモードで Id 列を外したあとも SfId__c は Id のまま。オフに戻した（自動の対応をやり直した）ときも同じ判定', () => {
-    const headers = ['Id', 'Name', 'SfId__c']
+  it('移すモードで Id 列を外しても TaskAppSfId は Id のまま、SfId__c はカスタム項目のまま。オフに戻した（自動の対応をやり直した）ときも同じ', () => {
+    const headers = ['Id', 'Name', 'TaskAppSfId', 'SfId__c']
     const auto = autoMapHeaders('Account', headers)
-    expect(skipUuidColumns(headers, auto)).toEqual([SKIP_TARGET, fieldTarget('Name'), fieldTarget('Id')])
-    expect(autoMapHeaders('Account', headers)).toEqual([fieldTarget('Id'), fieldTarget('Name'), fieldTarget('Id')])
-    // Id 列が無ければ、移すモードでもカスタム項目のまま
-    const noId = ['Name', 'SfId__c']
-    expect(skipUuidColumns(noId, autoMapHeaders('Account', noId))).toEqual([fieldTarget('Name'), CUSTOM_TARGET])
+    expect(skipUuidColumns(headers, auto)).toEqual([SKIP_TARGET, fieldTarget('Name'), fieldTarget('Id'), CUSTOM_TARGET])
+    expect(autoMapHeaders('Account', headers)).toEqual([fieldTarget('Id'), fieldTarget('Name'), fieldTarget('Id'), CUSTOM_TARGET])
   })
 })
 
 describe('skipUuidColumns（別のプロジェクトから移す）', () => {
-  it('Id と、uuid の参照列（ParentId / AccountId / WhatId / WhoId）を「取り込まない」にする。名前の列・SfId__c・OwnerId は残す', () => {
-    const headers = ['Id', 'Name', 'ParentId', 'Parent.Name', 'SfId__c', 'OwnerId', 'Memo__c']
+  it('Id と、uuid の参照列（ParentId / AccountId / WhatId / WhoId）を「取り込まない」にする。名前の列・TaskAppSfId・OwnerId は残す', () => {
+    const headers = ['Id', 'Name', 'ParentId', 'Parent.Name', 'TaskAppSfId', 'OwnerId', 'Memo__c']
     const targets = autoMapHeaders('Account', headers)
     expect(skipUuidColumns(headers, targets)).toEqual([
       SKIP_TARGET,

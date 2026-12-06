@@ -149,7 +149,7 @@ describe('列の対応', () => {
 
 describe('別のプロジェクトから移す', () => {
   const MOVE = '別のプロジェクトから移す'
-  const FILE = 'Id,Name,ParentId,Parent.Name,OwnerId,SfId__c\n0015g00000AbCdEAAV,子会社,0015g00000AbCdEAAW,親会社,0015g00000AbCdEAAX,\n'
+  const FILE = 'Id,Name,ParentId,Parent.Name,OwnerId,TaskAppSfId\n0015g00000AbCdEAAV,子会社,0015g00000AbCdEAAW,親会社,0015g00000AbCdEAAX,\n'
 
   it('初めはオフで、Id と uuid の列も自動で対応する', async () => {
     setup()
@@ -159,7 +159,7 @@ describe('別のプロジェクトから移す', () => {
     expect(screen.getByLabelText('「ParentId」の取り込み先')).toHaveValue('field:ParentId')
   })
 
-  it('オンにすると Id と uuid の参照列を「取り込まない」にする。名前の列・OwnerId・SfId__c は残す', async () => {
+  it('オンにすると Id と uuid の参照列を「取り込まない」にする。名前の列・OwnerId・TaskAppSfId は残す', async () => {
     setup()
     await choose(csvFile(FILE))
     fireEvent.click(screen.getByLabelText(MOVE))
@@ -167,23 +167,23 @@ describe('別のプロジェクトから移す', () => {
     expect(screen.getByLabelText('「ParentId」の取り込み先')).toHaveValue('skip')
     expect(screen.getByLabelText('「Parent.Name」の取り込み先')).toHaveValue('field:Parent.Name')
     expect(screen.getByLabelText('「OwnerId」の取り込み先')).toHaveValue('field:OwnerId')
-    expect(screen.getByLabelText('「SfId__c」の取り込み先')).toHaveValue('field:Id')
+    expect(screen.getByLabelText('「TaskAppSfId」の取り込み先')).toHaveValue('field:Id')
   })
 
-  it('説明に、同じ SfId__c の行は更新すると書く（行は新規に作る、とは書かない）', async () => {
+  it('説明に、同じ TaskAppSfId の行は更新すると書く（行は新規に作る、とは書かない）', async () => {
     setup()
     await choose(csvFile(FILE))
-    expect(screen.queryByText(/同じ SfId__c/)).toBeNull()
+    expect(screen.queryByText(/同じ TaskAppSfId/)).toBeNull()
     fireEvent.click(screen.getByLabelText(MOVE))
-    expect(screen.getByText(/同じ SfId__c の行があれば、その行を更新し/)).toBeInTheDocument()
+    expect(screen.getByText(/同じ TaskAppSfId の行があれば、その行を更新し/)).toBeInTheDocument()
     expect(screen.queryByText(/行は新規に作ります/)).toBeNull()
   })
 
-  it('説明に、移す取り込みは 1 回だけ・SfId__c が空の行は毎回新しく作られると書く', async () => {
+  it('説明に、移す取り込みは 1 回だけ・TaskAppSfId が空の行は毎回新しく作られると書く', async () => {
     setup()
     await choose(csvFile(FILE))
     fireEvent.click(screen.getByLabelText(MOVE))
-    expect(screen.getByText(/SfId__c が空の行（TaskApp で作った行）は、取り込むたびに新しく作られます/)).toBeInTheDocument()
+    expect(screen.getByText(/TaskAppSfId が空の行（TaskApp で作った行）は、取り込むたびに新しく作られます/)).toBeInTheDocument()
     expect(screen.getByText(/移す取り込みは 1 回だけ/)).toBeInTheDocument()
     expect(screen.getByText(/移行先の行を消してから/)).toBeInTheDocument()
   })
