@@ -1,0 +1,345 @@
+import React from 'react'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { ImportClient } from '@/app/(internal)/[orgId]/project/[spaceId]/crm/import/ImportClient'
+
+/**
+ * CSV の取り込み画面。対象 → ファイル → 列の対応 → 照合 → 予行 → 取り込む。
+ * 失敗が 1 行でもあれば「取り込む」は出さない。編集のチェックが無い人には何も出さない。
+ */
+
+const mockMine = vi.fn()
+const mockRun = vi.fn()
+let searchParams = new URLSearchParams()
+
+vi.mock('@/lib/hooks/useCrmAccess', () => ({
+  useCrmAccessMine: (...a: unknown[]) => mockMine(...a),
+  selectMyAccess: (rows: Array<{ space_id: string; can_write: boolean }>, spaceId: string) => {
+    const r = rows.find((x) => x.space_id === spaceId)
+    return { canRead: !!r, canWrite: !!r?.can_write }
+  },
+}))
+vi.mock('@/lib/hooks/useCrmImport', () => ({ useCrmImport: () => ({ run: (...a: unknown[]) => mockRun(...a) }) }))
+vi.mock('next/navigation', () => ({ useSearchParams: () => searchParams }))
+
+const ORG = 'o1'
+const SPACE = 's1'
+
+function setup() {
+  return render(<ImportClient orgId={ORG} spaceId={SPACE} />)
+}
+
+function csvFile(text: string | Uint8Array, name = 'import.csv') {
+  const part = typeof text === 'string' ? new TextEncoder().encode(text) : text
+  return new File([part as BlobPart], name, { type: 'text/csv' })
+}
+
+async function choose(file: File) {
+  fireEvent.change(screen.getByLabelText('CSV ファイルを選ぶ'), { target: { files: [file] } })
+  await screen.findByTestId('crm-import-mapping')
+}
+
+const okPreview = { inserted: 2, updated: 0, errors: [], committed: false }
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  searchParams = new URLSearchParams()
+  mockMine.mockReturnValue({ rows: [{ space_id: SPACE, can_write: true }], isPending: false, isLoadingError: false })
+  mockRun.mockResolvedValue(okPreview)
+})
+
+describe('権限', () => {
+  it('編集のチェックが無い人には「編集の権限がありません」だけを出す', () => {
+    mockMine.mockReturnValue({ rows: [{ space_id: SPACE, can_write: false }], isPending: false, isLoadingError: false })
+    setup()
+    expect(screen.getByText('編集の権限がありません')).toBeInTheDocument()
+    expect(screen.queryByLabelText('CSV ファイルを選ぶ')).toBeNull()
+  })
+
+  it('チェックの確認中は、権限が無いとは出さない', () => {
+    mockMine.mockReturnValue({ rows: [], isPending: true, isLoadingError: false })
+    setup()
+    expect(screen.queryByText('編集の権限がありません')).toBeNull()
+  })
+})
+
+describe('対象', () => {
+  it('既定は取引先。?object= で初期値を変えられる', () => {
+    setup()
+    expect(screen.getByRole('button', { name: '取引先' })).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('?object=Task なら ToDo', () => {
+    searchParams = new URLSearchParams('object=Task')
+    setup()
+    expect(screen.getByRole('button', { name: 'ToDo' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: '取引先' })).toHaveAttribute('aria-pressed', 'false')
+  })
+
+  it('知らない ?object= は取引先', () => {
+    searchParams = new URLSearchParams('object=Event')
+    setup()
+    expect(screen.getByRole('button', { name: '取引先' })).toHaveAttribute('aria-pressed', 'true')
+  })
+})
+
+describe('列の対応', () => {
+  it('見出し・先頭行の値・取り込み先を並べ、見出しから自動で判定する', async () => {
+    setup()
+    await choose(csvFile('Id,Name,Phone,Region__c,Foo\n0015g00000AbCdEAAV,株式会社A,03-1111-2222,関東,x\n'))
+    const table = within(screen.getByTestId('crm-import-mapping'))
+    expect(table.getByText('株式会社A')).toBeInTheDocument()
+    expect(table.getByText('03-1111-2222')).toBeInTheDocument()
+    expect(table.getByLabelText('「Id」の取り込み先')).toHaveValue('field:Id')
+    expect(table.getByLabelText('「Name」の取り込み先')).toHaveValue('field:Name')
+    expect(table.getByLabelText('「Phone」の取り込み先')).toHaveValue('field:Phone')
+    expect(table.getByLabelText('「Region__c」の取り込み先')).toHaveValue('custom')
+    expect(table.getByLabelText('「Foo」の取り込み先')).toHaveValue('skip')
+  })
+
+  it('日本語の見出しも自動で判定する', async () => {
+    setup()
+    await choose(csvFile('取引先名,電話\n株式会社A,03\n'))
+    expect(screen.getByLabelText('「取引先名」の取り込み先')).toHaveValue('field:Name')
+    expect(screen.getByLabelText('「電話」の取り込み先')).toHaveValue('field:Phone')
+  })
+
+  it('取り込み先を選び直せる', async () => {
+    setup()
+    await choose(csvFile('会社,TEL\nA,03\n'))
+    fireEvent.change(screen.getByLabelText('「会社」の取り込み先'), { target: { value: 'field:Name' } })
+    fireEvent.change(screen.getByLabelText('「TEL」の取り込み先'), { target: { value: 'field:Phone' } })
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    await waitFor(() => expect(mockRun).toHaveBeenCalled())
+    expect(mockRun.mock.calls[0][0].rows).toEqual([{ name: 'A', phone: '03' }])
+  })
+
+  it('対象を変えると、同じファイルの見出しを新しい対象で判定し直す', async () => {
+    setup()
+    await choose(csvFile('LastName,Email\n山田,a@example.com\n'))
+    expect(screen.getByLabelText('「LastName」の取り込み先')).toHaveValue('skip')
+    fireEvent.click(screen.getByRole('button', { name: '責任者' }))
+    expect(screen.getByLabelText('「LastName」の取り込み先')).toHaveValue('field:LastName')
+  })
+
+  it('Shift_JIS のファイルも読める（見出し「取引先名」）', async () => {
+    setup()
+    await choose(csvFile(new Uint8Array([0x8e, 0xe6, 0x88, 0xf8, 0x90, 0xe6, 0x96, 0xbc, 0x0d, 0x0a, 0x41, 0x0d, 0x0a])))
+    expect(screen.getByLabelText('「取引先名」の取り込み先')).toHaveValue('field:Name')
+    expect(screen.getByText(/Shift_JIS/)).toBeInTheDocument()
+  })
+})
+
+describe('照合の方法', () => {
+  it('Id 列が無ければ、種類ごとの既定（取引先は名前）', async () => {
+    setup()
+    await choose(csvFile('Name\nA\n'))
+    expect(screen.getByLabelText('照合の方法')).toHaveValue('key')
+    expect(screen.getByRole('option', { name: '名前で照合' })).toBeInTheDocument()
+  })
+
+  it('Id 列があれば Id', async () => {
+    setup()
+    await choose(csvFile('Id,Name\n0015g00000AbCdEAAV,A\n'))
+    expect(screen.getByLabelText('照合の方法')).toHaveValue('id')
+  })
+
+  it('照合に使う項目が割り当てられていなければ、照合しない', async () => {
+    setup()
+    await choose(csvFile('Phone\n03\n'))
+    expect(screen.getByLabelText('照合の方法')).toHaveValue('none')
+    expect(screen.getByRole('option', { name: '名前で照合' })).toBeDisabled()
+  })
+
+  it('責任者・リードはメール、商談は名前＋取引先、ToDo は件名＋期日＋関連先', async () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '責任者' }))
+    await choose(csvFile('LastName,Email\n山田,a@example.com\n'))
+    expect(screen.getByRole('option', { name: 'メールで照合' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '商談' }))
+    expect(screen.getByRole('option', { name: '名前＋取引先で照合' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'ToDo' }))
+    expect(screen.getByRole('option', { name: '件名＋期日＋関連先で照合' })).toBeInTheDocument()
+  })
+
+  it('「照合しない」を選ぶと、すべて新規として送る（Id・sf_id は送らない）', async () => {
+    setup()
+    await choose(csvFile('Id,Name\n0015g00000AbCdEAAV,A\n'))
+    fireEvent.change(screen.getByLabelText('照合の方法'), { target: { value: 'none' } })
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    await waitFor(() => expect(mockRun).toHaveBeenCalled())
+    expect(mockRun.mock.calls[0][0]).toEqual({ sobject: 'Account', rows: [{ name: 'A' }], match: null, commit: false })
+  })
+
+  it('Id で照合するときは、Id（sf_id）を付けて p_match は null', async () => {
+    setup()
+    await choose(csvFile('Id,Name\n0015g00000AbCdEAAV,A\n'))
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    await waitFor(() => expect(mockRun).toHaveBeenCalled())
+    expect(mockRun.mock.calls[0][0]).toEqual({
+      sobject: 'Account',
+      rows: [{ sf_id: '0015g00000AbCdEAAV', name: 'A' }],
+      match: null,
+      commit: false,
+    })
+  })
+
+  it('名前などで照合するときは、Id・sf_id を送らない（送ると名前では照合されない）', async () => {
+    setup()
+    await choose(csvFile('Id,Name\n0015g00000AbCdEAAV,A\n'))
+    fireEvent.change(screen.getByLabelText('照合の方法'), { target: { value: 'key' } })
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    await waitFor(() => expect(mockRun).toHaveBeenCalled())
+    expect(mockRun.mock.calls[0][0]).toEqual({ sobject: 'Account', rows: [{ name: 'A' }], match: 'name', commit: false })
+  })
+})
+
+describe('予行と結果', () => {
+  it('新規と上書きの件数を出す。上書きが 1 件以上なら強調する', async () => {
+    mockRun.mockResolvedValue({ inserted: 3, updated: 2, errors: [], committed: false })
+    setup()
+    await choose(csvFile('Name\nA\nB\nC\nD\nE\n'))
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    expect(await screen.findByTestId('crm-import-inserted')).toHaveTextContent('新規 3 件')
+    expect(screen.getByTestId('crm-import-updated')).toHaveTextContent('上書き 2 件')
+    expect(screen.getByTestId('crm-import-updated').className).toMatch(/font-semibold/)
+    expect(screen.getByRole('button', { name: '取り込む' })).toBeEnabled()
+  })
+
+  it('上書きが 0 件なら強調しない', async () => {
+    setup()
+    await choose(csvFile('Name\nA\nB\n'))
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    expect(await screen.findByTestId('crm-import-updated')).toHaveTextContent('上書き 0 件')
+    expect(screen.getByTestId('crm-import-updated').className).not.toMatch(/font-semibold/)
+  })
+
+  it('取り込めない行は、行番号と日本語の理由を出し、「取り込む」は出さない', async () => {
+    mockRun.mockResolvedValue({
+      inserted: 1,
+      updated: 0,
+      errors: [
+        { row: 2, code: '22007', message: 'invalid input syntax for type date: "来月"' },
+        { row: 3, code: 'P0002', message: 'ref_not_found:account_ref' },
+      ],
+      committed: false,
+    })
+    setup()
+    await choose(csvFile('Name\nA\nB\nC\n'))
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    expect(await screen.findByTestId('crm-import-failed')).toHaveTextContent('取り込めない 2 件')
+    const list = within(screen.getByTestId('crm-import-errors'))
+    expect(list.getByText('2 行目')).toBeInTheDocument()
+    expect(list.getByText('値の形が違います')).toBeInTheDocument()
+    expect(list.getByText('3 行目')).toBeInTheDocument()
+    expect(list.getByText('取引先が見つかりません')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '取り込む' })).toBeNull()
+  })
+
+  it('空の行は送らず、行番号は元のファイルのまま出す', async () => {
+    mockRun.mockResolvedValue({ inserted: 0, updated: 0, errors: [{ row: 2, code: '23502', message: 'x' }], committed: false })
+    setup()
+    // データ行: 1 行目 A・2 行目 空・3 行目 B。送るのは A と B（送った 2 番目 = 元の 3 行目）
+    await choose(csvFile('Name\nA\n\nB\n'))
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    await screen.findByTestId('crm-import-errors')
+    expect(mockRun.mock.calls[0][0].rows).toEqual([{ name: 'A' }, { name: 'B' }])
+    expect(within(screen.getByTestId('crm-import-errors')).getByText('3 行目')).toBeInTheDocument()
+  })
+
+  it('対応表や照合を変えたら、前の結果を消す（古い予行のまま取り込ませない）', async () => {
+    setup()
+    await choose(csvFile('Name,Phone\nA,03\n'))
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    await screen.findByTestId('crm-import-result')
+    fireEvent.change(screen.getByLabelText('「Phone」の取り込み先'), { target: { value: 'skip' } })
+    expect(screen.queryByTestId('crm-import-result')).toBeNull()
+    expect(screen.queryByRole('button', { name: '取り込む' })).toBeNull()
+  })
+
+  it('呼び出しが失敗したら、その文を出す', async () => {
+    mockRun.mockRejectedValue(new Error('取り込みの権限がありません（編集のチェックが要ります）'))
+    setup()
+    await choose(csvFile('Name\nA\n'))
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('取り込みの権限がありません')
+  })
+})
+
+describe('取り込む', () => {
+  it('同じ行を p_commit=true で送り、終わったら一覧へ戻るリンクを出す', async () => {
+    setup()
+    await choose(csvFile('Name\nA\nB\n'))
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    const commit = await screen.findByRole('button', { name: '取り込む' })
+    mockRun.mockResolvedValueOnce({ inserted: 2, updated: 0, errors: [], committed: true })
+    fireEvent.click(commit)
+    await waitFor(() => expect(mockRun).toHaveBeenCalledTimes(2))
+    expect(mockRun.mock.calls[1][0]).toEqual({ sobject: 'Account', rows: [{ name: 'A' }, { name: 'B' }], match: 'name', commit: true })
+    const done = await screen.findByTestId('crm-import-done')
+    expect(done).toHaveTextContent('取り込みました')
+    expect(screen.getByRole('link', { name: '取引先の一覧へ戻る' })).toHaveAttribute('href', `/${ORG}/project/${SPACE}/crm/accounts`)
+  })
+
+  it.each([
+    ['Contact', '責任者', 'contacts', 'LastName\n山田\n'],
+    ['Opportunity', '商談', 'opportunities', 'Name\n案件\n'],
+    ['Lead', 'リード', 'leads', 'LastName\n山田\n'],
+    ['Task', 'ToDo', 'todos', 'Subject\n電話\n'],
+  ])('%s の取り込み後は、%s の一覧（%s）へ戻れる', async (_sobject, label, tab, csv) => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: label }))
+    await choose(csvFile(csv))
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    const commit = await screen.findByRole('button', { name: '取り込む' })
+    mockRun.mockResolvedValueOnce({ inserted: 1, updated: 0, errors: [], committed: true })
+    fireEvent.click(commit)
+    const link = await screen.findByRole('link', { name: `${label}の一覧へ戻る` })
+    expect(link).toHaveAttribute('href', `/${ORG}/project/${SPACE}/crm/${tab}`)
+  })
+
+  it('確定のときに失敗が出て取り込めなかったら、失敗の行を出して、完了にはしない', async () => {
+    setup()
+    await choose(csvFile('Name\nA\n'))
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    const button = await screen.findByRole('button', { name: '取り込む' })
+    mockRun.mockResolvedValueOnce({ inserted: 0, updated: 0, errors: [{ row: 1, code: '23505', message: 'x' }], committed: false })
+    fireEvent.click(button)
+    expect(await screen.findByTestId('crm-import-failed')).toBeInTheDocument()
+    expect(screen.queryByTestId('crm-import-done')).toBeNull()
+  })
+})
+
+describe('件数の上限', () => {
+  it('2,000 行を超えたら、止めて予行も出せない（分けて送ると「1 行でも失敗したら何も入らない」を守れない）', async () => {
+    setup()
+    const lines = ['Name', ...Array.from({ length: 2001 }, (_, i) => `会社${i}`)]
+    await choose(csvFile(lines.join('\n')))
+    expect(screen.getByTestId('crm-import-too-many')).toHaveTextContent(/2,001 行あります。1 回に取り込めるのは 2,000 行まで/)
+    expect(screen.getByRole('button', { name: '予行' })).toBeDisabled()
+  })
+
+  it('とても大きいファイルは途中で読むのをやめ、超えている旨だけ出す（途中までで取り込ませない）', async () => {
+    setup()
+    const lines = ['Name', ...Array.from({ length: 5000 }, (_, i) => `会社${i}`)]
+    await choose(csvFile(lines.join('\n')))
+    expect(screen.getByTestId('crm-import-too-many')).toHaveTextContent(/4,000 行を超えています。1 回に取り込めるのは 2,000 行まで/)
+    expect(screen.getByRole('button', { name: '予行' })).toBeDisabled()
+  })
+
+  it('ちょうど 2,000 行なら進める', async () => {
+    setup()
+    const lines = ['Name', ...Array.from({ length: 2000 }, (_, i) => `会社${i}`)]
+    await choose(csvFile(lines.join('\n')))
+    expect(screen.getByRole('button', { name: '予行' })).toBeEnabled()
+  })
+})
+
+describe('ファイルの問題', () => {
+  it('データの行が無いファイルは、その旨を出して予行を出せない', async () => {
+    setup()
+    fireEvent.change(screen.getByLabelText('CSV ファイルを選ぶ'), { target: { files: [csvFile('Name\n')] } })
+    expect(await screen.findByText('データの行がありません')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '予行' })).toBeNull()
+  })
+})

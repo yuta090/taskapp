@@ -265,6 +265,32 @@ describe('QueryProvider', () => {
       expect(keys.some((k) => k[0] === 'files' && k[3] === 'search')).toBe(false)
     })
 
+    // 営業機能の一覧のサーバー検索(['crm','search',…])も、打鍵の切れ目ごとに別キーが生まれ
+    // 1件あたり最大201行を含むので永続しない。全件の一覧(['crm','accounts',…])は永続する。
+    it('営業機能の検索結果は IDB に載せず、全件の一覧は載せる', async () => {
+      mockGetSession.mockResolvedValue({ data: { session: sessionFor('user-A') } })
+
+      renderProvider()
+      await flushMicrotasks()
+      expect(capturedClient).not.toBeNull()
+
+      act(() => {
+        capturedClient!.setQueryData(['crm', 'accounts', 'space-1'], [{ id: 'a1' }])
+        capturedClient!.setQueryData(['crm', 'search', 'accounts', 'space-1', '山田', ''], {
+          rows: [{ id: 'a2' }],
+          hasMore: false,
+        })
+      })
+      await advance(1000)
+
+      expect(idbSet).toHaveBeenCalled()
+      const persisted = (idbSet.mock.calls as Array<[string, PersistedClient]>).at(-1)![1]
+      const keys = persisted.clientState.queries.map((q) => q.queryKey)
+
+      expect(keys).toContainEqual(['crm', 'accounts', 'space-1'])
+      expect(keys.some((k) => k[0] === 'crm' && k[1] === 'search')).toBe(false)
+    })
+
     // 組織メンバー一覧(['orgMembers', orgId])は、メンバー一覧画面でメールを出すために
     // メールアドレスを持つ。currentUser と同じ理由で、ディスク(IDB)には残さない
     // （取り直しは安い。個人情報がブラウザに居残る場所を増やさない）。

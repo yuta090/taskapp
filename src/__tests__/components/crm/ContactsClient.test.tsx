@@ -1,5 +1,5 @@
 import React from 'react'
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, within, waitFor, act } from '@testing-library/react'
 import { ContactsClient } from '@/app/(internal)/[orgId]/project/[spaceId]/crm/contacts/ContactsClient'
 import type { CrmAccount, CrmContact } from '@/types/database'
@@ -36,6 +36,26 @@ vi.mock('@/lib/hooks/useCrmAccess', () => ({
   },
 }))
 vi.mock('@/lib/hooks/useCrmAccounts', () => ({ useCrmAccounts: (...a: unknown[]) => mockAccounts(...a) }))
+// 上限を超えた space のサーバー検索（通信はしない。呼ばれ方と、返す結果をテストが決める）
+const searchCalls: Array<{ kind: string; query: string; enabled: boolean; accountIds?: readonly string[] }> = []
+const searchState: { data: unknown[] | undefined; hasMore: boolean } = { data: undefined, hasMore: false }
+vi.mock('@/lib/hooks/useCrmServerSearch', () => ({
+  useCrmServerSearch: (
+    kind: string,
+    _spaceId: string,
+    query: string,
+    { enabled, accountIds }: { enabled: boolean; accountIds?: readonly string[] }
+  ) => {
+    searchCalls.push({ kind, query, enabled, accountIds })
+    return {
+      data: enabled ? searchState.data : undefined,
+      hasMore: enabled ? searchState.hasMore : false,
+      isPlaceholderData: false,
+      isFetching: false,
+      isError: false,
+    }
+  },
+}))
 vi.mock('@/lib/hooks/useCrmContacts', () => ({
   useCrmContacts: (...a: unknown[]) => mockContacts(...a),
   CRM_CONTACTS_MAX_ROWS: 10000,
@@ -203,9 +223,9 @@ const CONTACTS: CrmContact[] = [
 ]
 
 function setup(
-  opts: { canWrite?: boolean; contacts?: CrmContact[]; accounts?: CrmAccount[]; pending?: boolean; canManage?: boolean } = {}
+  opts: { canWrite?: boolean; contacts?: CrmContact[]; accounts?: CrmAccount[]; pending?: boolean; canManage?: boolean; truncated?: boolean } = {}
 ) {
-  const { canWrite = true, contacts = CONTACTS, accounts = ACCOUNTS, pending = false, canManage = false } = opts
+  const { canWrite = true, contacts = CONTACTS, accounts = ACCOUNTS, pending = false, canManage = false, truncated = false } = opts
   mockPerms.mockReturnValue({ enabledForOrg: true, canManage, meId: ME })
   mockMine.mockReturnValue({ rows: [{ space_id: 's1', can_write: canWrite }], isPending: false, isLoadingError: false })
   mockAccounts.mockReturnValue({
@@ -224,7 +244,7 @@ function setup(
     isPending: pending,
     isLoadingError: false,
     error: null,
-    truncated: false,
+    truncated,
     createContact,
     updateContact,
     deleteContact,
@@ -253,6 +273,9 @@ function lastInspector(): React.ReactNode {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  searchCalls.length = 0
+  searchState.data = undefined
+  searchState.hasMore = false
   searchParamsRef.current = new URLSearchParams()
   // 作った行は、本物では一覧のキャッシュに入る。ここでは一覧にある行を返して、Inspector が開くことを見る
   createContact.mockImplementation(async () => CONTACTS[2])
@@ -520,5 +543,65 @@ describe('ContactsClient — 取引先との行き来', () => {
     render(<>{lastInspector()}</>)
     expect(screen.getByTestId('crm-contact-inspector')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /^←/ })).toBeNull()
+  })
+})
+
+describe('ContactsClient — 上限を超えた space のサーバー検索', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  const lastSearch = () => searchCalls[searchCalls.length - 1]
+  const OLD = con({ id: 'old1', name: '古川 一郎', last_name: '古川', first_name: '一郎', owner_id: ME })
+  const type = (value: string) =>
+    fireEvent.change(screen.getByRole('searchbox', { name: '責任者を絞り込む' }), { target: { value } })
+
+  it('上限内の space では、検索してもサーバーに問い合わせない（手元で絞る）', () => {
+    setup({ truncated: false })
+    type('佐藤')
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(searchCalls.every((c) => !c.enabled)).toBe(true)
+    expect(screen.getByText('佐藤 花子')).toBeInTheDocument()
+    expect(screen.queryByTestId('crm-server-searching')).toBeNull()
+  })
+
+  it('上限を超えた space で 2 文字以上を打つと、待ってからサーバーに問い合わせ、結果を出す', () => {
+    searchState.data = [OLD]
+    setup({ truncated: true })
+    type('古川')
+    expect(lastSearch().enabled).toBe(false)
+
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(lastSearch()).toMatchObject({ kind: 'contacts', query: '古川', enabled: true })
+    expect(screen.getByText('古川 一郎')).toBeInTheDocument()
+    expect(screen.queryByText('田中 太郎')).toBeNull()
+  })
+
+  it('取引先名が当たった取引先の id も添えて問い合わせる（手元の検索が取引先名にも当たるため）', () => {
+    searchState.data = []
+    setup({ truncated: true })
+    type('アルファ')
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(lastSearch().accountIds).toEqual(['a1'])
+  })
+
+  it('200 件を超えるときは検索語を足すよう伝える', () => {
+    searchState.data = [OLD]
+    searchState.hasMore = true
+    setup({ truncated: true })
+    type('古川')
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(screen.getByTestId('crm-server-search-has-more')).toHaveTextContent('検索語を足してください')
   })
 })

@@ -50,6 +50,26 @@ vi.mock('@/lib/hooks/useCrmOpportunities', () => ({
   CRM_OPPORTUNITIES_MAX_ROWS: 10000,
 }))
 vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({ useCrmOpportunityStages: (...a: unknown[]) => mockStages(...a) }))
+// 上限を超えた space のサーバー検索（通信はしない。呼ばれ方と、返す結果をテストが決める）
+const searchCalls: Array<{ kind: string; query: string; enabled: boolean; accountIds?: readonly string[] }> = []
+const searchState: { data: unknown[] | undefined; hasMore: boolean } = { data: undefined, hasMore: false }
+vi.mock('@/lib/hooks/useCrmServerSearch', () => ({
+  useCrmServerSearch: (
+    kind: string,
+    _spaceId: string,
+    query: string,
+    { enabled, accountIds }: { enabled: boolean; accountIds?: readonly string[] }
+  ) => {
+    searchCalls.push({ kind, query, enabled, accountIds })
+    return {
+      data: enabled ? searchState.data : undefined,
+      hasMore: enabled ? searchState.hasMore : false,
+      isPlaceholderData: false,
+      isFetching: false,
+      isError: false,
+    }
+  },
+}))
 vi.mock('@/lib/hooks/useCrmActivities', () => ({
   useCrmActivities: (...a: unknown[]) => mockActivities(...a),
   CRM_OPEN_ACTIVITIES_MAX_ROWS: 10000,
@@ -299,6 +319,9 @@ const idsShown = () => OPPS.filter((o) => screen.queryByTestId(`crm-opportunity-
 
 beforeEach(() => {
   vi.clearAllMocks()
+  searchCalls.length = 0
+  searchState.data = undefined
+  searchState.hasMore = false
   // 受注・失注の「直近 90 日」を決めるため、今日を固定する（日本の 2026-12-04 昼）
   vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-04T03:00:00Z') })
   searchParamsRef.current = new URLSearchParams()
@@ -698,5 +721,74 @@ describe('OpportunitiesClient — 抜け漏れ（要対応）', () => {
     activityView.unmount()
     render(<>{lastInspector()}</>)
     expect(screen.getByTestId('crm-opportunity-inspector')).toBeInTheDocument()
+  })
+})
+
+describe('OpportunitiesClient — 上限を超えた space のサーバー検索', () => {
+  beforeEach(() => {
+    // 打鍵の待ち（setTimeout）も進められるようにする。今日は固定のまま
+    vi.useFakeTimers({ now: new Date('2026-12-04T03:00:00Z'), shouldAdvanceTime: true })
+  })
+
+  const lastSearch = () => searchCalls[searchCalls.length - 1]
+  const OLD = opp({ id: 'old1', name: '古い基幹の案件', stage_name: 'quote' })
+  const type = (value: string) =>
+    fireEvent.change(screen.getByRole('searchbox', { name: '商談を絞り込む' }), { target: { value } })
+
+  it('上限内の space では、検索してもサーバーに問い合わせない（手元で絞る）', () => {
+    setup({ truncated: false })
+    type('基幹')
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(searchCalls.every((c) => !c.enabled)).toBe(true)
+    expect(idsShown()).toEqual(['p1'])
+    expect(screen.queryByTestId('crm-server-searching')).toBeNull()
+  })
+
+  it('上限を超えた space で 2 文字以上を打つと、待ってからサーバーに問い合わせ、結果を出す', () => {
+    searchState.data = [OLD]
+    setup({ truncated: true })
+    type('基幹')
+    expect(lastSearch().enabled).toBe(false)
+
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(lastSearch()).toMatchObject({ kind: 'opportunities', query: '基幹', enabled: true })
+    expect(screen.getByTestId('crm-opportunity-row-old1')).toBeInTheDocument()
+    expect(screen.queryByTestId('crm-opportunity-row-p1')).toBeNull()
+  })
+
+  it('取引先名が当たった取引先の id も添えて問い合わせる', () => {
+    searchState.data = []
+    setup({ truncated: true })
+    type('ベータ')
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(lastSearch().accountIds).toEqual(['a2'])
+  })
+
+  it('サーバーの結果にも、見方（未完了すべて など）を手元で重ねる', () => {
+    searchState.data = [OLD, opp({ id: 'old2', name: '古い基幹の失注', stage_name: 'lost', is_closed: true, updated_at: '2026-11-25T00:00:00Z' })]
+    setup({ truncated: true })
+    type('基幹')
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(screen.getByTestId('crm-opportunity-row-old1')).toBeInTheDocument()
+    expect(screen.queryByTestId('crm-opportunity-row-old2')).toBeNull()
+  })
+
+  it('200 件を超えるときは検索語を足すよう伝える', () => {
+    searchState.data = [OLD]
+    searchState.hasMore = true
+    setup({ truncated: true })
+    type('基幹')
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(screen.getByTestId('crm-server-search-has-more')).toHaveTextContent('検索語を足してください')
   })
 })

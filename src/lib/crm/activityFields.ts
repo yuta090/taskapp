@@ -44,6 +44,8 @@ export interface TodoGroupRow {
   activity_date: string | null
   is_closed: boolean
   created_at: string
+  /** 完了した時刻。完了済みの並びに使う（渡さなくてもよい） */
+  completed_at?: string | null
 }
 
 export interface TodoGroups<T> {
@@ -51,7 +53,7 @@ export interface TodoGroups<T> {
   today: T[]
   later: T[]
   none: T[]
-  /** 完了済み（新しく完了したものから）。数には入れず、出すかどうかは画面が決める */
+  /** 完了済み（活動日の新しいものから。sortDoneActivities）。数には入れず、出すかどうかは画面が決める */
   done: T[]
 }
 
@@ -62,6 +64,40 @@ const byDateThenCreated = <T extends TodoGroupRow>(a: T, b: T): number => {
     return a.activity_date < b.activity_date ? -1 : 1
   }
   return a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0
+}
+
+export interface DoneActivityRow {
+  activity_date: string | null
+  completed_at?: string | null
+  created_at: string
+}
+
+/** 時刻（ISO 文字列）の日本の日付（YYYY-MM-DD）。読めなければ空 */
+function jstYmdOf(iso: string): string {
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime()) ? '' : todayJstYmd(d)
+}
+
+/** 完了した活動の並べる日: 活動日 → 完了した日（日本時間）→ 作った日（日本時間） */
+function doneSortDate(r: DoneActivityRow): string {
+  return r.activity_date || (r.completed_at ? jstYmdOf(r.completed_at) : '') || jstYmdOf(r.created_at)
+}
+
+/**
+ * 完了した活動を、活動日の新しい順（同じ日は作った新しい順）に並べる。
+ * 活動日が無ければ完了した日、それも無ければ作った日で比べる。
+ * 取り込んだ過去の活動が、取り込んだ時刻で先頭に並ばないようにするため。
+ */
+export function sortDoneActivities<T extends DoneActivityRow>(rows: readonly T[]): T[] {
+  // 並べる日は 1 行 1 回だけ出す（比べるたびに日本時間へ直すと、件数が多いとき重い）
+  const keyed = rows.map((row) => ({ row, key: doneSortDate(row) }))
+  keyed.sort((a, b) => {
+    if (a.key !== b.key) return a.key < b.key ? 1 : -1
+    const ca = a.row.created_at
+    const cb = b.row.created_at
+    return ca < cb ? 1 : ca > cb ? -1 : 0
+  })
+  return keyed.map((k) => k.row)
 }
 
 /** 未完了の ToDo を、期日の近い順（期日なしは後ろ・同じ日は作った新しい順）に並べる */
@@ -87,7 +123,7 @@ export function groupTodosByDue<T extends TodoGroupRow>(rows: readonly T[], now:
   groups.today.sort(byDateThenCreated)
   groups.later.sort(byDateThenCreated)
   groups.none.sort(byDateThenCreated)
-  groups.done.sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0))
+  groups.done = sortDoneActivities(groups.done)
   return groups
 }
 

@@ -13,6 +13,10 @@ import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
 import { useCrmContacts, CRM_CONTACTS_MAX_ROWS } from '@/lib/hooks/useCrmContacts'
 import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
+import { useCrmServerSearch } from '@/lib/hooks/useCrmServerSearch'
+import { useDebouncedValue } from '@/lib/hooks/useDebouncedValue'
+import { ServerSearchStatus } from '@/components/crm/ServerSearchStatus'
+import { CRM_SEARCH_DEBOUNCE_MS, isServerSearchQuery, matchingAccountIds, overlayLocalRows } from '@/lib/crm/serverSearch'
 import type { OwnerFilter } from '@/lib/crm/accountSearch'
 import { filterContacts, kanaOf } from '@/lib/crm/contactSearch'
 import { formatMonthDayJst } from '@/lib/crm/time'
@@ -123,9 +127,30 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
     replaceQuery('contact', id)
   }, [])
 
+  // 読み込みの上限を超えた space で 2 文字以上を打ったときだけ、サーバーに問い合わせる（上限内は手元で絞る）。
+  // 送るのは打鍵が落ち着いてから。待っている間と結果が来るまでは、手元の全件を出しておく
+  const settledQuery = useDebouncedValue(truncated ? query : '', CRM_SEARCH_DEBOUNCE_MS)
+  const searchEnabled = truncated && isServerSearchQuery(settledQuery)
+  const useServerSearch = truncated && isServerSearchQuery(query)
+  // 手元の検索は取引先名にも当たるので、取引先名が当たった取引先の責任者も探す
+  const searchAccountIds = useMemo(
+    () => (searchEnabled ? matchingAccountIds(accounts, settledQuery) : []),
+    [searchEnabled, accounts, settledQuery]
+  )
+  const search = useCrmServerSearch('contacts', spaceId, settledQuery, {
+    enabled: searchEnabled,
+    accountIds: searchAccountIds,
+  })
+  const searchRows = useServerSearch ? search.data : undefined
+  // サーバーの行も、手元で直した最新の値に差し替える
+  const sourceRows = useMemo(() => (searchRows ? overlayLocalRows(searchRows, contacts) : contacts), [searchRows, contacts])
+  const searchSettled = settledQuery === query
+  const searching = useServerSearch && (!searchSettled || !searchRows || search.isFetching)
+
+  // サーバーの結果にも、担当などの絞り込みを手元で同じようにかける
   const visible = useMemo(
-    () => filterContacts(contacts, { ownerFilter, meId, query, accountNameOf }),
-    [contacts, ownerFilter, meId, query, accountNameOf]
+    () => filterContacts(sourceRows, { ownerFilter, meId, query, accountNameOf }),
+    [sourceRows, ownerFilter, meId, query, accountNameOf]
   )
 
   // 右の Inspector（責任者 ⇄ 取引先の行き来もここで持つ）
@@ -217,6 +242,10 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
       <div className="flex items-center gap-4 px-4 py-1.5 border-b border-gray-100 text-xs text-gray-500">
         <span className="tabular-nums">{visible.length} 件</span>
       </div>
+
+      {useServerSearch && (
+        <ServerSearchStatus searching={searching} hasMore={search.hasMore && !search.isPlaceholderData && searchSettled} />
+      )}
 
       {/* 作成の 1 行（編集できる人だけ）: 姓 + 取引先を選んで Enter */}
       {canWrite && (

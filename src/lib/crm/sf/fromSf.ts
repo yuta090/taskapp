@@ -1,0 +1,192 @@
+/**
+ * CSV（SF の取り込み・書き出しの形）の 1 行を、rpc_crm_import に渡す行に変える。
+ *
+ * スマホアプリからも共有されうる `src/lib` に置くので、React・Next.js・ブラウザに依存しない。
+ * 日付は文字列で組む（toISOString は UTC に変換されて 1 日ずれるので使わない）。
+ *
+ * 決めごと:
+ * - 空のセルは鍵ごと落とす（取り込みで既存の値を空にしない）
+ * - 読めない日付・数値・真偽は、そのまま送る。DB が行ごとに「値の形が違います」で断る
+ * - 同じ鍵に当たる列が複数あるときは、先に出た空でない列を使う
+ * - 時差の無い日時は日本時間として読む
+ */
+import { findFieldByLabel, findFieldBySfName, findReadOnlyByName, type SfField, type SfObjectName } from '@/lib/crm/sf/schema'
+
+/** 列ごとの取り込み先 */
+export type MappingTarget =
+  | { kind: 'field'; sf: string }
+  | { kind: 'custom' }
+  | { kind: 'skip' }
+
+export const SKIP_TARGET: MappingTarget = { kind: 'skip' }
+export const CUSTOM_TARGET: MappingTarget = { kind: 'custom' }
+export const fieldTarget = (sf: string): MappingTarget => ({ kind: 'field', sf })
+
+export type ImportRow = Record<string, unknown>
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/** 見出しの前後の空白と BOM を外す */
+function cleanHeader(header: string): string {
+  return header.replace(/^﻿/, '').trim()
+}
+
+/** 全角の数字・記号を半角にし、ハイフンの仲間を - にそろえ、前後の空白を取る */
+function fold(value: string): string {
+  return value.normalize('NFKC').replace(/[‐-―−]/g, '-').trim()
+}
+
+function isValidYmd(y: number, m: number, d: number): boolean {
+  if (m < 1 || m > 12 || d < 1) return false
+  return d <= new Date(Date.UTC(y, m, 0)).getUTCDate()
+}
+
+const pad2 = (n: number) => String(n).padStart(2, '0')
+
+/** 日付の部分を読む。日付のあとに続く文字（時刻など）も返す。読めなければ null */
+function parseDatePart(value: string): { ymd: string; rest: string } | null {
+  const folded = fold(value)
+  const compact = /^(\d{4})(\d{2})(\d{2})$/.exec(folded)
+  const m = compact ?? /^(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})日?/.exec(folded)
+  if (!m) return null
+  const rest = folded.slice(m[0].length)
+  if (rest !== '' && !/^[T\s]/i.test(rest)) return null
+  const y = Number(m[1])
+  const mo = Number(m[2])
+  const d = Number(m[3])
+  if (!isValidYmd(y, mo, d)) return null
+  return { ymd: `${m[1]}-${pad2(mo)}-${pad2(d)}`, rest }
+}
+
+/** 日付: `2026/10/5`・`2026-10-05`・`2026年10月5日` → `2026-10-05`。読めなければそのまま返す */
+export function normalizeDate(value: string): string {
+  return parseDatePart(value)?.ymd ?? value
+}
+
+/** 日時: `2026-10-05T09:00:00.000+0000` → `2026-10-05T09:00:00+00:00`。読めなければそのまま返す */
+export function normalizeDatetime(value: string): string {
+  const parsed = parseDatePart(value)
+  if (!parsed) return value
+  const { ymd, rest } = parsed
+  if (rest === '') return `${ymd}T00:00:00+09:00`
+  const t = /^[T\s]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?$/i.exec(rest)
+  if (!t) return value
+  const h = Number(t[1])
+  const mi = Number(t[2])
+  const s = t[3] == null ? 0 : Number(t[3])
+  if (h > 23 || mi > 59 || s > 59) return value
+  let tz = '+09:00'
+  if (t[4]) {
+    if (t[4].toUpperCase() === 'Z') tz = '+00:00'
+    else {
+      const digits = t[4].slice(1).replace(':', '')
+      tz = `${t[4][0]}${digits.slice(0, 2)}:${digits.slice(2, 4) || '00'}`
+    }
+  }
+  return `${ymd}T${pad2(h)}:${t[2]}:${pad2(s)}${tz}`
+}
+
+/** 数値: `,` `¥` `円` `%` と空白を除き、全角数字を半角にして数にする。読めなければそのまま返す */
+export function normalizeNumber(value: string): number | string {
+  const cleaned = fold(value).replace(/[,¥円%\s]/g, '')
+  return /^[+-]?(\d+(\.\d+)?|\.\d+)$/.test(cleaned) ? Number(cleaned) : value
+}
+
+const TRUE_WORDS = new Set(['true', '1', 'はい', '○', '〇', 'yes', 'y'])
+const FALSE_WORDS = new Set(['false', '0', 'いいえ', '×', 'no', 'n'])
+
+/** 真偽: true / 1 / はい / ○ → true。false / 0 / いいえ / × → false。読めなければそのまま返す */
+export function normalizeBoolean(value: string): boolean | string {
+  const key = fold(value).toLowerCase()
+  if (TRUE_WORDS.has(key)) return true
+  if (FALSE_WORDS.has(key)) return false
+  return value
+}
+
+function normalizeByType(field: SfField, raw: string): unknown {
+  switch (field.type) {
+    case 'number':
+      return normalizeNumber(raw)
+    case 'date':
+      return normalizeDate(raw)
+    case 'datetime':
+      return normalizeDatetime(raw)
+    case 'boolean':
+      return normalizeBoolean(raw)
+    default:
+      return raw
+  }
+}
+
+/** 対応表の初期値。見出しが SF 名（大文字小文字は無視）か日本語ラベルに一致した項目を選ぶ */
+export function autoMapHeader(sobject: SfObjectName, header: string): MappingTarget {
+  const h = cleanHeader(header)
+  if (h === '') return SKIP_TARGET
+  const field = findFieldBySfName(sobject, h) ?? findFieldByLabel(sobject, h)
+  if (field) return fieldTarget(field.sf)
+  if (findReadOnlyByName(sobject, h)) return SKIP_TARGET
+  if (/__c$/i.test(h)) return CUSTOM_TARGET
+  return SKIP_TARGET
+}
+
+export function autoMapHeaders(sobject: SfObjectName, headers: readonly string[]): MappingTarget[] {
+  return headers.map((h) => autoMapHeader(sobject, h))
+}
+
+/**
+ * CSV の 1 行（見出しとセルを並びで対応させる）を、RPC の行にする。
+ * targets は列ごとの取り込み先（headers と同じ並び）。
+ */
+export function convertRow(
+  sobject: SfObjectName,
+  headers: readonly string[],
+  cells: readonly string[],
+  targets: readonly MappingTarget[]
+): ImportRow {
+  const out: ImportRow = {}
+  const custom: Record<string, unknown> = {}
+  const setOnce = (bag: Record<string, unknown>, key: string, value: unknown) => {
+    if (!(key in bag)) bag[key] = value
+  }
+
+  for (let i = 0; i < headers.length; i += 1) {
+    const raw = (cells[i] ?? '').trim()
+    if (raw === '') continue
+    const target = targets[i] ?? SKIP_TARGET
+    if (target.kind === 'skip') continue
+    if (target.kind === 'custom') {
+      const key = cleanHeader(headers[i])
+      if (key !== '') setOnce(custom, key, raw)
+      continue
+    }
+    const field = findFieldBySfName(sobject, target.sf)
+    if (!field) continue
+
+    if (field.sf === 'Id') {
+      if (UUID_RE.test(raw)) setOnce(out, 'id', raw.toLowerCase())
+      else setOnce(out, 'sf_id', raw)
+    } else if (field.column === 'owner_id') {
+      if (UUID_RE.test(raw)) setOnce(out, 'owner_id', raw.toLowerCase())
+      else setOnce(custom, 'OwnerId__orig', raw)
+    } else if (field.column === 'what_ref') {
+      // 先頭 006 は商談（uuid は先頭が偶然 006 でも取引先として送る）
+      setOnce(out, !UUID_RE.test(raw) && raw.startsWith('006') ? 'what_opportunity_ref' : 'what_account_ref', raw)
+    } else if (field.column === 'who_ref') {
+      setOnce(out, !UUID_RE.test(raw) && raw.startsWith('00Q') ? 'who_lead_ref' : 'who_contact_ref', raw)
+    } else {
+      setOnce(out, field.column, normalizeByType(field, raw))
+    }
+  }
+
+  if (Object.keys(custom).length > 0) out.custom_fields = custom
+  return out
+}
+
+export function convertRows(
+  sobject: SfObjectName,
+  headers: readonly string[],
+  rows: readonly (readonly string[])[],
+  targets: readonly MappingTarget[]
+): ImportRow[] {
+  return rows.map((cells) => convertRow(sobject, headers, cells, targets))
+}

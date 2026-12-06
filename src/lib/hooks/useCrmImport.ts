@@ -1,0 +1,54 @@
+'use client'
+
+import { useCallback, useRef } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { createClient } from '@/lib/supabase/client'
+import { crmImportInvalidateKeys } from '@/lib/crm/queryKeys'
+import { describeImportFailure, parseImportResult, type ImportResult } from '@/lib/crm/sf/importResult'
+import type { ImportMatch, SfObjectName } from '@/lib/crm/sf/schema'
+
+export interface RunImportInput {
+  sobject: SfObjectName
+  /** fromSf.ts で作った行（1 回 2,000 行まで） */
+  rows: readonly Record<string, unknown>[]
+  /** 照合の方法。null は id / sf_id だけで照合する */
+  match: ImportMatch | null
+  /** false は予行（件数と失敗を数えて、全部巻き戻す） */
+  commit: boolean
+}
+
+/**
+ * CSV の取り込み（rpc_crm_import）の呼び出し。予行も確定も同じ RPC で、p_commit だけが違う。
+ * 確定して取り込めたら、その種類の一覧を古くする（見ている一覧は取り直される）。
+ * 失敗の行が 1 つでもあれば DB は何も書かず committed=false で返すので、一覧は古くしない。
+ */
+export function useCrmImport(spaceId: string) {
+  const queryClient = useQueryClient()
+  const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null)
+  if (supabaseRef.current == null) supabaseRef.current = createClient()
+  const supabase = supabaseRef.current as unknown as SupabaseClient
+
+  const run = useCallback(
+    async ({ sobject, rows, match, commit }: RunImportInput): Promise<ImportResult> => {
+      const { data, error } = await supabase.rpc('rpc_crm_import', {
+        p_space: spaceId,
+        p_sobject: sobject,
+        p_rows: rows,
+        p_match: match,
+        p_commit: commit,
+      })
+      if (error) throw new Error(describeImportFailure(error))
+      const result = parseImportResult(data)
+      if (result.committed) {
+        for (const queryKey of crmImportInvalidateKeys(spaceId, sobject)) {
+          void queryClient.invalidateQueries({ queryKey })
+        }
+      }
+      return result
+    },
+    [queryClient, spaceId, supabase]
+  )
+
+  return { run }
+}

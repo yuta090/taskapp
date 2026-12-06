@@ -3,7 +3,7 @@
 import { useMemo, useState } from 'react'
 import { Plus } from '@phosphor-icons/react'
 import { INPUT_CLASS } from '@/components/crm/InspectorField'
-import { formatDueMonthDay, sortOpenTodos } from '@/lib/crm/activityFields'
+import { formatDueMonthDay, sortDoneActivities, sortOpenTodos } from '@/lib/crm/activityFields'
 import { todayJstYmd } from '@/lib/crm/followUp'
 import type { CrmActivity } from '@/types/database'
 
@@ -34,7 +34,7 @@ export function ActivitySection({ activities, statusLabels, canEdit, onOpen, onC
 
   const rows = useMemo(() => {
     const open = sortOpenTodos(activities.filter((a) => !a.is_closed))
-    const done = activities.filter((a) => a.is_closed).sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0))
+    const done = sortDoneActivities(activities.filter((a) => a.is_closed))
     return [...open, ...done]
   }, [activities])
   const today = todayJstYmd()
