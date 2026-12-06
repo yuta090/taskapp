@@ -50,6 +50,9 @@ const POLICY: Readonly<Record<string, DeliveryPolicy>> = {
   // ── 知りたいが今すぐ動く必要はない: 鳴らすがメールはまとめ ──
   task_assigned: PUSH_ONLY,
   due_date_reminder: PUSH_ONLY,
+  // CRM の ToDo のアラーム・期日（pg_cron の app_crm_notify_todos が作る）。期限リマインドと同じ扱い
+  crm_todo_reminder: PUSH_ONLY,
+  crm_todo_due: PUSH_ONLY,
   meeting_reminder: PUSH_ONLY,
   mention: PUSH_ONLY,
   comment_added: PUSH_ONLY,

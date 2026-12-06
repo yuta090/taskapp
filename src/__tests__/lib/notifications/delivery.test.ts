@@ -66,7 +66,7 @@ describe('配信ポリシー(delivery)', () => {
   })
 
   it('割り当て・期限は鳴らすが、メールはまとめに回す', () => {
-    for (const type of ['task_assigned', 'due_date_reminder', 'mention']) {
+    for (const type of ['task_assigned', 'due_date_reminder', 'crm_todo_reminder', 'crm_todo_due', 'mention']) {
       expect(getDeliveryPolicy(type).push, type).toBe('immediate')
       expect(getDeliveryPolicy(type).email, type).toBe('digest')
     }
@@ -214,7 +214,7 @@ describe('即時メールの対象', () => {
   })
 
   it('まとめに回す種類は含まれない', () => {
-    for (const type of ['task_assigned', 'task_completed', 'file_uploaded', 'due_date_reminder']) {
+    for (const type of ['task_assigned', 'task_completed', 'file_uploaded', 'due_date_reminder', 'crm_todo_reminder', 'crm_todo_due']) {
       expect(EMAIL_IMMEDIATE_TYPES, type).not.toContain(type)
     }
   })

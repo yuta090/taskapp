@@ -28,6 +28,10 @@ export interface NotificationWithPayload extends Omit<Notification, 'payload'> {
     comment?: string
     question?: string
     link?: string
+    /** crm_todo_reminder / crm_todo_due が持つ ToDo の件名 */
+    subject?: string
+    /** crm_todo_reminder / crm_todo_due が持つ期日（YYYY-MM-DD） */
+    activity_date?: string
     urgent?: boolean
     due_date?: string
     scheduled_at?: string

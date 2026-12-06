@@ -6,6 +6,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import type { OpenActivitiesData } from '@/lib/crm/activityCache'
 import { localTimestamp } from '@/lib/crm/time'
 import { nullIfBlank } from '@/lib/crm/contactFields'
 import { activityAccountId, defaultTodoStatusOf, withDerivedActivity } from '@/lib/crm/activityFields'
@@ -98,7 +99,7 @@ function compareOpen(a: CrmActivity, b: CrmActivity): number {
 /** 手元の行が未完了の一覧に入る条件（読む条件と同じ: Task で、閉じていない） */
 const isOpenTask = (row: CrmActivity): boolean => row.sobject === 'Task' && !row.is_closed
 
-async function fetchOpenActivities(supabase: SupabaseClient, spaceId: string): Promise<CrmActivity[]> {
+async function fetchOpenActivities(supabase: SupabaseClient, spaceId: string): Promise<OpenActivitiesData> {
   const fetchPage = (from: number, to: number) =>
     from >= CRM_OPEN_ACTIVITIES_MAX_ROWS
       ? Promise.resolve({ data: [] as CrmActivity[], error: null })
@@ -113,10 +114,21 @@ async function fetchOpenActivities(supabase: SupabaseClient, spaceId: string): P
           .range(from, to)
           .then((res) => ({ data: (res.data ?? null) as CrmActivity[] | null, error: res.error }))
 
-  const first = await fetchPage(0, PAGE_SIZE - 1)
+  // 上限に達したかは、ページ間の重複を除く前の件数で決める
+  // （取得中に行が増えてページ境界で重複すると、除いた後は上限未満に見える）
+  let fetchedCount = 0
+  const countingFetch = async (from: number, to: number) => {
+    const res = await fetchPage(from, to)
+    fetchedCount += res.data?.length ?? 0
+    return res
+  }
+  const first = await countingFetch(0, PAGE_SIZE - 1)
   if (first.error) throw first.error
-  const rows = await collectRemainingPages<CrmActivity>(first.data ?? [], fetchPage, PAGE_SIZE)
-  return rows.slice(0, CRM_OPEN_ACTIVITIES_MAX_ROWS)
+  const rows = await collectRemainingPages<CrmActivity>(first.data ?? [], countingFetch, PAGE_SIZE)
+  return {
+    rows: rows.slice(0, CRM_OPEN_ACTIVITIES_MAX_ROWS),
+    truncated: fetchedCount >= CRM_OPEN_ACTIVITIES_MAX_ROWS,
+  }
 }
 
 export interface CreateTodoInput extends Partial<Omit<CrmActivityInsert, 'id' | 'space_id' | 'org_id' | 'subject' | 'sobject'>> {
@@ -204,12 +216,12 @@ export function useCrmActivities({
     data: openData,
     isPending: openIsPending,
     isLoadingError: openLoadingError,
-  } = useQuery<CrmActivity[]>({
+  } = useQuery<OpenActivitiesData>({
     queryKey: openKey,
     queryFn: () => fetchOpenActivities(supabase, spaceId),
     enabled: enabled && withOpen && !!spaceId,
   })
-  const openActivities = openData ?? EMPTY_ACTIVITIES
+  const openActivities = openData?.rows ?? EMPTY_ACTIVITIES
 
   const statusesNow = useCallback(
     () => queryClient.getQueryData<CrmTaskStatus[]>(crmQueryKeys.taskStatuses(spaceId)) ?? [],
@@ -239,11 +251,12 @@ export function useCrmActivities({
   // row が null なら取り除く。未完了の Task なら期日の並びの位置へ入れ、そうでなければ外す
   const patchOpen = useCallback(
     (id: string, row: CrmActivity | null) => {
-      queryClient.setQueryData<CrmActivity[]>(openKey, (old) => {
+      // 切れたかどうかの印（truncated）は引き継ぐ。変わるのは取り直したときだけ
+      queryClient.setQueryData<OpenActivitiesData>(openKey, (old) => {
         if (!old) return old
-        const rest = old.filter((r) => r.id !== id)
-        if (!row || !isOpenTask(row)) return rest.length === old.length ? old : rest
-        return [...rest, row].sort(compareOpen)
+        const rest = old.rows.filter((r) => r.id !== id)
+        if (!row || !isOpenTask(row)) return rest.length === old.rows.length ? old : { ...old, rows: rest }
+        return { ...old, rows: [...rest, row].sort(compareOpen) }
       })
     },
     // openKey は spaceId から決まる
@@ -254,7 +267,7 @@ export function useCrmActivities({
   const findRow = useCallback(
     (id: string): CrmActivity | undefined =>
       queryClient.getQueryData<CrmActivity[]>(queryKey)?.find((r) => r.id === id) ??
-      queryClient.getQueryData<CrmActivity[]>(openKey)?.find((r) => r.id === id),
+      queryClient.getQueryData<OpenActivitiesData>(openKey)?.rows.find((r) => r.id === id),
     // queryKey・openKey は spaceId から決まる
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [queryClient, spaceId]
@@ -494,7 +507,7 @@ export function useCrmActivities({
     openActivities,
     openPending: withOpen && !!spaceId && openIsPending && !openData,
     openLoadingError,
-    openTruncated: openActivities.length >= CRM_OPEN_ACTIVITIES_MAX_ROWS,
+    openTruncated: openData?.truncated ?? false,
     createTodo,
     createEvent,
     updateActivity,

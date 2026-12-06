@@ -27,6 +27,19 @@ describe('toInboxItem', () => {
     expect(item.taskId).toBe('t1')
     expect(item.spaceName).toBe('A社サイト')
   })
+  it('CRM の ToDo の通知は件名入りの見出しで、通知詳細に進み、Web で ToDo を開ける', () => {
+    const item = toInboxItem(
+      row({
+        type: 'crm_todo_due',
+        payload: { subject: '見積を送る', message: '見積を送る', activity_date: '2026-12-08', link: '/o1/project/s1/crm/todos?todo=a1' },
+      }),
+    )
+    expect(item.title).toBe('今日が期日の ToDo: 見積を送る')
+    expect(item.body).toBe('期日: 2026/12/08')
+    expect(item.taskId).toBeNull()
+    expect(item.needsAction).toBe(false)
+    expect(item.webPath).toBe('/o1/project/s1/crm/todos?todo=a1')
+  })
   it('未読・対応待ちを見分ける', () => {
     expect(toInboxItem(row({})).unread).toBe(true)
     expect(toInboxItem(row({ read_at: '2026-09-28T02:00:00Z' })).unread).toBe(false)

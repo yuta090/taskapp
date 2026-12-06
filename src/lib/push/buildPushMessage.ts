@@ -1,5 +1,6 @@
 import { buildTaskDeepLink } from '@/lib/taskLinks'
 import { isSafeInternalPath } from '@/lib/auth/safeRedirect'
+import { crmTodoNotificationBody, crmTodoNotificationTitle } from '@/lib/notifications/crmTodo'
 
 export interface PushNotificationRow {
   id: string
@@ -14,6 +15,10 @@ export interface PushNotificationRow {
     file_name?: string
     /** review_approved が持つ、承認の進み具合込みの見出し（誰が承認した／全員そろった）。 */
     title?: string
+    /** crm_todo_reminder / crm_todo_due が持つ ToDo の件名。 */
+    subject?: string
+    /** crm_todo_reminder / crm_todo_due が持つ期日（YYYY-MM-DD）。 */
+    activity_date?: string
   }
 }
 
@@ -24,6 +29,8 @@ const LINK_PAYLOAD_TYPES: ReadonlySet<string> = new Set([
   'scheduling_proposal_expired',
   'file_uploaded',
   'invite_accepted',
+  'crm_todo_reminder',
+  'crm_todo_due',
 ])
 
 export type PushRecipientRole = 'client' | 'internal'
@@ -69,8 +76,8 @@ export function buildPushMessage(n: PushNotificationRow, role: PushRecipientRole
     ? `${n.payload.uploader_name ?? 'クライアント'}さんが資料をアップロードしました: ${n.payload.file_name ?? 'ファイル'}`
     : n.type === 'review_approved' && n.payload.title
       ? n.payload.title
-      : TITLE_BY_TYPE[n.type] ?? DEFAULT_TITLE
-  const body = n.payload.message ?? ''
+      : crmTodoNotificationTitle(n.type, n.payload) ?? TITLE_BY_TYPE[n.type] ?? DEFAULT_TITLE
+  const body = crmTodoNotificationBody(n.type, n.payload) ?? n.payload.message ?? ''
   const taskId = n.payload.task_id
 
   const safeLink =

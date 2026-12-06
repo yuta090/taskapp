@@ -2033,7 +2033,7 @@ export interface Database {
           is_all_day: boolean
           location: string | null
         }
-        // クライアントが書けない列: created_by / updated_by / created_at / updated_at / account_id / is_closed / completed_at / who_lead_id（PR5 まで）
+        // クライアントが書けない列: created_by / updated_by / created_at / updated_at / account_id / is_closed / completed_at（who_lead_id は PR5 で insert を開けた）
         Insert: {
           id?: string
           space_id: string
@@ -2045,6 +2045,7 @@ export interface Database {
           description?: string
           owner_id?: string | null
           who_contact_id?: string | null
+          who_lead_id?: string | null
           what_account_id?: string | null
           what_opportunity_id?: string | null
           activity_date?: string | null

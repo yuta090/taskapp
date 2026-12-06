@@ -1,7 +1,8 @@
 import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent } from '@testing-library/react'
+import { render, screen, fireEvent, act } from '@testing-library/react'
 import { ActivityInspector } from '@/components/crm/ActivityInspector'
+import { resetReminderSaveLockForTests } from '@/components/crm/reminderSaveLock'
 import { event, todo } from './activityFixtures'
 import type { CustomFieldsSectionData } from '@/components/crm/CustomFieldsSection'
 import type { CrmActivity, CrmTaskStatus } from '@/types/database'
@@ -34,7 +35,10 @@ function setup(over: Partial<React.ComponentProps<typeof ActivityInspector>> = {
   )
 }
 
-beforeEach(() => vi.clearAllMocks())
+beforeEach(() => {
+  vi.clearAllMocks()
+  resetReminderSaveLockForTests()
+})
 
 describe('ActivityInspector', () => {
   it('件名・期日・状況・優先度・担当・説明を出し、関連先（商談・取引先）が押せる', () => {
@@ -246,5 +250,116 @@ describe('ActivityInspector — その他の項目', () => {
     unmount()
     setup()
     expect(screen.queryByRole('region', { name: 'その他の項目' })).toBeNull()
+  })
+})
+
+describe('ActivityInspector — アラーム', () => {
+  it('オンにすると、期日の 9:00（日本時間）で保存する', () => {
+    setup()
+    expect(screen.queryByLabelText('アラームの日時')).toBeNull()
+    fireEvent.click(screen.getByLabelText('アラーム'))
+    expect(handlers.onUpdate).toHaveBeenCalledWith({ is_reminder_set: true, reminder_at: '2026-12-10T09:00:00+09:00' })
+  })
+
+  it('期日が無ければ、日本の明日の 9:00 で保存する', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-07T03:00:00Z'))
+    try {
+      setup({}, todo({ id: 't1', activity_date: null }))
+      fireEvent.click(screen.getByLabelText('アラーム'))
+      expect(handlers.onUpdate).toHaveBeenCalledWith({ is_reminder_set: true, reminder_at: '2026-12-08T09:00:00+09:00' })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('オンのときは日時を出し、直して外れると保存する', () => {
+    setup({}, todo({ id: 't1', is_reminder_set: true, reminder_at: '2026-12-10T09:00:00+09:00' }))
+    const input = screen.getByLabelText('アラームの日時')
+    expect(input).toHaveValue('2026-12-10T09:00')
+    fireEvent.change(input, { target: { value: '2026-12-09T17:30' } })
+    fireEvent.blur(input)
+    expect(handlers.onUpdate).toHaveBeenCalledWith({ reminder_at: '2026-12-09T17:30:00+09:00' })
+  })
+
+  it('オンの保存が終わるまでは、日時を変えられない（遅れて届くオンの保存が日時を上書きしないように）', async () => {
+    let finish: () => void = () => {}
+    handlers.onUpdate.mockImplementationOnce(() => new Promise<void>((resolve) => (finish = resolve)))
+    const props = { statuses, owners, related, canEdit: true, canDelete: true, ...handlers }
+    const { rerender } = render(<ActivityInspector activity={todo({ id: 't1' })} {...props} />)
+    fireEvent.click(screen.getByLabelText('アラーム'))
+    // 楽観更新で、日時つきの行に差し替わる
+    rerender(<ActivityInspector activity={todo({ id: 't1', is_reminder_set: true, reminder_at: '2026-12-10T09:00:00+09:00' })} {...props} />)
+    expect(screen.queryByLabelText('アラームの日時')).toBeNull()
+    expect(screen.getByText('2026/12/10 09:00')).toBeInTheDocument()
+    await act(async () => finish())
+    const input = screen.getByLabelText('アラームの日時')
+    fireEvent.change(input, { target: { value: '2026-12-09T17:30' } })
+    fireEvent.blur(input)
+    expect(handlers.onUpdate).toHaveBeenLastCalledWith({ reminder_at: '2026-12-09T17:30:00+09:00' })
+  })
+
+  it('アラームの保存中は、チェックボックスを押しても 2 回目の更新を送らない（遅れて届くオンがオフを上書きしないように）', async () => {
+    let finish: () => void = () => {}
+    handlers.onUpdate.mockImplementationOnce(() => new Promise<void>((resolve) => (finish = resolve)))
+    const props = { statuses, owners, related, canEdit: true, canDelete: true, ...handlers }
+    const { rerender } = render(<ActivityInspector activity={todo({ id: 't1' })} {...props} />)
+    fireEvent.click(screen.getByLabelText('アラーム'))
+    rerender(<ActivityInspector activity={todo({ id: 't1', is_reminder_set: true, reminder_at: '2026-12-10T09:00:00+09:00' })} {...props} />)
+    expect(screen.getByLabelText('アラーム')).toBeDisabled()
+    fireEvent.click(screen.getByLabelText('アラーム'))
+    expect(handlers.onUpdate).toHaveBeenCalledTimes(1)
+    await act(async () => finish())
+    expect(screen.getByLabelText('アラーム')).not.toBeDisabled()
+    fireEvent.click(screen.getByLabelText('アラーム'))
+    expect(handlers.onUpdate).toHaveBeenCalledTimes(2)
+    expect(handlers.onUpdate).toHaveBeenLastCalledWith({ is_reminder_set: false, reminder_at: null })
+  })
+
+  it('アラームの保存中にパネルを閉じて開き直しても、保存が終わるまでチェックボックスを押せない', async () => {
+    let finish: () => void = () => {}
+    handlers.onUpdate.mockImplementationOnce(() => new Promise<void>((resolve) => (finish = resolve)))
+    const props = { statuses, owners, related, canEdit: true, canDelete: true, ...handlers }
+    const first = render(<ActivityInspector activity={todo({ id: 't1' })} {...props} />)
+    fireEvent.click(screen.getByLabelText('アラーム'))
+    first.unmount()
+    render(<ActivityInspector activity={todo({ id: 't1', is_reminder_set: true, reminder_at: '2026-12-10T09:00:00+09:00' })} {...props} />)
+    expect(screen.getByLabelText('アラーム')).toBeDisabled()
+    fireEvent.click(screen.getByLabelText('アラーム'))
+    expect(handlers.onUpdate).toHaveBeenCalledTimes(1)
+    await act(async () => finish())
+    expect(screen.getByLabelText('アラーム')).not.toBeDisabled()
+  })
+
+  it('アラームの日時の保存中も、チェックボックスを押しても更新を送らない', async () => {
+    let finish: () => void = () => {}
+    handlers.onUpdate.mockImplementationOnce(() => new Promise<void>((resolve) => (finish = resolve)))
+    setup({}, todo({ id: 't1', is_reminder_set: true, reminder_at: '2026-12-10T09:00:00+09:00' }))
+    const input = screen.getByLabelText('アラームの日時')
+    fireEvent.change(input, { target: { value: '2026-12-09T17:30' } })
+    fireEvent.blur(input)
+    expect(handlers.onUpdate).toHaveBeenCalledTimes(1)
+    expect(screen.getByLabelText('アラーム')).toBeDisabled()
+    fireEvent.click(screen.getByLabelText('アラーム'))
+    expect(handlers.onUpdate).toHaveBeenCalledTimes(1)
+    await act(async () => finish())
+    expect(screen.getByLabelText('アラーム')).not.toBeDisabled()
+  })
+
+  it('オフにすると、時刻も消して保存する', () => {
+    setup({}, todo({ id: 't1', is_reminder_set: true, reminder_at: '2026-12-10T09:00:00+09:00' }))
+    fireEvent.click(screen.getByLabelText('アラーム'))
+    expect(handlers.onUpdate).toHaveBeenCalledWith({ is_reminder_set: false, reminder_at: null })
+  })
+
+  it('見るだけの人には入力欄を出さず、日時だけ見せる', () => {
+    setup({ canEdit: false }, todo({ id: 't1', is_reminder_set: true, reminder_at: '2026-12-10T09:00:00+09:00' }))
+    expect(screen.queryByLabelText('アラーム')).toBeNull()
+    expect(screen.getByText('2026/12/10 09:00')).toBeInTheDocument()
+  })
+
+  it('行動（Event）にはアラームを出さない', () => {
+    setup({}, event({ id: 'e1' }))
+    expect(screen.queryByLabelText('アラーム')).toBeNull()
   })
 })

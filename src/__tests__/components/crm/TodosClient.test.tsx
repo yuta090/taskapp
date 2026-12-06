@@ -5,6 +5,8 @@ import { TodosClient } from '@/app/(internal)/[orgId]/project/[spaceId]/crm/todo
 import { event, todo } from './activityFixtures'
 import type { CrmAccount, CrmActivity, CrmContact, CrmOpportunity, CrmTaskStatus } from '@/types/database'
 import { parseCsv } from '@/lib/crm/csv'
+import { NEXT_TODO_SUBJECT } from '@/lib/crm/nextTodo'
+import { toast } from 'sonner'
 
 /**
  * ToDo タブ（期日で 期限切れ / 今日 / 今後 / 期日なし に分けた一覧 + Inspector）。
@@ -97,7 +99,7 @@ vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({
 vi.mock('@/lib/hooks/useSpaceMembers', () => ({ useSpaceMembers: (...a: unknown[]) => mockMembers(...a) }))
 vi.mock('@/components/layout/AppShell', () => ({ useInspector: () => ({ setInspector }) }))
 vi.mock('next/navigation', () => ({ useSearchParams: () => searchParamsRef.current }))
-vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
+vi.mock('sonner', () => ({ toast: Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn() }) }))
 // jsdom には高さが無く、仮想化すると 1 行も描かれない。ここでは全行を描く
 vi.mock('@tanstack/react-virtual', () => ({
   useVirtualizer: ({ count }: { count: number }) => ({
@@ -120,13 +122,13 @@ const OPPS = [{ id: 'p1', name: '基幹刷新', account_id: 'a1', stage_name: 'q
 
 // 今日は日本の 2026-12-04
 const ACTIVITIES: CrmActivity[] = [
-  todo({ id: 'over', subject: '期限切れの件', activity_date: '2026-12-01', owner_id: ME, what_opportunity_id: 'p1', who_contact_id: 'c1' }),
-  todo({ id: 'today', subject: '今日の件', activity_date: '2026-12-04', owner_id: ME, what_opportunity_id: null, what_account_id: 'a1', who_contact_id: null }),
-  todo({ id: 'later', subject: '来週の件', activity_date: '2026-12-10', owner_id: ME, status: 'in_progress' }),
-  todo({ id: 'none', subject: '期日なしの件', activity_date: null, owner_id: ME }),
-  todo({ id: 'other', subject: '山田さんの件', activity_date: '2026-12-02', owner_id: 'u-yamada' }),
-  todo({ id: 'done', subject: '終わった件', activity_date: '2026-11-30', owner_id: ME, is_closed: true, status: 'completed', completed_at: '2026-12-02T01:00:00Z' }),
-  todo({ id: 'old-done', subject: '昔に終わった件', owner_id: ME, is_closed: true, status: 'completed', completed_at: '2026-09-01T01:00:00Z' }),
+  todo({ id: 'over', subject: '期限切れの件', activity_date: '2026-12-01', owner_id: ME, what_opportunity_id: 'p1', account_id: null, who_contact_id: 'c1' }),
+  todo({ id: 'today', subject: '今日の件', activity_date: '2026-12-04', owner_id: ME, what_opportunity_id: null, what_account_id: 'a1', account_id: 'a1', who_contact_id: null }),
+  todo({ id: 'later', subject: '来週の件', activity_date: '2026-12-10', owner_id: ME, status: 'in_progress', account_id: null }),
+  todo({ id: 'none', subject: '期日なしの件', activity_date: null, owner_id: ME, account_id: null }),
+  todo({ id: 'other', subject: '山田さんの件', activity_date: '2026-12-02', owner_id: 'u-yamada', account_id: null }),
+  todo({ id: 'done', subject: '終わった件', activity_date: '2026-11-30', owner_id: ME, is_closed: true, status: 'completed', completed_at: '2026-12-02T01:00:00Z', account_id: null }),
+  todo({ id: 'old-done', subject: '昔に終わった件', owner_id: ME, is_closed: true, status: 'completed', completed_at: '2026-09-01T01:00:00Z', account_id: null }),
 ]
 
 function setup(
@@ -339,6 +341,85 @@ describe('TodosClient — 完了（ワンクリック）', () => {
   it('見るだけの人には、四角を押せない形で出す', () => {
     setup({ canWrite: false })
     expect(screen.getByRole('button', { name: '「今日の件」を完了にする' })).toBeDisabled()
+  })
+})
+
+describe('TodosClient — 完了のあとの「次の ToDo を作る」', () => {
+  const nextAction = () => {
+    const call = vi.mocked(toast).mock.calls.find(([, opts]) => (opts as { action?: unknown } | undefined)?.action)
+    return (call?.[1] as { action: { label: string; onClick: () => void } } | undefined)?.action
+  }
+
+  it('同じ関連先に未完了の ToDo が他に無ければ、完了のあとに出す。押すと関連先を引き継いで作り、Inspector を開く', async () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '「今日の件」を完了にする' }))
+    await waitFor(() => expect(nextAction()).toBeDefined())
+    expect(nextAction()!.label).toBe('次の ToDo を作る')
+    nextAction()!.onClick()
+    await waitFor(() =>
+      expect(createTodo).toHaveBeenCalledWith({ subject: NEXT_TODO_SUBJECT, owner_id: ME, what_account_id: 'a1' })
+    )
+    await waitFor(() => expect(setInspector).toHaveBeenCalled())
+  })
+
+  it('商談と責任者も引き継ぐ', async () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '「期限切れの件」を完了にする' }))
+    await waitFor(() => expect(nextAction()).toBeDefined())
+    nextAction()!.onClick()
+    await waitFor(() =>
+      expect(createTodo).toHaveBeenCalledWith({
+        subject: NEXT_TODO_SUBJECT,
+        owner_id: ME,
+        what_opportunity_id: 'p1',
+        who_contact_id: 'c1',
+      })
+    )
+  })
+
+  it('同じ商談に未完了の ToDo が他にあれば出さない', async () => {
+    const twin = todo({ id: 'twin', subject: '同じ商談の別件', owner_id: 'u-yamada', what_opportunity_id: 'p1', account_id: null })
+    setup({ activities: [...ACTIVITIES, twin] })
+    fireEvent.click(screen.getByRole('button', { name: '「期限切れの件」を完了にする' }))
+    await waitFor(() => expect(updateActivity).toHaveBeenCalled())
+    expect(nextAction()).toBeUndefined()
+  })
+
+  it('完了の一覧から未完了に戻したときは出さない', async () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '完了（30日）' }))
+    fireEvent.click(screen.getByRole('button', { name: '「終わった件」を未完了に戻す' }))
+    await waitFor(() => expect(updateActivity).toHaveBeenCalled())
+    expect(nextAction()).toBeUndefined()
+  })
+
+  it('完了にできなかったときは出さない', async () => {
+    updateActivity.mockRejectedValueOnce(new Error('失敗'))
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '「今日の件」を完了にする' }))
+    await waitFor(() => expect(toast.error).toHaveBeenCalled())
+    expect(nextAction()).toBeUndefined()
+  })
+
+  it('未完了の一覧が打ち切られているときは、判定できないので出さない', async () => {
+    setup({ openTruncated: true })
+    fireEvent.click(screen.getByRole('button', { name: '「今日の件」を完了にする' }))
+    await waitFor(() => expect(updateActivity).toHaveBeenCalled())
+    expect(nextAction()).toBeUndefined()
+  })
+
+  it('未完了の一覧がまだ読み込み中のときは、判定できないので出さない', async () => {
+    setup({ openPending: true, pending: false })
+    fireEvent.click(screen.getByRole('button', { name: '「今日の件」を完了にする' }))
+    await waitFor(() => expect(updateActivity).toHaveBeenCalled())
+    expect(nextAction()).toBeUndefined()
+  })
+
+  it('未完了の一覧の取得に失敗しているときは、判定できないので出さない', async () => {
+    setup({ openLoadingError: true })
+    fireEvent.click(screen.getByRole('button', { name: '「今日の件」を完了にする' }))
+    await waitFor(() => expect(updateActivity).toHaveBeenCalled())
+    expect(nextAction()).toBeUndefined()
   })
 })
 

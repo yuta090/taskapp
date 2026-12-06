@@ -28,6 +28,12 @@ export const OPPORTUNITY_STAGES_KEY_VERSION = 'v2'
 /** 活動（ToDo）の一覧の形が変わったら上げる */
 export const ACTIVITIES_KEY_VERSION = 'v1'
 
+/**
+ * 未完了の ToDo の一覧の形が変わったら上げる。
+ * v2: 配列から { rows, truncated } に変えた（保存済みの古い配列を新しい形として読まないため）
+ */
+export const OPEN_ACTIVITIES_KEY_VERSION = 'v2'
+
 /** ToDo の状況の一覧の形が変わったら上げる（v2 の理由は OPPORTUNITY_STAGES_KEY_VERSION と同じ） */
 export const TASK_STATUSES_KEY_VERSION = 'v2'
 
@@ -71,9 +77,9 @@ export const crmQueryKeys = {
   /**
    * space の未完了の ToDo だけ（Task・is_closed=false。抜け漏れの判定と ToDo タブの「未完了」用）。
    * 全件（作った新しい順 10,000 件）に入らない古い未完了の ToDo が落ちないよう、別に読む。
-   * 形は activities と同じなので ACTIVITIES_KEY_VERSION を共有する
+   * 形は { rows, truncated }（activities と違う）ので OPEN_ACTIVITIES_KEY_VERSION を使う
    */
-  openActivities: (spaceId: string) => ['crm', 'activities-open', spaceId, ACTIVITIES_KEY_VERSION] as const,
+  openActivities: (spaceId: string) => ['crm', 'activities-open', spaceId, OPEN_ACTIVITIES_KEY_VERSION] as const,
   /** space の ToDo の状況（全件。数は 5 前後なのでページ分けしない） */
   taskStatuses: (spaceId: string) => ['crm', 'task-statuses', spaceId, TASK_STATUSES_KEY_VERSION] as const,
   /** space のカスタム項目の定義（全種類・全件。数は種類ごとに 100 個まで） */
