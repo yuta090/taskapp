@@ -35,6 +35,11 @@ describe('describeImportError', () => {
     expect(describeImportError('22003', 'x')).toBe('数値が大きすぎます')
     expect(describeImportError('23505', 'x')).toBe('すでにある値と重なっています')
     expect(describeImportError('23503', 'x')).toBe('つながる先（担当者など）が見つかりません')
+    expect(
+      describeImportError('23503', 'insert or update on table "crm_opportunities" violates foreign key constraint "crm_opportunities_stage_fkey"')
+    ).toContain('商談のフェーズ')
+    expect(describeImportError('23503', 'violates foreign key constraint "crm_leads_status_fkey"')).toContain('リードの状況')
+    expect(describeImportError('23503', 'violates foreign key constraint "crm_activities_status_fkey"')).toContain('ToDo の状況')
   })
 
   it('知らないものは Postgres の原文のまま出す', () => {

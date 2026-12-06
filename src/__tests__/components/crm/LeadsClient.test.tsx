@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, within, waitFor, act } from '@testing-library/react'
 import { LeadsClient } from '@/app/(internal)/[orgId]/project/[spaceId]/crm/leads/LeadsClient'
 import type { CrmAccount, CrmLead, CrmLeadStatus } from '@/types/database'
+import { parseCsv } from '@/lib/crm/csv'
 
 /**
  * リードタブ（一覧 + Inspector）。
@@ -42,6 +43,7 @@ vi.mock('@/lib/hooks/useCrmLeads', () => ({
 }))
 vi.mock('@/lib/hooks/useCrmCustomFieldDefs', () => ({
   useCrmCustomFieldDefs: () => ({ defs: [], defsOf: () => [], isPending: false, isLoadingError: false, error: null }),
+  useCrmCustomFieldDefsLoader: () => async () => [],
 }))
 vi.mock('@/lib/hooks/useCrmCustomFieldValue', () => ({ useCrmCustomFieldValue: () => vi.fn() }))
 vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({ useCrmLeadStatuses: (...a: unknown[]) => mockLeadStatuses(...a) }))
@@ -590,5 +592,51 @@ describe('LeadsClient — 上限を超えた space のサーバー検索', () =>
       vi.advanceTimersByTime(600)
     })
     expect(screen.getByTestId('crm-server-search-has-more')).toHaveTextContent('検索語を足してください')
+  })
+})
+
+// 一覧の「CSV で書き出す」: 保存は差し替えて、書き出した中身を見る
+const mockDownload = vi.fn()
+vi.mock('@/lib/crm/download', () => ({ downloadTextFile: (...a: unknown[]) => mockDownload(...a) }))
+
+async function exportedCsv() {
+  await waitFor(() => expect(mockDownload).toHaveBeenCalled())
+  const [fileName, text] = mockDownload.mock.calls[0] as [string, string]
+  const [headers, ...rows] = parseCsv(text)
+  return { fileName, headers, rows, cell: (row: number, header: string) => rows[row][headers.indexOf(header)] }
+}
+
+describe('LeadsClient — CSV で書き出す', () => {
+  it('いま出ている行の全件を書き出す', async () => {
+    setup()
+    const button = screen.getByRole('button', { name: 'CSV で書き出す' })
+    expect(button).toHaveAttribute('title', expect.stringContaining('3 件'))
+    fireEvent.click(button)
+    const { fileName, rows, cell } = await exportedCsv()
+    expect(fileName).toMatch(/^crm-lead-\d{8}-\d{4}\.csv$/)
+    expect(rows).toHaveLength(3)
+    const suzuki = rows.findIndex((_, i) => cell(i, 'Id') === 'l1')
+    expect(cell(suzuki, 'Company')).toBe('株式会社アルファ')
+  })
+
+  it('「取引開始済みも」を付けても、取引開始済みの行は書き出さない（注記を出す）', async () => {
+    setup()
+    expect(screen.queryByText('取引開始済みのリードは書き出しません')).toBeNull()
+    fireEvent.click(screen.getByLabelText(/取引開始済みも/))
+    expect(screen.getByText('取引開始済みのリードは書き出しません')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'CSV で書き出す' }))
+    const { rows, cell } = await exportedCsv()
+    expect(rows).toHaveLength(3)
+    expect(rows.map((_, i) => cell(i, 'Id'))).not.toContain('l9')
+  })
+
+  it('0 件のときは押せない', () => {
+    setup({ leads: [], converted: [] })
+    expect(screen.getByRole('button', { name: 'CSV で書き出す' })).toBeDisabled()
+  })
+
+  it('見るだけの人でも押せる', () => {
+    setup({ canWrite: false })
+    expect(screen.getByRole('button', { name: 'CSV で書き出す' })).toBeEnabled()
   })
 })

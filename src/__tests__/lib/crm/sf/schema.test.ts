@@ -43,8 +43,8 @@ describe('SF_SCHEMAS', () => {
 
   it.each(SF_OBJECT_NAMES.map((n) => [n]))('%s: 項目の列が、DB の許可リスト（書ける列・参照の鍵・id・sf_id）に入っている', (name: SfObjectName) => {
     const rpc = readRpcAllowList()[name]
-    // WhatId / WhoId は先頭の文字で参照の鍵を分けてから送る（fromSf.ts）。画面側だけの仮の列
-    const virtual = new Set(['what_ref', 'who_ref'])
+    // WhatId / WhoId は種類（What.Type / Who.Type）か先頭の文字で参照の鍵を分けてから送る（fromSf.ts）。画面側だけの仮の列
+    const virtual = new Set(['what_ref', 'who_ref', 'what_type', 'who_type'])
     const allowed = new Set([...rpc.cols, ...rpc.refs, 'id', 'sf_id'])
     for (const f of SF_SCHEMAS[name].fields) {
       if (virtual.has(f.column)) continue

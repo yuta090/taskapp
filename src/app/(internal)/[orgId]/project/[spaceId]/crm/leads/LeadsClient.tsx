@@ -15,6 +15,7 @@ import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
 import { useCrmServerSearch } from '@/lib/hooks/useCrmServerSearch'
 import { useDebouncedValue } from '@/lib/hooks/useDebouncedValue'
 import { ServerSearchStatus } from '@/components/crm/ServerSearchStatus'
+import { CsvExportButton } from '@/components/crm/CsvExportButton'
 import { CRM_SEARCH_DEBOUNCE_MS, isServerSearchQuery, overlayLocalRows } from '@/lib/crm/serverSearch'
 import type { OwnerFilter } from '@/lib/crm/accountSearch'
 import { isLeadUntouched, LEAD_UNTOUCHED_LABEL } from '@/lib/crm/followUp'
@@ -184,6 +185,8 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
       }),
     [sourceRows, activeQuery, ownerFilter, meId, statusView, includeConverted, defaultStatusName]
   )
+  // 書き出すのは未変換のリードだけ（取引開始済みは取り込むと、ふつうのリードに戻ってしまうため）
+  const exportRows = useMemo(() => visible.filter((l) => !l.is_converted), [visible])
 
   // 右の Inspector（取引の開始のパネルもここ）
   useCrmInspector({
@@ -299,6 +302,10 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
 
       <div className="flex items-center gap-4 px-4 py-1.5 border-b border-gray-100 text-xs text-gray-500">
         <span className="tabular-nums">{visible.length} 件</span>
+        <div className="ml-auto flex items-center gap-2">
+          {includeConverted && <span className="text-[11px] text-gray-400">取引開始済みのリードは書き出しません</span>}
+          <CsvExportButton spaceId={spaceId} sobject="Lead" rows={exportRows} />
+        </div>
       </div>
 
       {useServerSearch && (

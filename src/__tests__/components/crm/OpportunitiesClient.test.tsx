@@ -5,6 +5,7 @@ import { OpportunitiesClient } from '@/app/(internal)/[orgId]/project/[spaceId]/
 import { todo } from './activityFixtures'
 import { toast } from 'sonner'
 import type { CrmAccount, CrmActivity, CrmContact, CrmOpportunity, CrmOpportunityContactRole, CrmOpportunityStage } from '@/types/database'
+import { parseCsv } from '@/lib/crm/csv'
 
 /**
  * 商談タブ（一覧 + Inspector）。
@@ -97,6 +98,7 @@ vi.mock('@/lib/hooks/useCrmLeads', () => ({
 }))
 vi.mock('@/lib/hooks/useCrmCustomFieldDefs', () => ({
   useCrmCustomFieldDefs: () => ({ defs: [], defsOf: () => [], isPending: false, isLoadingError: false, error: null }),
+  useCrmCustomFieldDefsLoader: () => async () => [],
 }))
 vi.mock('@/lib/hooks/useCrmCustomFieldValue', () => ({ useCrmCustomFieldValue: () => vi.fn() }))
 vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({
@@ -925,5 +927,45 @@ describe('OpportunitiesClient — 責任者の節', () => {
     expect(within(region).queryByRole('button', { name: '責任者を追加' })).toBeNull()
     expect(within(region).queryByRole('combobox')).toBeNull()
     expect(within(region).queryByRole('button', { name: '田中 太郎を外す' })).toBeNull()
+  })
+})
+
+// 一覧の「CSV で書き出す」: 保存は差し替えて、書き出した中身を見る
+const mockDownload = vi.fn()
+vi.mock('@/lib/crm/download', () => ({ downloadTextFile: (...a: unknown[]) => mockDownload(...a) }))
+
+async function exportedCsv() {
+  await waitFor(() => expect(mockDownload).toHaveBeenCalled())
+  const [fileName, text] = mockDownload.mock.calls[0] as [string, string]
+  const [headers, ...rows] = parseCsv(text)
+  return { fileName, headers, rows, cell: (row: number, header: string) => rows[row][headers.indexOf(header)] }
+}
+
+describe('OpportunitiesClient — CSV で書き出す', () => {
+  it('いま出ている行の全件を書き出す。取引先は uuid と名前の両方が入る', async () => {
+    setup()
+    const button = screen.getByRole('button', { name: 'CSV で書き出す' })
+    const shown = idsShown().length
+    expect(button).toHaveAttribute('title', expect.stringContaining(`${shown} 件`))
+    fireEvent.click(button)
+    const { fileName, headers, rows, cell } = await exportedCsv()
+    expect(fileName).toMatch(/^crm-opportunity-\d{8}-\d{4}\.csv$/)
+    expect(rows).toHaveLength(shown)
+    const kikan = rows.findIndex((_, i) => cell(i, 'Name') === '基幹刷新')
+    expect(cell(kikan, 'AccountId')).toBe('a1')
+    expect(cell(kikan, 'Account.Name')).toBe('株式会社アルファ')
+    expect(cell(kikan, 'Amount')).toBe('3000000')
+    expect(cell(kikan, 'CloseDate')).toBe('2026-12-20')
+    expect(headers.indexOf('AccountId')).toBeLessThan(headers.indexOf('Account.Name'))
+  })
+
+  it('0 件のときは押せない', () => {
+    setup({ opps: [] })
+    expect(screen.getByRole('button', { name: 'CSV で書き出す' })).toBeDisabled()
+  })
+
+  it('見るだけの人でも押せる', () => {
+    setup({ canWrite: false })
+    expect(screen.getByRole('button', { name: 'CSV で書き出す' })).toBeEnabled()
   })
 })

@@ -46,6 +46,13 @@ const CODE_TEXT: Record<string, string> = {
   '42501': 'この列は書けません',
 }
 
+/** 移す先に無い名前（フェーズ・リード状況・ToDo の状況）を指す外部キー。メッセージに制約の名前が入る */
+const FK_TEXT: ReadonlyArray<readonly [string, string]> = [
+  ['crm_opportunities_stage_fkey', '商談のフェーズが、この space にありません（設定でフェーズを追加するか、名前を合わせてください）'],
+  ['crm_leads_status_fkey', 'リードの状況が、この space にありません（設定でリード状況を追加するか、名前を合わせてください）'],
+  ['crm_activities_status_fkey', 'ToDo の状況が、この space にありません（設定で ToDo の状況を追加するか、名前を合わせてください）'],
+]
+
 /** 行ごとの失敗の理由を、画面に出す日本語にする */
 export function describeImportError(code: string, message: string): string {
   if (message === 'not_found') return 'Id に合う行がありません'
@@ -58,6 +65,11 @@ export function describeImportError(code: string, message: string): string {
   if (ref) {
     const label = REF_LABELS[ref[2]] ?? ref[2]
     return ref[1] === 'not_found' ? `${label}が見つかりません` : `${label}が複数見つかり、1 つに決まりません`
+  }
+
+  if (code === '23503') {
+    const fk = FK_TEXT.find(([name]) => message.includes(name))
+    if (fk) return fk[1]
   }
 
   if (CODE_TEXT[code]) return CODE_TEXT[code]

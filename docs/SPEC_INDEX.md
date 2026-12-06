@@ -47,6 +47,7 @@
 | **Settings UX** | `spec/SETTINGS_UX_SPEC.md` | 設定画面リデザイン（Phase 1-5） |
 | **AI Estimation & Risk** | `spec/AI_ESTIMATION_RISK_SPEC.md` | AI見積もり支援・リスク予測 |
 | **Task Export & API Keys** | `spec/TASK_EXPORT_API_KEYS_SPEC.md` | CSVエクスポート・APIキー・MCPツール |
+| **CRM CSV Export** | `spec/CRM_CSV_EXPORT.md` | CRM 一覧 5 つの CSV 書き出し（取り込めば元に戻る形・CSV インジェクション対策・別プロジェクトへの引っ越し手順） |
 | **UX Features** | `spec/UX_FEATURES_SPEC.md` | キーボードショートカット・コマンドパレット・オンボーディング |
 | **Task Hierarchy** | `spec/MULTI_LEVEL_HIERARCHY_SPEC.md` | 多階層タスク（最大10階層・現行） |
 | **Subtask Hierarchy (旧)** | `spec/SUBTASK_HIERARCHY_SPEC.md` | 親子タスク階層（1レベル・v2.1で廃止、履歴） |
