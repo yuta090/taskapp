@@ -371,6 +371,14 @@ describe('sf_id の列（TaskAppSfId）とカスタム項目の SfId__c', () => 
     expect(imported[0]).toEqual({ id: ACC1, name: 'A社', custom_fields: { SfId__c: 'external-value' } })
   })
 
+  it('sf_id が uuid の形でも往復で sf_id のまま戻り、id（Id の列）とは別になる（移すときも id にならない）', () => {
+    const { imported } = roundTrip('Account', [{ id: ACC1, name: 'A社', sf_id: ACC2 }])
+    expect(imported[0]).toEqual({ id: ACC1, name: 'A社', sf_id: ACC2 })
+    const [headers, ...cells] = parseCsv(toCsv('Account', [{ id: ACC1, name: 'A社', sf_id: ACC2 }]))
+    const moved = convertRows('Account', headers, cells, skipUuidColumns(headers, autoMapHeaders('Account', headers)))
+    expect(moved[0]).toEqual({ name: 'A社', sf_id: ACC2 })
+  })
+
   it('別のプロジェクトから移すときも TaskAppSfId は残り（sf_id）、Id だけ外れる。SfId__c はカスタム値のまま', () => {
     const text = toCsv('Account', [{ id: ACC1, name: 'A社', sf_id: SF, custom_fields: { SfId__c: 'custom-value' } }])
     const [headers, ...cells] = parseCsv(text)

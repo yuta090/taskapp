@@ -19,6 +19,7 @@ import {
   convertRowChecked,
   CUSTOM_TARGET,
   fieldTarget,
+  SFID_TARGET,
   SKIP_TARGET,
   skipUuidColumns,
   type ImportRow,
@@ -98,6 +99,7 @@ function targetValue(target: MappingTarget): string {
 
 function targetFromValue(value: string): MappingTarget {
   if (value === 'custom') return CUSTOM_TARGET
+  if (value === 'sfid') return SFID_TARGET
   if (value.startsWith('field:')) return fieldTarget(value.slice('field:'.length))
   return SKIP_TARGET
 }
@@ -222,7 +224,8 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
     (sf: string) => targets.some((t) => t.kind === 'field' && t.sf === sf),
     [targets]
   )
-  const idAvailable = isMapped('Id')
+  // 外部 ID（sf_id）の列も、Id で照合に使える
+  const idAvailable = isMapped('Id') || targets.some((t) => t.kind === 'sfid')
   const keyAvailable = schema.match.requires.every(isMapped)
   const defaultMode: MatchMode = idAvailable ? 'id' : keyAvailable ? 'key' : 'none'
   const mode: MatchMode =
@@ -468,6 +471,7 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
                           >
                             <option value="skip">取り込まない</option>
                             <option value="custom">カスタム項目として保存</option>
+                            <option value="sfid">外部 ID（sf_id）</option>
                             <optgroup label={`${schema.label}の項目`}>
                               {schema.fields.map((f) => (
                                 <option key={f.sf} value={`field:${f.sf}`}>

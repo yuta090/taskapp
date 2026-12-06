@@ -167,7 +167,7 @@ describe('別のプロジェクトから移す', () => {
     expect(screen.getByLabelText('「ParentId」の取り込み先')).toHaveValue('skip')
     expect(screen.getByLabelText('「Parent.Name」の取り込み先')).toHaveValue('field:Parent.Name')
     expect(screen.getByLabelText('「OwnerId」の取り込み先')).toHaveValue('field:OwnerId')
-    expect(screen.getByLabelText('「TaskAppSfId」の取り込み先')).toHaveValue('field:Id')
+    expect(screen.getByLabelText('「TaskAppSfId」の取り込み先')).toHaveValue('sfid')
   })
 
   it('説明に、同じ TaskAppSfId の行は更新すると書く（行は新規に作る、とは書かない）', async () => {
@@ -265,6 +265,20 @@ describe('別のプロジェクトから移す', () => {
     fireEvent.click(screen.getByRole('button', { name: '予行' }))
     await waitFor(() => expect(mockRun).toHaveBeenCalled())
     expect(mockRun.mock.calls[0][0].rows).toEqual([{ name: '子会社', parent_ref: '親会社' }])
+  })
+
+  it('TaskAppSfId の列は「外部 ID（sf_id）」と表示し、値が uuid の形でも id にせず sf_id で送る（オンでもオフでも）', async () => {
+    const uuid = '0b7a2c1e-5d34-4a52-9f0e-3c6a1d8e4b21'
+    setup()
+    await choose(csvFile(`Id,Name,TaskAppSfId\n${uuid},A社,${uuid}\n`))
+    const select = screen.getByLabelText('「TaskAppSfId」の取り込み先')
+    expect(select).toHaveValue('sfid')
+    expect(within(select).getByRole('option', { name: '外部 ID（sf_id）' })).toBeInTheDocument()
+    fireEvent.click(screen.getByLabelText(MOVE))
+    expect(select).toHaveValue('sfid')
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    await waitFor(() => expect(mockRun).toHaveBeenCalled())
+    expect(mockRun.mock.calls[0][0].rows).toEqual([{ name: 'A社', sf_id: uuid }])
   })
 })
 

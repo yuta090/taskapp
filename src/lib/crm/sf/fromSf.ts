@@ -15,7 +15,7 @@
  * - 書き出し（toCsv.ts）が CSV インジェクション対策で文字列の先頭に付けた `'` は、取り込みで外す
  *   （`'` の直後が `=` `+` `-` `@` タブ・CR のときだけ）
  */
-import { validateCustomFieldValue, type CustomFieldDefShape } from '@/lib/crm/customFields'
+import { CUSTOM_FIELD_RESERVED_API_NAMES, validateCustomFieldValue, type CustomFieldDefShape } from '@/lib/crm/customFields'
 import { unescapeCsvInjection } from '@/lib/crm/sf/csvInjection'
 import { plainNumberText } from '@/lib/crm/sf/numberText'
 import {
@@ -31,10 +31,13 @@ import {
 export type MappingTarget =
   | { kind: 'field'; sf: string }
   | { kind: 'custom' }
+  /** 外部 ID（sf_id）。値が uuid の形でも、id ではなく常に sf_id に入れる（書き出しの TaskAppSfId 列） */
+  | { kind: 'sfid' }
   | { kind: 'skip' }
 
 export const SKIP_TARGET: MappingTarget = { kind: 'skip' }
 export const CUSTOM_TARGET: MappingTarget = { kind: 'custom' }
+export const SFID_TARGET: MappingTarget = { kind: 'sfid' }
 export const fieldTarget = (sf: string): MappingTarget => ({ kind: 'field', sf })
 
 export type ImportRow = Record<string, unknown>
@@ -217,7 +220,7 @@ const UUID_COLUMN_HEADERS = new Set(['id', 'parentid', 'accountid', 'whatid', 'w
 /**
  * 「別のプロジェクトから移す」: Id と uuid の参照列（ParentId / AccountId / WhatId / WhoId / ContactId / OpportunityId）を「取り込まない」にする。
  * uuid は元の space の行を指すので、移した先では使えない。名前の列（Parent.Name など）で結ばれ、行は新規になる。
- * TaskAppSfId（書き出しの sf_id の列。Id の項目に対応づけた列）は見出しで判定するので残る。もとの配列は書き換えない。
+ * TaskAppSfId（書き出しの sf_id の列。外部 ID の項目に対応づけた列）は見出しで判定するので残る。もとの配列は書き換えない。
  * オフに戻すときは autoMapHeaders をやり直す。
  */
 export function skipUuidColumns(headers: readonly string[], targets: readonly MappingTarget[]): MappingTarget[] {
@@ -230,8 +233,8 @@ export function skipUuidColumns(headers: readonly string[], targets: readonly Ma
 export function autoMapHeader(sobject: SfObjectName, header: string): MappingTarget {
   const h = cleanHeader(header)
   if (h === '') return SKIP_TARGET
-  // 書き出しの sf_id の列。SF の Id なら sf_id として戻る（`SfId__c` は、これまでどおりカスタム項目）
-  if (h.toLowerCase() === TASKAPP_SF_ID_HEADER.toLowerCase()) return fieldTarget('Id')
+  // 書き出しの sf_id の列。値が uuid の形でも常に sf_id に入れる（`SfId__c` は、これまでどおりカスタム項目）
+  if (h.toLowerCase() === TASKAPP_SF_ID_HEADER.toLowerCase()) return SFID_TARGET
   const field = findFieldBySfName(sobject, h) ?? findFieldByLabel(sobject, h)
   if (field) return fieldTarget(field.sf)
   if (findReadOnlyByName(sobject, h)) return SKIP_TARGET
@@ -267,6 +270,9 @@ export interface ConvertOptions {
 }
 
 export const MOVE_NO_DEFINITION_MESSAGE = 'この項目は移行先に定義がありません。先に設定で作ってください'
+/** 予約された API 名（SfId__c など）は、定義を作れない */
+export const MOVE_RESERVED_NAME_MESSAGE =
+  'この見出しは予約された API 名で、定義を作れません。見出しを予約されていない API 名に変え、移行先にその名前で定義を作ってください'
 
 /** 元の WhatId / WhoId（移すときは取り込まない列）の値。見出しの綴りの大文字小文字は問わない */
 function sourceRefValue(headers: readonly string[], cells: readonly string[], name: MoveRefCheck['source']): string {
@@ -357,13 +363,20 @@ export function convertRowChecked(
       if (key === '') continue
       const def = index?.get(key.toLowerCase())
       if (!def) {
-        if (options.move) errors.push({ header: key, message: MOVE_NO_DEFINITION_MESSAGE })
+        if (options.move) {
+          const reserved = CUSTOM_FIELD_RESERVED_API_NAMES.includes(key.toLowerCase())
+          errors.push({ header: key, message: reserved ? MOVE_RESERVED_NAME_MESSAGE : MOVE_NO_DEFINITION_MESSAGE })
+        }
         setOnce(custom, key, raw)
         continue
       }
       const cell = convertCustomCell(def, raw)
       if (cell.error) errors.push({ header: key, message: cell.error })
       setOnce(custom, def.api_name, cell.value)
+      continue
+    }
+    if (target.kind === 'sfid') {
+      setOnce(out, 'sf_id', raw)
       continue
     }
     const field = findFieldBySfName(sobject, target.sf)

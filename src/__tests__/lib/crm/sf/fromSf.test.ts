@@ -18,6 +18,8 @@ import {
   skipUuidColumns,
   unescapeCsvInjection,
   MOVE_NO_DEFINITION_MESSAGE,
+  MOVE_RESERVED_NAME_MESSAGE,
+  SFID_TARGET,
   type CustomDefs,
   type MappingTarget,
 } from '@/lib/crm/sf/fromSf'
@@ -669,12 +671,27 @@ describe('全角の記号・先頭の改行の取り込み側', () => {
 })
 
 describe('TaskAppSfId（書き出しの sf_id の列）と SfId__c', () => {
-  it('TaskAppSfId は Id の項目に対応づけ（大文字小文字は無視）、SF の Id なら sf_id として戻る', () => {
-    expect(autoMapHeaders('Account', ['Id', 'TaskAppSfId'])).toEqual([fieldTarget('Id'), fieldTarget('Id')])
-    expect(autoMapHeaders('Account', ['Name', 'taskappsfid'])).toEqual([fieldTarget('Name'), fieldTarget('Id')])
-    expect(convertAuto('Account', ['Id', 'TaskAppSfId'], [UUID, '001xx0000000001'])).toEqual({ id: UUID, sf_id: '001xx0000000001' })
-    // Id の列が「取り込まない」でも sf_id だけは戻る（別のプロジェクトから移す）
-    expect(convertRow('Account', ['Id', 'TaskAppSfId'], [UUID, '001xx'], [SKIP_TARGET, fieldTarget('Id')])).toEqual({ sf_id: '001xx' })
+  it('TaskAppSfId は外部 ID（sf_id）の項目に対応づける（大文字小文字は無視）', () => {
+    expect(autoMapHeaders('Account', ['Id', 'TaskAppSfId'])).toEqual([fieldTarget('Id'), SFID_TARGET])
+    expect(autoMapHeaders('Account', ['Name', 'taskappsfid'])).toEqual([fieldTarget('Name'), SFID_TARGET])
+  })
+
+  it('値が uuid の形でも sf_id に入れ、id には入れない（MCP は uuid の形の sf_id も保存できる）', () => {
+    expect(convertAuto('Account', ['TaskAppSfId'], [UUID])).toEqual({ sf_id: UUID })
+    // 同じ space（Id の列もある）: Id の uuid は id、TaskAppSfId の uuid の形は sf_id。列の並びに左右されない
+    const other = '1c8b3d2f-6e45-4b63-8a1f-4d7b2e9f5c32'
+    expect(convertAuto('Account', ['Id', 'TaskAppSfId'], [UUID, other])).toEqual({ id: UUID, sf_id: other })
+    expect(convertAuto('Account', ['TaskAppSfId', 'Id'], [other, UUID])).toEqual({ id: UUID, sf_id: other })
+    // 別のプロジェクトから移す（Id の列は取り込まない）: 移行先の内部 id と一致しても id にならない
+    const headers = ['Id', 'Name', 'TaskAppSfId']
+    const moved = convertRow('Account', headers, [UUID, 'A社', UUID], skipUuidColumns(headers, autoMapHeaders('Account', headers)))
+    expect(moved).toEqual({ name: 'A社', sf_id: UUID })
+    expect(moved).not.toHaveProperty('id')
+  })
+
+  it('SF の通常の Id 列（uuid でない値）は、これまでどおり sf_id になる。uuid の値は id', () => {
+    expect(convertAuto('Account', ['Id'], ['0015g00000AbCdEAAV'])).toEqual({ sf_id: '0015g00000AbCdEAAV' })
+    expect(convertAuto('Account', ['Id'], [UUID])).toEqual({ id: UUID })
   })
 
   it('SfId__c は Id 列の有無にかかわらず、これまでどおり常にカスタム項目（sf_id として照合に使わない）', () => {
@@ -686,11 +703,22 @@ describe('TaskAppSfId（書き出しの sf_id の列）と SfId__c', () => {
     expect(row).not.toHaveProperty('sf_id')
   })
 
-  it('移すモードで Id 列を外しても TaskAppSfId は Id のまま、SfId__c はカスタム項目のまま。オフに戻した（自動の対応をやり直した）ときも同じ', () => {
+  it('移すモードで Id 列を外しても TaskAppSfId は残り、SfId__c はカスタム項目のまま。オフに戻した（自動の対応をやり直した）ときも同じ', () => {
     const headers = ['Id', 'Name', 'TaskAppSfId', 'SfId__c']
     const auto = autoMapHeaders('Account', headers)
-    expect(skipUuidColumns(headers, auto)).toEqual([SKIP_TARGET, fieldTarget('Name'), fieldTarget('Id'), CUSTOM_TARGET])
-    expect(autoMapHeaders('Account', headers)).toEqual([fieldTarget('Id'), fieldTarget('Name'), fieldTarget('Id'), CUSTOM_TARGET])
+    expect(skipUuidColumns(headers, auto)).toEqual([SKIP_TARGET, fieldTarget('Name'), SFID_TARGET, CUSTOM_TARGET])
+    expect(autoMapHeaders('Account', headers)).toEqual([fieldTarget('Id'), fieldTarget('Name'), SFID_TARGET, CUSTOM_TARGET])
+  })
+
+  it('移すときの SfId__c（予約名なので定義を作れない）は、見出しを変えて定義を作るよう案内する。予約されていない名前には従来の案内', () => {
+    const headers = ['Name', 'SfId__c', 'Memo__c']
+    const r = convertRowChecked('Account', headers, ['A社', 'x', 'メモ'], autoMapHeaders('Account', headers), [], { move: true })
+    expect(r.errors).toEqual([
+      { header: 'SfId__c', message: MOVE_RESERVED_NAME_MESSAGE },
+      { header: 'Memo__c', message: MOVE_NO_DEFINITION_MESSAGE },
+    ])
+    expect(MOVE_RESERVED_NAME_MESSAGE).toContain('予約されていない API 名に変え')
+    expect(MOVE_RESERVED_NAME_MESSAGE).not.toContain('先に設定で作って')
   })
 })
 
@@ -703,7 +731,7 @@ describe('skipUuidColumns（別のプロジェクトから移す）', () => {
       fieldTarget('Name'),
       SKIP_TARGET,
       fieldTarget('Parent.Name'),
-      fieldTarget('Id'),
+      SFID_TARGET,
       fieldTarget('OwnerId'),
       CUSTOM_TARGET,
     ])
