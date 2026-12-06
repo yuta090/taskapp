@@ -12,6 +12,8 @@
  * - 定義のあるカスタム項目の列（見出しが API 名と大文字小文字を除いて一致）は、定義の型にして送る
  *   （数・通貨・割合 → 数／チェック → 真偽／日付・日時 → 受け付ける形）。変えられないセルは送る前に行のエラーにする。
  *   定義の無い列は文字のまま
+ * - 書き出し（toCsv.ts）が CSV インジェクション対策で文字列の先頭に付けた `'` は、取り込みで外す
+ *   （`'` の直後が `=` `+` `-` `@` タブ・CR のときだけ）
  */
 import { validateCustomFieldValue, type CustomFieldDefShape } from '@/lib/crm/customFields'
 import { findFieldByLabel, findFieldBySfName, findReadOnlyByName, type SfField, type SfObjectName } from '@/lib/crm/sf/schema'
@@ -186,10 +188,37 @@ function convertCustomCell(def: CustomFieldDefShape, raw: string): { value: unkn
   return { value, error: validateCustomFieldValue(def, value) }
 }
 
+const INJECTION_TRIGGERS = /^'+[=+\-@\t\r]/
+
+/**
+ * 書き出し（toCsv.ts の escapeCsvInjection）が付けた先頭の `'` を 1 つ外す。
+ * `'` を挟んで（何個でも）`=` `+` `-` `@` タブ・CR が続くときだけ（`'abc` のような値は変えない）。
+ */
+export function unescapeCsvInjection(value: string): string {
+  return INJECTION_TRIGGERS.test(value) ? value.slice(1) : value
+}
+
+/** 別の space に移すとき、取り込まない列（Id と、space 固有の行を指す uuid の参照列。OwnerId は人の uuid なので含めない）。見出しは小文字で比べる */
+const UUID_COLUMN_HEADERS = new Set(['id', 'parentid', 'accountid', 'whatid', 'whoid', 'contactid', 'opportunityid'])
+
+/**
+ * 「別のプロジェクトから移す」: Id と uuid の参照列（ParentId / AccountId / WhatId / WhoId / ContactId / OpportunityId）を「取り込まない」にする。
+ * uuid は元の space の行を指すので、移した先では使えない。名前の列（Parent.Name など）で結ばれ、行は新規になる。
+ * SfId__c（Id の項目に対応づけた列）は見出しで判定するので残る。もとの配列は書き換えない。
+ * オフに戻すときは autoMapHeaders をやり直す。
+ */
+export function skipUuidColumns(headers: readonly string[], targets: readonly MappingTarget[]): MappingTarget[] {
+  return targets.map((target, i) =>
+    UUID_COLUMN_HEADERS.has(cleanHeader(headers[i] ?? '').toLowerCase()) ? SKIP_TARGET : target
+  )
+}
+
 /** 対応表の初期値。見出しが SF 名（大文字小文字は無視）か日本語ラベルに一致した項目を選ぶ */
 export function autoMapHeader(sobject: SfObjectName, header: string): MappingTarget {
   const h = cleanHeader(header)
   if (h === '') return SKIP_TARGET
+  // 書き出しの sf_id の列。Id の項目に対応づける（SF の Id なら sf_id として戻る）
+  if (h.toLowerCase() === 'sfid__c') return fieldTarget('Id')
   const field = findFieldBySfName(sobject, h) ?? findFieldByLabel(sobject, h)
   if (field) return fieldTarget(field.sf)
   if (findReadOnlyByName(sobject, h)) return SKIP_TARGET
@@ -232,7 +261,7 @@ export function convertRowChecked(
   }
 
   for (let i = 0; i < headers.length; i += 1) {
-    const raw = (cells[i] ?? '').trim()
+    const raw = unescapeCsvInjection((cells[i] ?? '').trim())
     if (raw === '') continue
     const target = targets[i] ?? SKIP_TARGET
     if (target.kind === 'skip') continue

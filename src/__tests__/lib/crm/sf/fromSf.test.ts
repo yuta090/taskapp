@@ -15,6 +15,8 @@ import {
   normalizeDate,
   normalizeDatetime,
   normalizeNumber,
+  skipUuidColumns,
+  unescapeCsvInjection,
   type MappingTarget,
 } from '@/lib/crm/sf/fromSf'
 import { SF_OBJECT_NAMES, SF_SCHEMAS } from '@/lib/crm/sf/schema'
@@ -452,5 +454,100 @@ describe('全項目: 出力の鍵が DB の許可リストに入る', () => {
       expect(Object.keys(row).length, `${name}.${field.sf}`).toBeGreaterThan(0)
       for (const key of Object.keys(row)) expect(allowed.has(key), `${name}.${field.sf} → ${key}`).toBe(true)
     }
+  })
+})
+
+describe('CSV インジェクション対策の取り込み側（書き出しで付けた先頭の \' を外す）', () => {
+  it.each([
+    ["'=1+1", '=1+1'],
+    ["'+81-3", '+81-3'],
+    ["'-5", '-5'],
+    ["'@a", '@a'],
+    ["'\tx", '\tx'],
+    ["'\rx", '\rx'],
+    ["''=x", "'=x"],
+    ["'''-x", "''-x"],
+  ])('%j → %j', (input, expected) => {
+    expect(unescapeCsvInjection(input)).toBe(expected)
+  })
+
+  it('それ以外の \' で始まる値・ふつうの値は変えない', () => {
+    expect(unescapeCsvInjection("'abc")).toBe("'abc")
+    expect(unescapeCsvInjection("'")).toBe("'")
+    expect(unescapeCsvInjection('=1')).toBe('=1')
+    expect(unescapeCsvInjection('')).toBe('')
+  })
+
+  it('標準の項目・参照・カスタム項目（定義あり・なし）のどのセルでも外す', () => {
+    const headers = ['Name', 'Account.Name', 'Memo__c', 'Seat__c']
+    const row = convertRowChecked(
+      'Opportunity',
+      headers,
+      ["'=名前", "'-取引先", "'+メモ", "'-3"],
+      autoMapHeaders('Opportunity', headers),
+      [{ api_name: 'Seat__c', label: 'S', data_type: 'text', picklist_values: [], sort_order: 1 }]
+    )
+    expect(row.row).toEqual({
+      name: '=名前',
+      account_ref: '-取引先',
+      custom_fields: { Memo__c: '+メモ', Seat__c: '-3' },
+    })
+  })
+
+  it('先頭の空白を取ったあとで判定する', () => {
+    expect(convertAuto('Account', ['Name'], ["  '=x  "])).toEqual({ name: '=x' })
+  })
+})
+
+describe('SfId__c（書き出しの sf_id の列）', () => {
+  it('Id の項目に対応づけ、SF の Id なら sf_id として戻る', () => {
+    expect(autoMapHeader('Account', 'SfId__c')).toEqual(fieldTarget('Id'))
+    expect(autoMapHeader('Account', 'sfid__C')).toEqual(fieldTarget('Id'))
+    expect(convertAuto('Account', ['Id', 'SfId__c'], [UUID, '001xx0000000001'])).toEqual({ id: UUID, sf_id: '001xx0000000001' })
+    // Id の列が「取り込まない」でも sf_id だけは戻る（別のプロジェクトから移す）
+    expect(convertRow('Account', ['Id', 'SfId__c'], [UUID, '001xx'], [SKIP_TARGET, fieldTarget('Id')])).toEqual({ sf_id: '001xx' })
+  })
+})
+
+describe('skipUuidColumns（別のプロジェクトから移す）', () => {
+  it('Id と、uuid の参照列（ParentId / AccountId / WhatId / WhoId）を「取り込まない」にする。名前の列・SfId__c・OwnerId は残す', () => {
+    const headers = ['Id', 'Name', 'ParentId', 'Parent.Name', 'SfId__c', 'OwnerId', 'Memo__c']
+    const targets = autoMapHeaders('Account', headers)
+    expect(skipUuidColumns(headers, targets)).toEqual([
+      SKIP_TARGET,
+      fieldTarget('Name'),
+      SKIP_TARGET,
+      fieldTarget('Parent.Name'),
+      fieldTarget('Id'),
+      fieldTarget('OwnerId'),
+      CUSTOM_TARGET,
+    ])
+  })
+
+  it('商談の責任者の ContactId / OpportunityId も対象にする（見出しで判定する）', () => {
+    const headers = ['ContactId', 'OpportunityId']
+    const targets = [fieldTarget('ContactId'), fieldTarget('OpportunityId')]
+    expect(skipUuidColumns(headers, targets)).toEqual([SKIP_TARGET, SKIP_TARGET])
+  })
+
+  it('大文字小文字・前後の空白・BOM は無視し、Task の WhatId / WhoId も対象', () => {
+    const headers = ['﻿ id ', 'ACCOUNTID', 'WhatId', 'whoid']
+    expect(skipUuidColumns(headers, autoMapHeaders('Task', headers))).toEqual([SKIP_TARGET, SKIP_TARGET, SKIP_TARGET, SKIP_TARGET])
+  })
+
+  it('もとの配列は書き換えない。オフに戻すときは autoMapHeaders をやり直す', () => {
+    const headers = ['Id', 'Name']
+    const targets = autoMapHeaders('Account', headers)
+    skipUuidColumns(headers, targets)
+    expect(targets).toEqual([fieldTarget('Id'), fieldTarget('Name')])
+  })
+
+  it('移した結果、行は新規になり、名前の列で結ばれる', () => {
+    const headers = ['Id', 'AccountId', 'Account.Name', 'LastName']
+    const targets = skipUuidColumns(headers, autoMapHeaders('Contact', headers))
+    expect(convertRow('Contact', headers, [UUID, UUID, '株式会社A', '山田'], targets)).toEqual({
+      account_ref: '株式会社A',
+      last_name: '山田',
+    })
   })
 })
