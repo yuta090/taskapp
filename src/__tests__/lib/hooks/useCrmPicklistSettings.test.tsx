@@ -43,8 +43,12 @@ const KEYS: Record<PicklistKind, (s: string) => readonly unknown[]> = {
 
 function setup(kind: PicklistKind, rows: Row[], extra: (qc: QueryClient) => void = () => {}, enabled = false) {
   // db: 「DB の今の中身」（一覧の取得・並べ替えの前の並びの読み取りは、ここから返す）
-  const db = { rows, failFetch: false }
-  const mock = makeSupabaseMock(() => db.failFetch ? { data: null, error: { message: 'down' } } : ({ data: [...db.rows].sort((x, y) => x.sort_order - y.sort_order || x.api_name.localeCompare(y.api_name)), error: null }))
+  // failList: 一覧の取得（select('*')）だけを失敗させる。並びの読み取り（select('id')）は通す
+  const db = { rows, failList: false }
+  const mock = makeSupabaseMock((call) =>
+    db.failList && call.ops.some((o) => o.op === 'select' && o.args[0] === '*')
+      ? { data: null, error: { message: 'down' } }
+      : ({ data: [...db.rows].sort((x, y) => x.sort_order - y.sort_order || (x.api_name < y.api_name ? -1 : x.api_name > y.api_name ? 1 : 0)), error: null }))
   mocks.client = mock.client
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   qc.setQueryData(KEYS[kind](SPACE), rows)
@@ -68,7 +72,7 @@ const flush = async () => {
  */
 function installFakeDb(mock: ReturnType<typeof setup>['mock'], db: { rows: Row[] }) {
   const gates = new Map<string, { promise: Promise<void>; open: () => void }>()
-  const sorted = () => [...db.rows].sort((x, y) => x.sort_order - y.sort_order || x.api_name.localeCompare(y.api_name))
+  const sorted = () => [...db.rows].sort((x, y) => x.sort_order - y.sort_order || (x.api_name < y.api_name ? -1 : x.api_name > y.api_name ? 1 : 0))
   const renumber = (rows: Row[]) => rows.map((r, i) => ({ ...r, sort_order: i + 1 }))
   mock.setRpc(async (name, rawArgs) => {
     const gate = gates.get(name)
@@ -112,7 +116,7 @@ describe('useCrmPicklistSettings.moveRow', () => {
   it('並べ替えの RPC を 1 回だけ、全部の id を新しい順で渡して呼ぶ', async () => {
     const { mock, result, order } = setup('stage', stages())
     await act(async () => {
-      await result.current.moveRow('b', 'up')
+      await result.current.moveRow('b', 'up', 'a')
     })
     expect(mock.rpcCalls).toEqual([{ name: 'rpc_crm_stage_reorder', args: { p_space: SPACE, p_ids: ['b', 'a', 'c'], p_prev_ids: ['a', 'b', 'c'] } }])
     expect(order()).toEqual(['b', 'a', 'c'])
@@ -121,23 +125,14 @@ describe('useCrmPicklistSettings.moveRow', () => {
   it('リード状況・ToDo の状況はそれぞれの RPC を呼ぶ', async () => {
     const lead = setup('lead_status', stages())
     await act(async () => {
-      await lead.result.current.moveRow('b', 'down')
+      await lead.result.current.moveRow('b', 'down', 'c')
     })
     expect(lead.mock.rpcCalls[0]).toEqual({ name: 'rpc_crm_lead_status_reorder', args: { p_space: SPACE, p_ids: ['a', 'c', 'b'], p_prev_ids: ['a', 'b', 'c'] } })
     const task = setup('task_status', stages())
     await act(async () => {
-      await task.result.current.moveRow('a', 'down')
+      await task.result.current.moveRow('a', 'down', 'b')
     })
     expect(task.mock.rpcCalls[0]).toEqual({ name: 'rpc_crm_task_status_reorder', args: { p_space: SPACE, p_ids: ['b', 'a', 'c'], p_prev_ids: ['a', 'b', 'c'] } })
-  })
-
-  it('端では何も呼ばない', async () => {
-    const { mock, result } = setup('stage', stages())
-    await act(async () => {
-      await result.current.moveRow('a', 'up')
-      await result.current.moveRow('c', 'down')
-    })
-    expect(mock.rpcCalls).toHaveLength(0)
   })
 
   it('先に画面へ反映し、失敗したら例外を投げて、保存が終わったとき一覧を取り直す（前の並びへは戻さない）', async () => {
@@ -147,7 +142,7 @@ describe('useCrmPicklistSettings.moveRow', () => {
     mock.setRpc(() => new Promise<MockResult>((resolve) => (settle = resolve)))
     let promise!: Promise<void>
     await act(async () => {
-      promise = result.current.moveRow('c', 'up')
+      promise = result.current.moveRow('c', 'up', 'b')
       await flush()
     })
     expect(order()).toEqual(['a', 'c', 'b'])
@@ -165,7 +160,7 @@ describe('useCrmPicklistSettings.moveRow', () => {
     mock.setRpc(() => ({ data: null, error: { code: '40001', message: 'picklist: ほかの操作で並びが変わっています。読み込み直してからもう一度並べ替えてください' } }))
     let caught: unknown
     await act(async () => {
-      await result.current.moveRow('c', 'up').catch((e) => (caught = e))
+      await result.current.moveRow('c', 'up', 'b').catch((e) => (caught = e))
     })
     expect(caught).toMatchObject({ code: '40001' })
     expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunityStages(SPACE) })
@@ -178,8 +173,8 @@ describe('useCrmPicklistSettings.moveRow', () => {
     let first!: Promise<void>
     let second!: Promise<void>
     await act(async () => {
-      first = result.current.moveRow('c', 'up')
-      second = result.current.moveRow('c', 'up')
+      first = result.current.moveRow('c', 'up', 'b')
+      second = result.current.moveRow('c', 'up', 'a')
       await flush()
     })
     // 画面は 2 回ともすぐ動く。送るのは 1 つずつ
@@ -208,7 +203,7 @@ describe('useCrmPicklistSettings.moveRow', () => {
     let del!: Promise<void>
     await act(async () => {
       create = result.current.createRow({ apiName: 'd', label: 'd' })
-      move = result.current.moveRow('c', 'up')
+      move = result.current.moveRow('c', 'up', 'b')
       del = result.current.deleteRow('b')
       await flush()
     })
@@ -234,10 +229,10 @@ describe('useCrmPicklistSettings.moveRow', () => {
     let second!: Promise<void>
     let caught: unknown
     await act(async () => {
-      first = result.current.moveRow('c', 'up').catch((e) => {
+      first = result.current.moveRow('c', 'up', 'b').catch((e) => {
         caught = e
       })
-      second = result.current.moveRow('a', 'down')
+      second = result.current.moveRow('a', 'down', 'c')
       await flush()
     })
     // 通信の途中で、別の人が a と b を入れ替えた（DB は b, a, c になる）
@@ -265,7 +260,7 @@ describe('useCrmPicklistSettings.moveRow', () => {
     db.rows = [stage('a', 1), stage('c', 2), stage('b', 3), stage('d', 4)]
     let caught: unknown
     await act(async () => {
-      await result.current.moveRow('b', 'down').catch((e) => {
+      await result.current.moveRow('b', 'down', 'c').catch((e) => {
         caught = e
       })
     })
@@ -281,44 +276,72 @@ describe('useCrmPicklistSettings.moveRow', () => {
     // DB では a が末尾へ動いたが、b と c は隣のまま
     db.rows = [stage('b', 1), stage('c', 2), stage('d', 3), stage('a', 4)]
     await act(async () => {
-      await result.current.moveRow('b', 'down')
+      await result.current.moveRow('b', 'down', 'c')
     })
     expect(mock.rpcCalls).toEqual([{ name: 'rpc_crm_stage_reorder', args: { p_space: SPACE, p_ids: ['c', 'b', 'd', 'a'], p_prev_ids: ['b', 'c', 'd', 'a'] } }])
   })
 
-  it('一覧を読んでいる状態で、並べ替えが失敗しても、読み直しが成功すれば画面は DB の並びに戻る', async () => {
+  it('画面が描いた並びの相手だけを使う: 描き直す前にキャッシュだけ A,B,D,C に変わっても、「B を下へ」で D と入れ替えない（競合にする）', async () => {
     const rows = [stage('a', 1), stage('b', 2), stage('c', 3), stage('d', 4)]
-    const { mock, db, result, order, qc } = setup('stage', rows, () => {}, true)
+    const { mock, db, result, qc } = setup('stage', rows)
     installFakeDb(mock, db)
-    await waitFor(() => expect(qc.isFetching()).toBe(0))
-    // 画面は A,B,C,D → 「B を下へ」で A,C,B,D と見せるが、DB は A,C,D,B（相手の C が B の隣にいない）
-    db.rows = [stage('a', 1), stage('c', 2), stage('d', 3), stage('b', 4)]
+    // 画面は A,B,C,D のまま。裏の取得で、キャッシュと DB だけ A,B,D,C になった
+    db.rows = [stage('a', 1), stage('b', 2), stage('d', 3), stage('c', 4)]
+    qc.setQueryData(KEYS.stage(SPACE), db.rows)
+    let caught: unknown
     await act(async () => {
-      await result.current.moveRow('b', 'down').catch(() => {})
+      // 画面が描いた並びでの B の下は C
+      await result.current.moveRow('b', 'down', 'c').catch((e) => {
+        caught = e
+      })
     })
-    await waitFor(() => expect(order()).toEqual(['a', 'c', 'd', 'b']))
-    expect(qc.isFetching()).toBe(0)
-    expect(result.current.isRefetchError).toBe(false)
+    expect(mock.rpcCalls).toHaveLength(0)
+    expect(caught).toMatchObject({ code: '40001' })
   })
 
-  it('一覧を読んでいる状態で、並べ替えが失敗し、読み直しも失敗したら、エラーを出し、やり直せる（保存していない並びのまま編集させない）', async () => {
+  it('同じ順位の行は、取得した順（DB の order by sort_order, api_name）のまま見せる', async () => {
+    // 大文字は小文字より前（コードポイント順）。localeCompare なら a が先になる
+    const tied = [stage('B', 1), stage('a', 1), stage('c', 2)]
+    const { result, qc } = setup('stage', tied, () => {}, true)
+    await waitFor(() => expect(qc.isFetching()).toBe(0))
+    expect(result.current.rows.map((r) => r.id)).toEqual(['B', 'a', 'c'])
+  })
+
+  it('競合のあと「最新の並びを表示しました」と言えるのは、一覧の取り直しが成功してから（そのとき画面は DB の並び）', async () => {
     const rows = [stage('a', 1), stage('b', 2), stage('c', 3), stage('d', 4)]
     const { mock, db, result, order, qc } = setup('stage', rows, () => {}, true)
     installFakeDb(mock, db)
     await waitFor(() => expect(qc.isFetching()).toBe(0))
-    // 画面は A,B,C,D → 「B を下へ」で A,C,B,D と見せるが、DB は A,C,D,B（相手の C が B の隣にいない）
     db.rows = [stage('a', 1), stage('c', 2), stage('d', 3), stage('b', 4)]
+    let seenAtThrow: string[] = []
+    let caught: unknown
     await act(async () => {
-      await result.current.moveRow('b', 'down').catch(() => {})
+      await result.current.moveRow('b', 'down', 'c').catch((e) => {
+        caught = e
+        seenAtThrow = order()
+      })
     })
-    // 読み直しも失敗させる
-    db.failFetch = true
+    expect(caught).toMatchObject({ code: '40001' })
+    expect(seenAtThrow).toEqual(['a', 'c', 'd', 'b'])
+  })
+
+  it('競合のあと、一覧の取り直しが失敗したら、「最新の並びを表示しました」とは言わず、一覧を隠してやり直せる', async () => {
+    const rows = [stage('a', 1), stage('b', 2), stage('c', 3), stage('d', 4)]
+    const { mock, db, result, order, qc } = setup('stage', rows, () => {}, true)
+    installFakeDb(mock, db)
+    await waitFor(() => expect(qc.isFetching()).toBe(0))
+    db.rows = [stage('a', 1), stage('c', 2), stage('d', 3), stage('b', 4)]
+    db.failList = true
+    let caught: unknown
     await act(async () => {
-      await result.current.refetch()
+      await result.current.moveRow('b', 'down', 'c').catch((e) => {
+        caught = e
+      })
     })
+    expect(caught).toBeDefined()
+    expect((caught as { code?: string }).code).not.toBe('40001')
     await waitFor(() => expect(result.current.isRefetchError).toBe(true))
-    // やり直し: 通信が戻れば、DB の並びに直る
-    db.failFetch = false
+    db.failList = false
     await act(async () => {
       result.current.refetch()
     })
@@ -326,27 +349,32 @@ describe('useCrmPicklistSettings.moveRow', () => {
     expect(order()).toEqual(['a', 'c', 'd', 'b'])
   })
 
-  it('端の並べ替え（何もしない）が間に入っても、あとの保存は前の保存が終わるまで送らない（追い越さない）', async () => {
-    const { mock, db, result } = setup('stage', stages())
+  it('並べ替えが失敗したあと、キューが終わった自動の取り直しも失敗したら、一覧を隠し、再試行で DB の並びに戻る', async () => {
+    const rows = [stage('a', 1), stage('b', 2), stage('c', 3), stage('d', 4)]
+    const { mock, db, result, order, qc } = setup('stage', rows, () => {}, true)
     const fake = installFakeDb(mock, db)
-    fake.hold('rpc_crm_stage_create')
-    let create!: Promise<unknown>
-    let noop!: Promise<void>
-    let later!: Promise<void>
+    await waitFor(() => expect(qc.isFetching()).toBe(0))
+    fake.hold('rpc_crm_stage_reorder')
+    let move!: Promise<void>
     await act(async () => {
-      create = result.current.createRow({ apiName: 'd', label: 'd' })
-      noop = result.current.moveRow('a', 'up')
-      later = result.current.deleteRow('b')
+      move = result.current.moveRow('b', 'down', 'c').catch(() => {})
       await flush()
     })
-    expect(mock.rpcCalls.map((c) => c.name)).toEqual(['rpc_crm_stage_create'])
+    // 通信の途中で、別の人が並びを変え（RPC は 40001 になる）、通信も落ちた
+    db.rows = [stage('a', 1), stage('d', 2), stage('b', 3), stage('c', 4)]
+    db.failList = true
     await act(async () => {
-      fake.release('rpc_crm_stage_create')
-      await create
-      await noop
-      await later
+      fake.release('rpc_crm_stage_reorder')
+      await move
     })
-    expect(mock.rpcCalls.map((c) => c.name)).toEqual(['rpc_crm_stage_create', 'rpc_crm_stage_delete'])
+    await waitFor(() => expect(result.current.isRefetchError).toBe(true))
+    // 再試行: 通信が戻れば、DB の並びに戻る
+    db.failList = false
+    await act(async () => {
+      result.current.refetch()
+    })
+    await waitFor(() => expect(result.current.isRefetchError).toBe(false))
+    expect(order()).toEqual(['a', 'd', 'b', 'c'])
   })
 })
 

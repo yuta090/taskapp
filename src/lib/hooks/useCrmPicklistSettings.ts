@@ -1,11 +1,11 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { isCancelledError, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
-import { moveId, PICKLIST_KINDS, sortPicklistRows, swapWithPartner, type PicklistKind } from '@/lib/crm/picklistSettings'
+import { PICKLIST_KINDS, sortPicklistRows, swapWithPartner, type PicklistKind } from '@/lib/crm/picklistSettings'
 import { localTimestamp } from '@/lib/crm/time'
 import type { CrmLeadStatus, CrmOpportunityStage, CrmTaskStatus } from '@/types/database'
 
@@ -64,7 +64,7 @@ export interface UseCrmPicklistSettingsResult {
   /** 消す（使われていないものだけ）。先に画面から消し、失敗したら戻して例外 */
   deleteRow: (id: string) => Promise<void>
   /** 1 つ上げる・下げる。先に画面へ反映する。送る並びは前の保存が終わってから DB で読み直す。失敗したら例外（画面は取り直して DB に合わせる） */
-  moveRow: (id: string, direction: 'up' | 'down') => Promise<void>
+  moveRow: (id: string, direction: 'up' | 'down', neighborId: string) => Promise<void>
 }
 
 const TABLES: Record<PicklistKind, string> = {
@@ -200,6 +200,7 @@ async function fetchRows(supabase: SupabaseClient, kind: PicklistKind, spaceId: 
     .select('*')
     .eq('space_id', spaceId)
     .order('sort_order', { ascending: true })
+    .order('api_name', { ascending: true })
   if (error) throw error
   return sortPicklistRows((data ?? []) as PicklistRow[])
 }
@@ -378,17 +379,22 @@ export function useCrmPicklistSettings({
   )
 
   const moveRow = useCallback(
-    async (id: string, direction: 'up' | 'down'): Promise<void> => {
+    async (id: string, direction: 'up' | 'down', neighborId: string): Promise<void> => {
       const slot = takeSlot(queueKey)
       try {
         await cancelInFlightList()
-        // 画面には押した時点ですぐ反映する（見せるだけ）。入れ替える相手も、このとき見えていた並びから決めて持つ
-        const shown = sortPicklistRows(queryClient.getQueryData<PicklistRow[]>(queryKey) ?? EMPTY_ROWS).map((r) => r.id)
-        const shownIds = moveId(shown, id, direction)
-        if (!shownIds) return
-        const partner = shown[shown.indexOf(id) + (direction === 'up' ? -1 : 1)]
-        const orderOf = new Map(shownIds.map((rid, i) => [rid, i + 1]))
-        patchList((list) => list.map((r) => (orderOf.has(r.id) ? { ...r, sort_order: orderOf.get(r.id) as number } : r)))
+        // 画面には押した時点ですぐ反映する（見せるだけ）。入れ替える相手は、画面が描いた並びから決めて渡されたものだけを使い、ここで決め直さない
+        const current = queryClient.getQueryData<PicklistRow[]>(queryKey) ?? EMPTY_ROWS
+        const mine = current.find((r) => r.id === id)
+        const theirs = current.find((r) => r.id === neighborId)
+        if (mine && theirs) {
+          patchList((list) =>
+            list.map((r) => {
+              if (r.id === id) return { ...r, sort_order: theirs.sort_order }
+              return r.id === neighborId ? { ...r, sort_order: mine.sort_order } : r
+            })
+          )
+        }
 
         // 前の保存（足す・消す・並べ替える）が終わってから、DB の今の並びを読む。
         // 手元の一覧は、あとの保存の先取り（消した行が無い）や失敗した並びを含むので、送る並びには使わない
@@ -403,8 +409,17 @@ export function useCrmPicklistSettings({
         const seenIds = ((dbRows ?? []) as Array<{ id: string }>).map((r) => r.id)
         // 押した相手が今も指の方向に隣り合っているときだけ、その 2 行を入れ替える。
         // 別の人が先に並べ替えていたら、別の行と入れ替えてしまわないよう、送らずに競合とする
-        const ids = swapWithPartner(seenIds, id, partner, direction)
-        if (!ids) throw moveConflictError()
+        const ids = swapWithPartner(seenIds, id, neighborId, direction)
+        if (!ids) {
+          // 「最新の並びを表示しました」と言えるのは、取り直しが成功してから。失敗したら一覧を隠して取り直しを促す（画面側）
+          try {
+            await queryClient.fetchQuery({ queryKey, queryFn: () => fetchRows(supabase, kind, spaceId), staleTime: 0 })
+          } catch (fetchError) {
+            // 後の保存に取り消されたときは、その保存が終わったときの取り直しで合う
+            if (!isCancelledError(fetchError)) throw fetchError
+          }
+          throw moveConflictError()
+        }
 
         // 全件の id を新しい順に並べて、1 回の RPC で並べ替える（DB は 1 から振り直す。途中で止まって半端な並びにならない）
         // 読んだ並び（p_prev_ids）も渡す。そのあいだにほかの人が並べ替えた・足した・消したなら、DB が 40001 で断る

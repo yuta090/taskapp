@@ -366,8 +366,13 @@ export function PicklistSettings({ spaceId, canRead }: { spaceId: string; canRea
   const fail = (err: unknown, fallback: string) => toast.error(picklistErrorMessage(err, fallback))
 
   const handleUpdate: Update = (id, patch) => updateRow(id, patch).catch((err) => fail(err, '保存できませんでした'))
-  const handleMove = (id: string, direction: 'up' | 'down') =>
-    moveRow(id, direction).catch((err) => fail(err, '並べ替えられませんでした'))
+  // 入れ替える相手は、いま描いている rows の隣の行から決めて渡す（裏の取得でキャッシュだけ変わっても、見えていない行と入れ替えない）
+  const handleMove = (id: string, direction: 'up' | 'down') => {
+    const index = rows.findIndex((r) => r.id === id)
+    const neighbor = index < 0 ? undefined : rows[direction === 'up' ? index - 1 : index + 1]
+    if (!neighbor) return Promise.resolve()
+    return moveRow(id, direction, neighbor.id).catch((err) => fail(err, '並べ替えられませんでした'))
+  }
   const handleDelete = (id: string) => deleteRow(id).catch((err) => fail(err, '削除できませんでした'))
 
   const resetAdd = () => {

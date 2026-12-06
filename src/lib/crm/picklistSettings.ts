@@ -59,9 +59,12 @@ export function picklistErrorMessage(error: unknown, fallback: string): string {
   return fallback
 }
 
-/** sort_order 順（同じなら api_name 順）。元の配列は変えない */
-export function sortPicklistRows<T extends { sort_order: number; api_name: string }>(rows: readonly T[]): T[] {
-  return [...rows].sort((a, b) => a.sort_order - b.sort_order || a.api_name.localeCompare(b.api_name))
+/**
+ * sort_order 順。同じ順位の行は、受け取った順を保つ（安定な並べ方）。元の配列は変えない。
+ * 同じ順位の並びは DB 側（order by sort_order, api_name）の照合順序で決まるので、画面で api_name を比べ直さない
+ */
+export function sortPicklistRows<T extends { sort_order: number }>(rows: readonly T[]): T[] {
+  return [...rows].sort((a, b) => a.sort_order - b.sort_order)
 }
 
 /** 押した時点で隣にいた行（partner）が、今の並びでも指の方向に隣り合っているときだけ、その 2 行を入れ替えた並びを返す。離れた・知らない id は null */

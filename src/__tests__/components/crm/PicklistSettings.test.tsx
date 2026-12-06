@@ -217,9 +217,9 @@ describe('PicklistSettings — 既定・並び', () => {
     expect(screen.getByRole('button', { name: '一番目を上へ' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '二番目を下へ' })).toBeDisabled()
     fireEvent.click(screen.getByRole('button', { name: '二番目を上へ' }))
-    expect(moveRow).toHaveBeenCalledWith('st2', 'up')
+    expect(moveRow).toHaveBeenCalledWith('st2', 'up', 'st1')
     fireEvent.click(screen.getByRole('button', { name: '一番目を下へ' }))
-    expect(moveRow).toHaveBeenCalledWith('st1', 'down')
+    expect(moveRow).toHaveBeenCalledWith('st1', 'down', 'st2')
   })
 
   it('並びが変わっていて断られたら（40001）、DB の理由を toast で出す', async () => {

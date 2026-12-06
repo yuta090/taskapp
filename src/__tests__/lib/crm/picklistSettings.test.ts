@@ -132,13 +132,26 @@ describe('swapWithPartner', () => {
 })
 
 describe('sortPicklistRows', () => {
-  it('sort_order 順（同じなら api_name 順）に並べ、元の配列は変えない', () => {
+  it('sort_order 順に並べ、元の配列は変えない', () => {
     const rows = [
       { sort_order: 2, api_name: 'b' },
       { sort_order: 1, api_name: 'z' },
-      { sort_order: 1, api_name: 'a' },
+      { sort_order: 3, api_name: 'a' },
     ]
-    expect(sortPicklistRows(rows).map((r) => r.api_name)).toEqual(['a', 'z', 'b'])
+    expect(sortPicklistRows(rows).map((r) => r.api_name)).toEqual(['z', 'b', 'a'])
     expect(rows[0].api_name).toBe('b')
+  })
+
+  it('同じ順位の行は、受け取った順を保つ（DB の order by sort_order, api_name の並びを画面で入れ替えない）', () => {
+    // 'B' < 'a'（DB の照合順序によっては逆になる）。受け取った順のままであること
+    const rows = [
+      { sort_order: 1, api_name: 'B' },
+      { sort_order: 1, api_name: 'a' },
+      { sort_order: 1, api_name: 'C' },
+      { sort_order: 0, api_name: 'z' },
+    ]
+    expect(sortPicklistRows(rows).map((r) => r.api_name)).toEqual(['z', 'B', 'a', 'C'])
+    const reversed = [...rows].reverse()
+    expect(sortPicklistRows(reversed).map((r) => r.api_name)).toEqual(['z', 'C', 'a', 'B'])
   })
 })
