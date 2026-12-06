@@ -292,6 +292,8 @@ export function useCrmContacts({ spaceId, orgId, meId = null, enabled = true }: 
 
       // 活動は残り、責任者だけ外れる（DB の on delete set null）
       syncActivitiesAfterContactDelete(queryClient, spaceId, id)
+      // 商談の責任者の行も DB が連鎖で消す。手元の商談ごとの一覧に「古い」印を付ける（開いたときに取り直す）
+      void queryClient.invalidateQueries({ queryKey: crmQueryKeys.opportunityContactRolesAll(spaceId), refetchType: 'none' })
       void markListStale(neverLoaded)
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps

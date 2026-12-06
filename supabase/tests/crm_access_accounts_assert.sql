@@ -601,7 +601,7 @@ select test.check('fp_anon_no_crm_function', (
      and has_function_privilege('anon', p.oid, 'execute')), '0');
 select test.check('fp_crm_function_count', (
   select count(*)::text from pg_proc p
-   where p.pronamespace = 'public'::regnamespace and p.proname like '%crm%'), '23');  -- 23 = 確度を明示した印（crm_opportunities_mark_explicit）を足した
+   where p.pronamespace = 'public'::regnamespace and p.proname like '%crm%'), '24');  -- 24 = 取り込み（rpc_crm_import）を足した
 select test.check('fp_assert_authenticated', test.fn_priv('authenticated', 'public.crm_assert_catalog()'), 'false');
 select test.check('fp_assert_service_role',  test.fn_priv('service_role', 'public.crm_assert_catalog()'), 'false');
 select test.check('fp_assert_public',        test.fn_public('public.crm_assert_catalog()'), 'false');
@@ -648,7 +648,7 @@ select test.check('tp_service_role_writes', test.tbl_priv('service_role', 'publi
 -- =============================================================================
 select test.check('cat_crm_tables', (
   select coalesce(string_agg(relname, ',' order by relname), '') from pg_class
-   where relnamespace = 'public'::regnamespace and relkind in ('r', 'p') and relname like 'crm\_%'), 'crm_accounts,crm_activities,crm_contacts,crm_lead_statuses,crm_leads,crm_opportunities,crm_opportunity_stages,crm_space_access,crm_task_statuses');
+   where relnamespace = 'public'::regnamespace and relkind in ('r', 'p') and relname like 'crm\_%'), 'crm_accounts,crm_activities,crm_contacts,crm_lead_statuses,crm_leads,crm_opportunities,crm_opportunity_contact_roles,crm_opportunity_stages,crm_space_access,crm_task_statuses');
 select test.check('cat_no_violations', test.violations(), '');
 select test.check('cat_assert_fn_ok', test.assert_catalog(), '');
 

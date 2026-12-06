@@ -354,3 +354,54 @@ describe('OpportunityInspector — 活動の節', () => {
     expect(screen.queryByRole('button', { name: '活動を記録' })).toBeNull()
   })
 })
+
+describe('OpportunityInspector — 責任者の節', () => {
+  const contactRolesSection = () => ({
+    roles: [
+      {
+        id: 'r1', space_id: 's1', org_id: 'o1', sf_id: null, custom_fields: {}, created_by: 'u1', updated_by: null,
+        created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
+        opportunity_id: 'p1', contact_id: 'c1', role: 'Decision Maker', is_primary: true,
+      },
+    ],
+    contacts: [
+      { id: 'c1', name: '田中 太郎', account_id: 'a1' },
+      { id: 'c2', name: '鈴木 花子', account_id: 'a1' },
+      { id: 'c3', name: '別会社 一郎', account_id: 'a2' },
+    ],
+    onAdd: vi.fn(),
+    onSetRole: vi.fn(),
+    onSetPrimary: vi.fn(),
+    onRemove: vi.fn(),
+    onOpenContact: vi.fn(),
+  })
+
+  it('contactRolesSection を渡すと「責任者」の節を出し、商談の取引先の責任者から追加できる', () => {
+    const section = contactRolesSection()
+    setup({ contactRolesSection: section })
+    const region = screen.getByRole('region', { name: '責任者' })
+    expect(within(region).getByRole('heading', { name: '責任者 (1)' })).toBeInTheDocument()
+    fireEvent.click(within(region).getByRole('button', { name: '田中 太郎' }))
+    expect(section.onOpenContact).toHaveBeenCalledWith('c1')
+    fireEvent.click(within(region).getByRole('button', { name: '責任者を追加' }))
+    const picker = within(region).getByLabelText('追加する責任者')
+    // 商談の取引先は a1。別の取引先（a2）の人は出ない
+    expect(within(picker).getAllByRole('option').map((o) => o.textContent)).toEqual(['選んでください', '鈴木 花子'])
+    fireEvent.change(picker, { target: { value: 'c2' } })
+    expect(section.onAdd).toHaveBeenCalledWith('c2')
+  })
+
+  it('渡さなければ節を出さない', () => {
+    setup()
+    expect(screen.queryByRole('region', { name: '責任者' })).toBeNull()
+  })
+
+  it('見るだけの人には、追加・役割の選択・外すを出さない', () => {
+    setup({ contactRolesSection: contactRolesSection(), canEdit: false })
+    const region = screen.getByRole('region', { name: '責任者' })
+    expect(within(region).getByText('決裁者')).toBeInTheDocument()
+    expect(within(region).queryByRole('button', { name: '責任者を追加' })).toBeNull()
+    expect(within(region).queryByRole('combobox')).toBeNull()
+    expect(within(region).queryByRole('button', { name: '田中 太郎を外す' })).toBeNull()
+  })
+})
