@@ -44,11 +44,14 @@ const KEYS: Record<PicklistKind, (s: string) => readonly unknown[]> = {
 function setup(kind: PicklistKind, rows: Row[], extra: (qc: QueryClient) => void = () => {}, enabled = false) {
   // db: 「DB の今の中身」（一覧の取得・並べ替えの前の並びの読み取りは、ここから返す）
   // failList: 一覧の取得（select('*')）だけを失敗させる。並びの読み取り（select('id')）は通す
-  const db = { rows, failList: false }
-  const mock = makeSupabaseMock((call) =>
-    db.failList && call.ops.some((o) => o.op === 'select' && o.args[0] === '*')
+  const db = { rows, failList: false, listGate: null as Promise<void> | null }
+  const mock = makeSupabaseMock(async (call) => {
+    const isList = call.ops.some((o) => o.op === 'select' && o.args[0] === '*')
+    if (isList && db.listGate) await db.listGate
+    return db.failList && isList
       ? { data: null, error: { message: 'down' } }
-      : ({ data: [...db.rows].sort((x, y) => x.sort_order - y.sort_order || (x.api_name < y.api_name ? -1 : x.api_name > y.api_name ? 1 : 0)), error: null }))
+      : ({ data: [...db.rows].sort((x, y) => x.sort_order - y.sort_order || (x.api_name < y.api_name ? -1 : x.api_name > y.api_name ? 1 : 0)), error: null })
+  })
   mocks.client = mock.client
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   qc.setQueryData(KEYS[kind](SPACE), rows)
@@ -375,6 +378,112 @@ describe('useCrmPicklistSettings.moveRow', () => {
     })
     await waitFor(() => expect(result.current.isRefetchError).toBe(false))
     expect(order()).toEqual(['a', 'd', 'b', 'c'])
+  })
+
+  it('同じ順位の行でも楽観更新で画面が動き、続けて押しても競合にならない（A(1), B(1), C(2) →「B を上へ」→「C を上へ」）', async () => {
+    const rows = [stage('a', 1), stage('b', 1), stage('c', 2)]
+    const { mock, db, result, order, cached } = setup('stage', rows)
+    const fake = installFakeDb(mock, db)
+    fake.hold('rpc_crm_stage_reorder')
+    let first!: Promise<void>
+    let second!: Promise<void>
+    await act(async () => {
+      first = result.current.moveRow('b', 'up', 'a')
+      await flush()
+    })
+    // 1 つ目の保存を待つ間も、画面は B, A, C に動き、順位は 1 から振り直される
+    expect(order()).toEqual(['b', 'a', 'c'])
+    expect(cached().map((r) => [r.id, r.sort_order])).toEqual([['a', 2], ['b', 1], ['c', 3]])
+    await act(async () => {
+      // 画面は B, A, C。C の上は A
+      second = result.current.moveRow('c', 'up', 'a')
+      await flush()
+    })
+    expect(order()).toEqual(['b', 'c', 'a'])
+    await act(async () => {
+      fake.release('rpc_crm_stage_reorder')
+      await first
+      await second
+    })
+    expect(mock.rpcCalls.map((c) => c.args)).toEqual([
+      { p_space: SPACE, p_ids: ['b', 'a', 'c'], p_prev_ids: ['a', 'b', 'c'] },
+      { p_space: SPACE, p_ids: ['b', 'c', 'a'], p_prev_ids: ['b', 'a', 'c'] },
+    ])
+  })
+
+  it('既存の画面（商談のフェーズの一覧）が入れたキャッシュからの最初の操作でも、同じ順位の行を競合にしない', async () => {
+    const { fetchPicklistRows } = await import('@/lib/crm/picklistFetch')
+    const tied = [stage('a', 1), stage('b', 1), stage('c', 2)]
+    const { mock, db, result, qc } = setup('stage', tied)
+    installFakeDb(mock, db)
+    // 既存の画面と同じ取得（order by sort_order, api_name）で入ったキャッシュ
+    qc.setQueryData(KEYS.stage(SPACE), await fetchPicklistRows(mock.client as never, 'stage', SPACE))
+    await act(async () => {
+      await result.current.moveRow('b', 'up', 'a')
+    })
+    expect(mock.rpcCalls).toEqual([{ name: 'rpc_crm_stage_reorder', args: { p_space: SPACE, p_ids: ['b', 'a', 'c'], p_prev_ids: ['a', 'b', 'c'] } }])
+    expect(mock.calls.some((c) => c.ops.filter((o) => o.op === 'order').map((o) => o.args[0]).join() === 'sort_order,api_name')).toBe(true)
+  })
+
+  it('競合のあと、後ろに保存が残っているときは「最新の並びを表示しました」と言わない', async () => {
+    const rows = [stage('a', 1), stage('b', 2), stage('c', 3), stage('d', 4)]
+    const { mock, db, result, qc } = setup('stage', rows, () => {}, true)
+    const fake = installFakeDb(mock, db)
+    await waitFor(() => expect(qc.isFetching()).toBe(0))
+    db.rows = [stage('a', 1), stage('c', 2), stage('d', 3), stage('b', 4)]
+    fake.hold('rpc_crm_stage_update')
+    let conflicted: unknown
+    let move!: Promise<void>
+    let later!: Promise<void>
+    await act(async () => {
+      move = result.current.moveRow('b', 'down', 'c').catch((e) => {
+        conflicted = e
+      })
+      later = result.current.updateRow('a', { label: 'x' })
+      await flush()
+    })
+    await act(async () => {
+      await move
+    })
+    expect(conflicted).toMatchObject({ code: '40001' })
+    expect((conflicted as Error).message).not.toContain('最新の並びを表示しました')
+    await act(async () => {
+      fake.release('rpc_crm_stage_update')
+      await later
+    })
+  })
+
+  it('競合のあとの取り直しの最中に次の保存が入ったら、取り直しは取り消され、「最新の並びを表示しました」と言わない。次の保存の画面も上書きしない', async () => {
+    const rows = [stage('a', 1), stage('b', 2), stage('c', 3), stage('d', 4)]
+    const { mock, db, result, qc, cached } = setup('stage', rows, () => {}, true)
+    installFakeDb(mock, db)
+    await waitFor(() => expect(qc.isFetching()).toBe(0))
+    db.rows = [stage('a', 1), stage('c', 2), stage('d', 3), stage('b', 4)]
+    // 一覧の取り直しを、開けるまで止める
+    let openList!: () => void
+    db.listGate = new Promise<void>((resolve) => (openList = resolve))
+    let conflicted: unknown
+    let move!: Promise<void>
+    await act(async () => {
+      move = result.current.moveRow('b', 'down', 'c').catch((e) => {
+        conflicted = e
+      })
+      await flush()
+    })
+    // 取り直しの最中（止まっている）に、次の保存（ラベルの変更）が入る
+    let later!: Promise<void>
+    await act(async () => {
+      later = result.current.updateRow('a', { label: '次の保存' })
+      await move
+    })
+    expect(conflicted).toMatchObject({ code: '40001' })
+    expect((conflicted as Error).message).not.toContain('最新の並びを表示しました')
+    // 取り直しの結果が遅れて着いても、次の保存の楽観更新（ラベル）を古い値で上書きしない
+    expect(cached().find((r) => r.id === 'a')?.label).toBe('次の保存')
+    await act(async () => {
+      openList()
+      await later
+    })
   })
 })
 

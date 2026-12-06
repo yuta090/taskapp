@@ -6,6 +6,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
 import { sortedStages } from '@/lib/crm/opportunityFields'
+import { fetchPicklistRows } from '@/lib/crm/picklistFetch'
 import type { CrmOpportunityStage } from '@/types/database'
 
 // 読み込み中に毎レンダー新しい [] を返すと、呼び出し側の useMemo / useEffect の依存が毎回変わるため共有定数にする
@@ -29,13 +30,7 @@ export interface UseCrmOpportunityStagesResult {
 }
 
 async function fetchStages(supabase: SupabaseClient, spaceId: string): Promise<CrmOpportunityStage[]> {
-  const { data, error } = await supabase
-    .from('crm_opportunity_stages')
-    .select('*')
-    .eq('space_id', spaceId)
-    .order('sort_order', { ascending: true })
-  if (error) throw error
-  return sortedStages((data ?? []) as CrmOpportunityStage[])
+  return sortedStages(await fetchPicklistRows<CrmOpportunityStage>(supabase, 'stage', spaceId))
 }
 
 /**

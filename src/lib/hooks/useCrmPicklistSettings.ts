@@ -5,6 +5,7 @@ import { isCancelledError, useQuery, useQueryClient } from '@tanstack/react-quer
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { fetchPicklistRows, PICKLIST_TABLES as TABLES } from '@/lib/crm/picklistFetch'
 import { PICKLIST_KINDS, sortPicklistRows, swapWithPartner, type PicklistKind } from '@/lib/crm/picklistSettings'
 import { localTimestamp } from '@/lib/crm/time'
 import type { CrmLeadStatus, CrmOpportunityStage, CrmTaskStatus } from '@/types/database'
@@ -65,12 +66,6 @@ export interface UseCrmPicklistSettingsResult {
   deleteRow: (id: string) => Promise<void>
   /** 1 つ上げる・下げる。先に画面へ反映する。送る並びは前の保存が終わってから DB で読み直す。失敗したら例外（画面は取り直して DB に合わせる） */
   moveRow: (id: string, direction: 'up' | 'down', neighborId: string) => Promise<void>
-}
-
-const TABLES: Record<PicklistKind, string> = {
-  stage: 'crm_opportunity_stages',
-  lead_status: 'crm_lead_statuses',
-  task_status: 'crm_task_statuses',
 }
 
 const RPC_PREFIX: Record<PicklistKind, string> = {
@@ -144,6 +139,8 @@ interface SaveQueue {
   tail: Promise<void>
 }
 const saveQueues = new Map<string, SaveQueue>()
+/** 同じ space・同じ種類で、保存を出した回数（キューが空になっても残す）。取り直しの最中に新しい保存が入ったかを知るため */
+const saveEpochs = new Map<string, number>()
 
 interface SaveSlot {
   /** 前の保存の通信が終わると解ける */
@@ -163,6 +160,7 @@ function takeSlot(key: string): SaveSlot {
   }
   const q = queue
   const mySeq = ++q.seq
+  saveEpochs.set(key, (saveEpochs.get(key) ?? 0) + 1)
   q.pending += 1
   const previous = q.tail
   let release!: () => void
@@ -189,20 +187,17 @@ function takeSlot(key: string): SaveSlot {
   }
 }
 
-/** 押した行の隣が、保存の直前には変わっていた（DB の 40001 と同じ出し方で画面に出す） */
-function moveConflictError(): Error & { code: string } {
-  return Object.assign(new Error('picklist: ほかの人が並びを変えました。最新の並びを表示しました'), { code: '40001' })
+/**
+ * 押した行の隣が、保存の直前には変わっていた（DB の 40001 と同じ出し方で画面に出す）。
+ * 「最新の並びを表示しました」と言えるのは、保存が全部終わり、一覧の取り直しが成功したときだけ
+ */
+function moveConflictError(shownLatest: boolean): Error & { code: string } {
+  const text = shownLatest ? 'ほかの人が並びを変えました。最新の並びを表示しました' : 'ほかの人が並びを変えました。もう一度並べ替えてください'
+  return Object.assign(new Error(`picklist: ${text}`), { code: '40001' })
 }
 
 async function fetchRows(supabase: SupabaseClient, kind: PicklistKind, spaceId: string): Promise<PicklistRow[]> {
-  const { data, error } = await supabase
-    .from(TABLES[kind])
-    .select('*')
-    .eq('space_id', spaceId)
-    .order('sort_order', { ascending: true })
-    .order('api_name', { ascending: true })
-  if (error) throw error
-  return sortPicklistRows((data ?? []) as PicklistRow[])
+  return sortPicklistRows(await fetchPicklistRows<PicklistRow>(supabase, kind, spaceId))
 }
 
 /**
@@ -265,11 +260,37 @@ export function useCrmPicklistSettings({
 
   /** 保存が全部終わったとき、選択肢の一覧を DB に合わせ直す */
   const settle = useCallback(
-    (slot: SaveSlot) => {
-      if (slot.finish()) void queryClient.invalidateQueries({ queryKey })
+    (slot: SaveSlot, refetch = true): boolean => {
+      const drained = slot.finish()
+      if (drained && refetch) void queryClient.invalidateQueries({ queryKey })
+      return drained
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [queryClient, kind, spaceId]
+  )
+
+  /**
+   * 並べ替えが競合で送られなかったあとの始末。必ず例外を投げる。
+   * 「最新の並びを表示しました」と言うのは、保存が全部終わって（後ろに保存が残っていない）、一覧の取り直しが成功したときだけ。
+   * 後ろの保存があるとき・取り直しが後ろの保存に取り消されたときは、その保存が終わったときの取り直しで合うので、そう言わない。
+   * 取り直しが失敗したときは、その失敗を投げる（画面は一覧を隠して取り直しを促す）
+   */
+  const finishConflict = useCallback(
+    async (drained: boolean): Promise<never> => {
+      if (!drained) throw moveConflictError(false)
+      const epoch = saveEpochs.get(queueKey)
+      try {
+        await queryClient.fetchQuery({ queryKey, queryFn: () => fetchRows(supabase, kind, spaceId), staleTime: 0 })
+      } catch (fetchError) {
+        if (isCancelledError(fetchError)) throw moveConflictError(false)
+        throw fetchError
+      }
+      // 取り直しの最中に新しい保存が入ると、取り直しは取り消され（前の一覧のまま返る）、その保存の画面が先に出ている。最新を見せたとは言えない
+      if (saveEpochs.get(queueKey) !== epoch) throw moveConflictError(false)
+      throw moveConflictError(true)
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [queryClient, queueKey, kind, spaceId, supabase]
   )
 
   const createRow = useCallback(
@@ -381,19 +402,21 @@ export function useCrmPicklistSettings({
   const moveRow = useCallback(
     async (id: string, direction: 'up' | 'down', neighborId: string): Promise<void> => {
       const slot = takeSlot(queueKey)
+      let conflict = false
       try {
         await cancelInFlightList()
-        // 画面には押した時点ですぐ反映する（見せるだけ）。入れ替える相手は、画面が描いた並びから決めて渡されたものだけを使い、ここで決め直さない
+        // 画面には押した時点ですぐ反映する（見せるだけ）。入れ替える相手は、画面が描いた並びから決めて渡されたものだけを使い、ここで決め直さない。
+        // 同じ順位の行でも画面が動くよう、並びの中で 2 つの id を入れ替え、全行の sort_order を 1 から振り直す（DB の reorder と同じ）
         const current = queryClient.getQueryData<PicklistRow[]>(queryKey) ?? EMPTY_ROWS
-        const mine = current.find((r) => r.id === id)
-        const theirs = current.find((r) => r.id === neighborId)
-        if (mine && theirs) {
-          patchList((list) =>
-            list.map((r) => {
-              if (r.id === id) return { ...r, sort_order: theirs.sort_order }
-              return r.id === neighborId ? { ...r, sort_order: mine.sort_order } : r
-            })
-          )
+        const shownIds = swapWithPartner(
+          sortPicklistRows(current).map((r) => r.id),
+          id,
+          neighborId,
+          direction
+        )
+        if (shownIds) {
+          const orderOf = new Map(shownIds.map((rid, i) => [rid, i + 1]))
+          patchList((list) => list.map((r) => (orderOf.has(r.id) ? { ...r, sort_order: orderOf.get(r.id) as number } : r)))
         }
 
         // 前の保存（足す・消す・並べ替える）が終わってから、DB の今の並びを読む。
@@ -411,14 +434,9 @@ export function useCrmPicklistSettings({
         // 別の人が先に並べ替えていたら、別の行と入れ替えてしまわないよう、送らずに競合とする
         const ids = swapWithPartner(seenIds, id, neighborId, direction)
         if (!ids) {
-          // 「最新の並びを表示しました」と言えるのは、取り直しが成功してから。失敗したら一覧を隠して取り直しを促す（画面側）
-          try {
-            await queryClient.fetchQuery({ queryKey, queryFn: () => fetchRows(supabase, kind, spaceId), staleTime: 0 })
-          } catch (fetchError) {
-            // 後の保存に取り消されたときは、その保存が終わったときの取り直しで合う
-            if (!isCancelledError(fetchError)) throw fetchError
-          }
-          throw moveConflictError()
+          // 送らずに競合として扱う。一覧の取り直しは、保存が全部終わったあと（下）で行う
+          conflict = true
+          return
         }
 
         // 全件の id を新しい順に並べて、1 回の RPC で並べ替える（DB は 1 から振り直す。途中で止まって半端な並びにならない）
@@ -431,11 +449,12 @@ export function useCrmPicklistSettings({
         // 失敗したときは前の並びに戻さない（前の値は古いことがある）。保存が全部終わったとき、DB の並びに取り直す
         if (rpcError) throw rpcError
       } finally {
-        settle(slot)
+        const drained = settle(slot, !conflict)
+        if (conflict) await finishConflict(drained)
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [cancelInFlightList, kind, patchList, queryClient, queueKey, settle, spaceId, supabase]
+    [cancelInFlightList, finishConflict, kind, patchList, queryClient, queueKey, settle, spaceId, supabase]
   )
 
   return useMemo(

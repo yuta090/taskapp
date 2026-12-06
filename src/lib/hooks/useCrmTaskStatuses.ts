@@ -5,6 +5,7 @@ import { useQuery } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { fetchPicklistRows } from '@/lib/crm/picklistFetch'
 import { closedStatusOf, defaultTodoStatusOf, sortedStatuses } from '@/lib/crm/activityFields'
 import type { CrmTaskStatus } from '@/types/database'
 
@@ -33,13 +34,7 @@ export interface UseCrmTaskStatusesResult {
 }
 
 async function fetchStatuses(supabase: SupabaseClient, spaceId: string): Promise<CrmTaskStatus[]> {
-  const { data, error } = await supabase
-    .from('crm_task_statuses')
-    .select('*')
-    .eq('space_id', spaceId)
-    .order('sort_order', { ascending: true })
-  if (error) throw error
-  return sortedStatuses((data ?? []) as CrmTaskStatus[])
+  return sortedStatuses(await fetchPicklistRows<CrmTaskStatus>(supabase, 'task_status', spaceId))
 }
 
 /**
