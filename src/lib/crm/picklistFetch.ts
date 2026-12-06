@@ -9,7 +9,7 @@ export const PICKLIST_TABLES: Record<PicklistKind, string> = {
 
 /**
  * space の選択肢（フェーズ・リード状況・ToDo の状況）を、DB の並び（order by sort_order, api_name）のまま読む。
- * 設定画面と、商談・リード・ToDo の画面は同じキャッシュを読むので、取得はここ 1 か所にそろえる。
+ * 設定画面（専用のキャッシュ）と、商談・リード・ToDo の画面（共有のキャッシュ）で、取得の並びがずれないよう、取得はここ 1 か所にそろえる。
  * 並べ替えの RPC は、この並びを「前の並び」と比べる。同じ順位の行の順が違うと、誰も触っていなくても 40001 になる
  */
 export async function fetchPicklistRows<T>(supabase: SupabaseClient, kind: PicklistKind, spaceId: string): Promise<T[]> {

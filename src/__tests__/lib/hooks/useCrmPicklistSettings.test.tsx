@@ -35,7 +35,15 @@ const stage = (id: string, order: number, over: Partial<Row> = {}): Row => ({
   ...over,
 })
 
+/** 設定画面だけが読み書く一覧のキー */
 const KEYS: Record<PicklistKind, (s: string) => readonly unknown[]> = {
+  stage: (s) => crmQueryKeys.picklistSettings('stage', s),
+  lead_status: (s) => crmQueryKeys.picklistSettings('lead_status', s),
+  task_status: (s) => crmQueryKeys.picklistSettings('task_status', s),
+}
+
+/** ほかの画面（商談・リード・ToDo）が読む一覧のキー。設定画面は書き換えず、保存が通ったら取り直すだけ */
+const SHARED_KEYS: Record<PicklistKind, (s: string) => readonly unknown[]> = {
   stage: crmQueryKeys.opportunityStages,
   lead_status: crmQueryKeys.leadStatuses,
   task_status: crmQueryKeys.taskStatuses,
@@ -54,13 +62,22 @@ function setup(kind: PicklistKind, rows: Row[], extra: (qc: QueryClient) => void
   })
   mocks.client = mock.client
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  if (seed) qc.setQueryData(KEYS[kind](SPACE), rows)
+  if (seed) {
+    qc.setQueryData(KEYS[kind](SPACE), rows)
+    // ほかの画面が読むキャッシュ（設定画面が書き換えないことを確かめる。中身は別の配列）
+    qc.setQueryData(SHARED_KEYS[kind](SPACE), rows.map((r) => ({ ...r })))
+  }
   extra(qc)
   const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>
-  const { result } = renderHook(() => useCrmPicklistSettings({ spaceId: SPACE, kind, enabled }), { wrapper })
+  const { result, rerender } = renderHook(({ k }: { k: PicklistKind }) => useCrmPicklistSettings({ spaceId: SPACE, kind: k, enabled }), {
+    wrapper,
+    initialProps: { k: kind },
+  })
   const cached = () => qc.getQueryData<Row[]>(KEYS[kind](SPACE)) ?? []
+  const shared = () => qc.getQueryData<Row[]>(SHARED_KEYS[kind](SPACE)) ?? []
+  const sharedAtStart = rows.map((r) => ({ ...r }))
   const order = () => [...cached()].sort((a, b) => a.sort_order - b.sort_order).map((r) => r.id)
-  return { mock, qc, result, cached, order, db }
+  return { mock, qc, result, rerender, cached, shared, sharedAtStart, order, db }
 }
 
 /** 非同期の続きが進むまで、マイクロタスクを何回か回す */
@@ -168,7 +185,7 @@ describe('useCrmPicklistSettings.moveRow', () => {
       await caught
     })
     expect(await caught).toMatchObject({ code: '42501' })
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunityStages(SPACE) })
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: KEYS.stage(SPACE) })
   })
   it('今の並びが読んだ並びと違えば（40001）、例外を投げて、一覧を取り直す', async () => {
     const { mock, qc, result } = setup('stage', stages())
@@ -179,7 +196,7 @@ describe('useCrmPicklistSettings.moveRow', () => {
       await result.current.moveRow('c', 'up', 'b').catch((e) => (caught = e))
     })
     expect(caught).toMatchObject({ code: '40001' })
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunityStages(SPACE) })
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: KEYS.stage(SPACE) })
   })
 
   it('続けて 2 回並べ替えると、画面はどちらもすぐ動き、2 回目は 1 回目が済んだあとの DB の並びを「読んだ並び」として渡す（1 つずつ送る）', async () => {
@@ -530,16 +547,14 @@ describe('useCrmPicklistSettings.moveRow', () => {
     expect(mock.rpcCalls.at(-1)?.args).toEqual({ p_space: SPACE, p_ids: ['b', 'a', 'd', 'c'], p_prev_ids: ['b', 'a', 'c', 'd'] })
   })
 
-  it('古い永続キャッシュ（古い版のキー）は使わない。キーの版が変わり、古い並びが残っていても最初の操作は DB の順で行われる', async () => {
-    // 古い版のキー（IndexedDB から戻る）に B,A,C が入っている。DB は A,B,C
-    const oldKey = ['crm', 'opportunity-stages', SPACE, 'v1']
-    expect(crmQueryKeys.opportunityStages(SPACE)).not.toEqual(oldKey)
+  it('ほかの画面の共有キャッシュ（古い並びが残っていても）は読まない。最初の操作は、設定画面が DB から読んだ順で行われる', async () => {
+    // 共有キャッシュ（IndexedDB から戻る古い並び）に B,A,C が入っている。DB は A,B,C
     const rows = [stage('a', 1), stage('b', 2), stage('c', 3)]
     const { mock, db, result } = setup(
       'stage',
       rows,
       (client) => {
-        client.setQueryData(oldKey, [stage('b', 1), stage('a', 2), stage('c', 3)])
+        client.setQueryData(crmQueryKeys.opportunityStages(SPACE), [stage('b', 1), stage('a', 2), stage('c', 3)])
       },
       true,
       false
@@ -587,8 +602,9 @@ describe('useCrmPicklistSettings.updateRow', () => {
     expect(cached().find((r) => r.id === 'b')?.updated_at).toBe('t1')
   })
 
-  it('既定にする保存の途中は、共有キャッシュの既定を変えない（ほかの画面の作成が、保存前の既定を読まないため）。通ったあとに今の既定が外れる', async () => {
-    const { mock, result, cached } = setup('stage', stages())
+  it('既定にすると、設定画面の一覧はすぐ今の既定が外れる（DB が入れ替える）。ほかの画面の共有キャッシュは保存が通るまで変えない', async () => {
+    const { mock, qc, result, cached, shared, sharedAtStart } = setup('stage', stages())
+    const invalidate = vi.spyOn(qc, 'invalidateQueries')
     let settle!: (r: MockResult) => void
     mock.setRpc(() => new Promise<MockResult>((resolve) => (settle = resolve)))
     let promise!: Promise<void>
@@ -596,25 +612,32 @@ describe('useCrmPicklistSettings.updateRow', () => {
       promise = result.current.updateRow('b', { isDefault: true })
       await flush()
     })
-    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['a'])
+    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['b'])
+    expect(shared()).toEqual(sharedAtStart)
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunityStages(SPACE) })
     await act(async () => {
       settle({ data: { ...stage('b', 2), is_default: true }, error: null })
       await promise
     })
-    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['b'])
+    // 共有キャッシュには書かず、取り直させるだけ
+    expect(shared()).toEqual(sharedAtStart)
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunityStages(SPACE) })
   })
 
-  it('既定にする保存が断られたら、共有キャッシュの既定は元のまま', async () => {
-    const { mock, result, cached } = setup('stage', stages())
+  it('既定にする保存が断られたら、設定画面の一覧は元に戻る。共有キャッシュは触らず、取り直させもしない', async () => {
+    const { mock, qc, result, cached, shared, sharedAtStart } = setup('stage', stages())
+    const invalidate = vi.spyOn(qc, 'invalidateQueries')
     mock.setRpc(() => ({ data: null, error: { code: '22023', message: 'picklist: 既定にできません' } }))
     await act(async () => {
       await result.current.updateRow('b', { isDefault: true }).catch(() => undefined)
     })
     expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['a'])
+    expect(shared()).toEqual(sharedAtStart)
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunityStages(SPACE) })
   })
 
-  it('有効・無効（is_active）も、保存の途中は共有キャッシュを変えない（作成で選べるフェーズが変わるため）。表示名などは先に変える', async () => {
-    const { mock, result, cached } = setup('stage', stages())
+  it('有効・無効（is_active）・表示名も、保存の途中は共有キャッシュを変えない。設定画面の一覧にはすぐ出る', async () => {
+    const { mock, result, cached, shared, sharedAtStart } = setup('stage', stages())
     let settle!: (r: MockResult) => void
     mock.setRpc(() => new Promise<MockResult>((resolve) => (settle = resolve)))
     let promise!: Promise<void>
@@ -622,12 +645,13 @@ describe('useCrmPicklistSettings.updateRow', () => {
       promise = result.current.updateRow('b', { isActive: false, label: '提案' })
       await flush()
     })
-    expect(cached().find((r) => r.id === 'b')).toMatchObject({ is_active: true, label: '提案' })
+    expect(cached().find((r) => r.id === 'b')).toMatchObject({ is_active: false, label: '提案' })
+    expect(shared()).toEqual(sharedAtStart)
     await act(async () => {
       settle({ data: { ...stage('b', 2), is_active: false, label: '提案' }, error: null })
       await promise
     })
-    expect(cached().find((r) => r.id === 'b')).toMatchObject({ is_active: false, label: '提案' })
+    expect(shared()).toEqual(sharedAtStart)
   })
 
   it('失敗したら、この更新で変えた列だけ戻して例外を投げる（既定の入れ替えも戻る）', async () => {
@@ -734,43 +758,6 @@ describe('useCrmPicklistSettings.updateRow（名前の変更）', () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.globalSearchAll(SPACE) })
   })
 
-  it('同じ順位の行を改名した直後は、DB の順で取り直すまで並べ替えられない。取り直したら DB の順になり、並べ替えられる', async () => {
-    // a, b, c が同じ順位。a を z に改名すると、DB の順は b, c, z（api_name 順）。画面は z, b, c のまま
-    const rows = [stage('a', 1), stage('b', 1), stage('c', 1)]
-    const { mock, db, result, order, qc } = setup('stage', rows, () => {}, true)
-    installFakeDb(mock, db)
-    await waitFor(() => expect(qc.isFetching()).toBe(0))
-    expect(result.current.moveBlocked).toBe(false)
-    let openList!: () => void
-    db.listGate = new Promise<void>((resolve) => (openList = resolve))
-    await act(async () => {
-      await result.current.updateRow('a', { apiName: 'z' })
-    })
-    expect(order()).toEqual(['a', 'b', 'c'])
-    expect(result.current.moveBlocked).toBe(true)
-    await act(async () => {
-      db.listGate = null
-      openList()
-    })
-    await waitFor(() => expect(result.current.moveBlocked).toBe(false))
-    expect(result.current.rows.map((r) => r.id)).toEqual(['b', 'c', 'a'])
-    await act(async () => {
-      await result.current.moveRow('b', 'up', 'c').catch(() => undefined)
-    })
-    expect(mock.rpcCalls.at(-1)?.name).toBe('rpc_crm_stage_update')
-  })
-
-  it('順位が違う行の改名や、改名でない更新では、並べ替えを止めない', async () => {
-    const { mock, db, result, qc } = setup('stage', [stage('a', 1), stage('b', 2), stage('c', 3)], () => {}, true)
-    installFakeDb(mock, db)
-    await waitFor(() => expect(qc.isFetching()).toBe(0))
-    await act(async () => {
-      await result.current.updateRow('a', { apiName: 'z' })
-      await result.current.updateRow('b', { label: '提案' })
-    })
-    expect(result.current.moveBlocked).toBe(false)
-  })
-
   it('名前の変更が重複で失敗しても、一覧の名前は元に戻り、商談の一覧は触らず取り直さない', async () => {
     const { mock, result, qc, cached } = setup('stage', stages(), (client) => {
       client.setQueryData(crmQueryKeys.opportunities(SPACE), [opp('o1', 'b', 77)])
@@ -785,7 +772,8 @@ describe('useCrmPicklistSettings.updateRow（名前の変更）', () => {
     expect(cached().find((r) => r.id === 'b')?.api_name).toBe('b')
     expect(qc.getQueryData(crmQueryKeys.opportunities(SPACE))).toEqual([opp('o1', 'b', 77)])
     expect(invalidate).not.toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunities(SPACE) })
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunityStages(SPACE) })
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: KEYS.stage(SPACE) })
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunityStages(SPACE) })
   })
 
   it('名前が同じなら商談の一覧は取り直さない', async () => {
@@ -811,8 +799,8 @@ describe('useCrmPicklistSettings（続けて保存する）', () => {
       await Promise.resolve()
       await Promise.resolve()
     })
-    // 通信はまだ B の 1 つだけ。既定は保存が通るまで変えない
-    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['a'])
+    // 画面は先に C が既定。通信はまだ B の 1 つだけ
+    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['c'])
     expect(mock.rpcCalls.map((c) => (c.args as { p_id: string }).p_id)).toEqual(['b'])
     await act(async () => {
       settles[0]({ data: { ...stage('b', 2), is_default: true }, error: null })
@@ -821,7 +809,7 @@ describe('useCrmPicklistSettings（続けて保存する）', () => {
       await Promise.resolve()
     })
     expect(mock.rpcCalls.map((c) => (c.args as { p_id: string }).p_id)).toEqual(['b', 'c'])
-    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['b'])
+    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['c'])
     await act(async () => {
       settles[1]({ data: { ...stage('c', 3), is_default: true }, error: null })
       await second
@@ -847,7 +835,7 @@ describe('useCrmPicklistSettings（続けて保存する）', () => {
       await Promise.resolve()
       await Promise.resolve()
     })
-    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['a'])
+    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['c'])
     await act(async () => {
       settles[1]({ data: { ...stage('c', 3), is_default: true }, error: null })
       await second
@@ -861,15 +849,18 @@ describe('useCrmPicklistSettings（続けて保存する）', () => {
     await act(async () => {
       await result.current.updateRow('b', { label: '提案' })
     })
-    expect(invalidate).toHaveBeenCalledTimes(1)
-    expect(invalidate).toHaveBeenLastCalledWith({ queryKey: crmQueryKeys.opportunityStages(SPACE) })
+    // 通ったので、設定画面の一覧（DB に合わせ直す）とほかの画面の共有キャッシュ（取り直させる）を 1 回ずつ
+    expect(invalidate).toHaveBeenCalledTimes(2)
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: KEYS.stage(SPACE) })
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunityStages(SPACE) })
     mock.setRpc(() => ({ data: null, error: { code: '22023', message: 'picklist: 失敗' } }))
     await act(async () => {
       await result.current.updateRow('b', { label: '別' }).catch(() => undefined)
       await result.current.deleteRow('c').catch(() => undefined)
       await result.current.createRow({ apiName: 'x', label: 'x' }).catch(() => undefined)
     })
-    expect(invalidate).toHaveBeenCalledTimes(4)
+    // 失敗した 3 回は、設定画面の一覧だけ取り直す（共有キャッシュは書き換えていないので、そのまま）
+    expect(invalidate).toHaveBeenCalledTimes(5)
   })
 })
 
@@ -958,16 +949,252 @@ describe('useCrmPicklistSettings（ほかの種類の先読み）', () => {
 
   it('prefetchOthers なら、開いている種類のほかの 2 種類も先に取っておく', async () => {
     const { qc } = render({ prefetchOthers: true })
-    await waitFor(() => expect(qc.getQueryData(crmQueryKeys.leadStatuses(SPACE))).toBeDefined())
-    await waitFor(() => expect(qc.getQueryData(crmQueryKeys.taskStatuses(SPACE))).toBeDefined())
-    expect(qc.getQueryData(crmQueryKeys.opportunityStages(SPACE))).toBeDefined()
+    await waitFor(() => expect(qc.getQueryData(KEYS.lead_status(SPACE))).toBeDefined())
+    await waitFor(() => expect(qc.getQueryData(KEYS.task_status(SPACE))).toBeDefined())
+    expect(qc.getQueryData(KEYS.stage(SPACE))).toBeDefined()
+    // ほかの画面の共有キャッシュには入れない
+    expect(qc.getQueryData(crmQueryKeys.leadStatuses(SPACE))).toBeUndefined()
   })
 
   it('既定では先読みしない。取りに行かない（enabled が false）ときも先読みしない', async () => {
     const plain = render({})
     const disabled = render({ enabled: false, prefetchOthers: true })
     await new Promise((resolve) => setTimeout(resolve, 20))
-    expect(plain.qc.getQueryData(crmQueryKeys.leadStatuses(SPACE))).toBeUndefined()
-    expect(disabled.qc.getQueryData(crmQueryKeys.leadStatuses(SPACE))).toBeUndefined()
+    expect(plain.qc.getQueryData(KEYS.lead_status(SPACE))).toBeUndefined()
+    expect(disabled.qc.getQueryData(KEYS.lead_status(SPACE))).toBeUndefined()
+  })
+})
+
+describe('useCrmPicklistSettings（設定画面専用のキャッシュ）', () => {
+  const operations = [
+    ['改名', (r: ReturnType<typeof setup>['result']['current']) => r.updateRow('b', { apiName: '調査' }), 'rpc_crm_stage_update'],
+    ['削除', (r: ReturnType<typeof setup>['result']['current']) => r.deleteRow('b'), 'rpc_crm_stage_delete'],
+    ['既定の変更', (r: ReturnType<typeof setup>['result']['current']) => r.updateRow('b', { isDefault: true }), 'rpc_crm_stage_update'],
+    ['追加', (r: ReturnType<typeof setup>['result']['current']) => r.createRow({ apiName: 'd', label: 'd' }), 'rpc_crm_stage_create'],
+    ['並べ替え', (r: ReturnType<typeof setup>['result']['current']) => r.moveRow('c', 'up', 'b'), 'rpc_crm_stage_reorder'],
+  ] as const
+
+  it.each(operations)('%sの保存中も、ほかの画面が読む共有キャッシュの中身は変わらない。通ったあとは書き換えず、取り直させる', async (_name, run, rpc) => {
+    const { mock, db, qc, result, shared, sharedAtStart } = setup('stage', stages())
+    const fake = installFakeDb(mock, db)
+    fake.hold(rpc)
+    const invalidate = vi.spyOn(qc, 'invalidateQueries')
+    let promise!: Promise<unknown>
+    await act(async () => {
+      promise = run(result.current)
+      await flush()
+    })
+    expect(shared()).toEqual(sharedAtStart)
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunityStages(SPACE) })
+    await act(async () => {
+      fake.release(rpc)
+      await promise
+    })
+    expect(shared()).toEqual(sharedAtStart)
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunityStages(SPACE) })
+  })
+
+  it('設定画面の楽観更新（並び・名前・追加・削除）は、設定画面の一覧にだけ入る', async () => {
+    const { mock, db, result, cached, shared, sharedAtStart } = setup('stage', stages())
+    installFakeDb(mock, db)
+    await act(async () => {
+      await result.current.updateRow('b', { label: '提案' })
+      await result.current.moveRow('c', 'up', 'b')
+      await result.current.deleteRow('a')
+    })
+    expect(cached().map((r) => r.id).sort()).toEqual(['b', 'c'])
+    expect(cached().find((r) => r.id === 'b')?.label).toBe('提案')
+    expect(shared()).toEqual(sharedAtStart)
+  })
+})
+
+describe('useCrmPicklistSettings（同じ順位の行の改名と、並べ替えの停止）', () => {
+  const tied = () => [stage('a', 1), stage('b', 1), stage('c', 1)]
+  type Setup = ReturnType<typeof setup>
+  const settled = async (qc: Setup['qc']) => waitFor(() => expect(qc.isFetching()).toBe(0))
+
+  it('改名を出した時点（RPC を送る前）から止まり、止まっている間の並べ替えは何も送らない。取り直すと解け、DB の順で並べ替えられる', async () => {
+    const { mock, db, qc, result } = setup('stage', tied(), () => {}, true)
+    const fake = installFakeDb(mock, db)
+    await settled(qc)
+    expect(result.current.moveBlocked).toBe(false)
+    // 前の保存（追加）の返事を待つ間に、改名を出す。改名の RPC はまだ送られていない
+    fake.hold('rpc_crm_stage_create')
+    let create!: Promise<unknown>
+    let rename!: Promise<void>
+    await act(async () => {
+      create = result.current.createRow({ apiName: 'd', label: 'd' })
+      rename = result.current.updateRow('a', { apiName: 'z' })
+      await flush()
+    })
+    expect(mock.rpcCalls.map((c) => c.name)).toEqual(['rpc_crm_stage_create'])
+    expect(result.current.moveBlocked).toBe(true)
+    // 止まっている間に押しても、何も送られず、画面も動かない
+    const shownBefore = result.current.rows.map((r) => r.id)
+    await act(async () => {
+      await result.current.moveRow('b', 'up', 'a')
+    })
+    expect(mock.rpcCalls.map((c) => c.name)).toEqual(['rpc_crm_stage_create'])
+    expect(result.current.rows.map((r) => r.id)).toEqual(shownBefore)
+    await act(async () => {
+      fake.release('rpc_crm_stage_create')
+      await create
+      await rename
+    })
+    // DB の順（b, c, z, d）で取り直されて解ける
+    await waitFor(() => expect(result.current.moveBlocked).toBe(false))
+    expect(result.current.rows.map((r) => r.id)).toEqual(['b', 'c', 'a', 'd'])
+    // 解けたあとの並べ替え 1 回は、DB の順で送られ、通る
+    let caught: unknown
+    await act(async () => {
+      await result.current.moveRow('c', 'up', 'b').catch((e) => (caught = e))
+    })
+    expect(caught).toBeUndefined()
+    expect(mock.rpcCalls.at(-1)).toEqual({
+      name: 'rpc_crm_stage_reorder',
+      args: { p_space: SPACE, p_ids: ['c', 'b', 'a', 'd'], p_prev_ids: ['b', 'c', 'a', 'd'] },
+    })
+    expect(db.rows.sort((x, y) => x.sort_order - y.sort_order).map((r) => r.id)).toEqual(['c', 'b', 'a', 'd'])
+  })
+
+  it('改名の RPC の返事を待つ間も止まっている（RPC の成功を待たずに止める）', async () => {
+    const { mock, db, qc, result } = setup('stage', tied(), () => {}, true)
+    const fake = installFakeDb(mock, db)
+    await settled(qc)
+    fake.hold('rpc_crm_stage_update')
+    let rename!: Promise<void>
+    await act(async () => {
+      rename = result.current.updateRow('a', { apiName: 'z' })
+      await flush()
+    })
+    expect(result.current.moveBlocked).toBe(true)
+    await act(async () => {
+      await result.current.moveRow('c', 'up', 'b')
+    })
+    expect(mock.rpcCalls.map((c) => c.name)).toEqual(['rpc_crm_stage_update'])
+    await act(async () => {
+      fake.release('rpc_crm_stage_update')
+      await rename
+    })
+    await waitFor(() => expect(result.current.moveBlocked).toBe(false))
+  })
+
+  it('改名が失敗しても、DB の順で取り直すまでは止まっている。取り直したら解ける', async () => {
+    const { mock, db, qc, result } = setup('stage', tied(), () => {}, true)
+    installFakeDb(mock, db)
+    await settled(qc)
+    mock.setRpc(() => ({ data: null, error: { code: '23505', message: 'picklist: 「z」は既にあります' } }))
+    let openList!: () => void
+    db.listGate = new Promise<void>((resolve) => (openList = resolve))
+    await act(async () => {
+      await result.current.updateRow('a', { apiName: 'z' }).catch(() => undefined)
+    })
+    expect(result.current.moveBlocked).toBe(true)
+    await act(async () => {
+      db.listGate = null
+      openList()
+    })
+    await waitFor(() => expect(result.current.moveBlocked).toBe(false))
+  })
+
+  it('順位が違う行の改名や、改名でない更新では、並べ替えを止めない', async () => {
+    const { mock, db, result, qc } = setup('stage', [stage('a', 1), stage('b', 2), stage('c', 3)], () => {}, true)
+    installFakeDb(mock, db)
+    await settled(qc)
+    let during = false
+    await act(async () => {
+      const first = result.current.updateRow('a', { apiName: 'z' })
+      const second = result.current.updateRow('b', { label: '提案' })
+      during = result.current.moveBlocked
+      await Promise.all([first, second])
+    })
+    expect(during).toBe(false)
+    expect(result.current.moveBlocked).toBe(false)
+  })
+
+  it('タブを切り替えて戻っても止まったまま。戻ったときの自動の取り直しで解ける（切り替えた先のタブは止まらない）', async () => {
+    const { mock, db, qc, result, rerender } = setup('stage', tied(), () => {}, true)
+    const fake = installFakeDb(mock, db)
+    await settled(qc)
+    fake.hold('rpc_crm_stage_update')
+    let rename!: Promise<void>
+    await act(async () => {
+      rename = result.current.updateRow('a', { apiName: 'z' })
+      await flush()
+    })
+    await act(async () => {
+      rerender({ k: 'lead_status' })
+    })
+    await settled(qc)
+    expect(result.current.moveBlocked).toBe(false)
+    // 切り替えている間に改名が通る（フェーズの一覧は見えていないので、取り直されないまま古くなる）
+    await act(async () => {
+      fake.release('rpc_crm_stage_update')
+      await rename
+    })
+    let openList!: () => void
+    db.listGate = new Promise<void>((resolve) => (openList = resolve))
+    await act(async () => {
+      rerender({ k: 'stage' })
+    })
+    expect(result.current.moveBlocked).toBe(true)
+    await act(async () => {
+      db.listGate = null
+      openList()
+    })
+    await waitFor(() => expect(result.current.moveBlocked).toBe(false))
+    expect(result.current.rows.map((r) => r.id)).toEqual(['b', 'c', 'a'])
+  })
+
+  it('前の並べ替えが競合で送られなかったあとでも、あとの改名が済んで取り直せたら解ける', async () => {
+    const { mock, db, qc, result } = setup('stage', tied(), () => {}, true)
+    const fake = installFakeDb(mock, db)
+    await settled(qc)
+    fake.hold('rpc_crm_stage_create')
+    let create!: Promise<unknown>
+    let conflicted: unknown
+    let move!: Promise<void>
+    let rename!: Promise<void>
+    await act(async () => {
+      create = result.current.createRow({ apiName: 'd', label: 'd' })
+      move = result.current.moveRow('b', 'down', 'c').catch((e) => (conflicted = e))
+      rename = result.current.updateRow('a', { apiName: 'z' })
+      await flush()
+    })
+    // 通信の途中で、別の人が c を先頭へ動かした（画面の「b の下は c」は、DB では成り立たない）
+    db.rows = [stage('c', 0), stage('a', 1), stage('b', 1)]
+    await act(async () => {
+      fake.release('rpc_crm_stage_create')
+      await create
+      await move
+      await rename
+    })
+    expect(conflicted).toMatchObject({ code: '40001' })
+    expect(mock.rpcCalls.map((c) => c.name)).toEqual(['rpc_crm_stage_create', 'rpc_crm_stage_update'])
+    await waitFor(() => expect(result.current.moveBlocked).toBe(false))
+    expect(result.current.rows.map((r) => r.id)).toEqual(['c', 'b', 'a', 'd'])
+  })
+
+  it('取り直しに失敗している間は止まったまま。再試行で取り直せたら解ける', async () => {
+    const { mock, db, qc, result } = setup('stage', tied(), () => {}, true)
+    installFakeDb(mock, db)
+    await settled(qc)
+    db.failList = true
+    await act(async () => {
+      await result.current.updateRow('a', { apiName: 'z' })
+    })
+    await waitFor(() => expect(result.current.isRefetchError).toBe(true))
+    expect(result.current.moveBlocked).toBe(true)
+    await act(async () => {
+      await result.current.moveRow('c', 'up', 'b')
+    })
+    expect(mock.rpcCalls.map((c) => c.name)).toEqual(['rpc_crm_stage_update'])
+    db.failList = false
+    await act(async () => {
+      result.current.refetch()
+    })
+    await waitFor(() => expect(result.current.isRefetchError).toBe(false))
+    await waitFor(() => expect(result.current.moveBlocked).toBe(false))
+    expect(result.current.rows.map((r) => r.id)).toEqual(['b', 'c', 'a'])
   })
 })
