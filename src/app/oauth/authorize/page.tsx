@@ -1,8 +1,15 @@
 import { createClient } from '@/lib/supabase/server'
 import { redirect } from 'next/navigation'
+import { headers } from 'next/headers'
 import { getClient } from '@/lib/mcp/oauth/store'
 import { matchesRegisteredRedirectUri } from '@/lib/mcp/oauth/validation'
-import { listConnectableOrgs, type ConnectableOrg } from '@/lib/mcp/oauth/consent'
+import {
+  listConnectableOrgs,
+  listCrmSpaceOptions,
+  resolveResourceKind,
+  type ConnectableOrg,
+} from '@/lib/mcp/oauth/consent'
+import { CrmConsentFields, type CrmConsentOrg } from '@/components/oauth/CrmConsentFields'
 
 /**
  * 外部チャット（ChatGPT など）からの接続の同意画面。
@@ -47,6 +54,8 @@ export default async function OAuthAuthorizePage({ searchParams }: Props) {
   const codeChallenge = one(params.code_challenge)
   const codeChallengeMethod = one(params.code_challenge_method)
   const responseType = one(params.response_type) || 'code'
+  const resource = one(params.resource)
+  const scope = one(params.scope)
 
   // ページ自身でもログインを確かめる（門番だけに頼らない）
   const supabase = await createClient()
@@ -88,10 +97,40 @@ export default async function OAuthAuthorizePage({ searchParams }: Props) {
     )
   }
 
+  // 接続の口（タスク / 営業データ）。同意の受け口でも同じ関数で出し直す（hidden は信じない）
+  const h = await headers()
+  const host = h.get('x-forwarded-host') ?? h.get('host') ?? ''
+  const proto = h.get('x-forwarded-proto') ?? (host.startsWith('localhost') || host.startsWith('127.') ? 'http' : 'https')
+  const resolved = resolveResourceKind({ resource, scope, origin: `${proto}://${host}` })
+  if (!resolved.ok) {
+    return <ErrorScreen message="接続先の指定が正しくありません。" />
+  }
+  const isCrm = resolved.kind === 'crm'
+
+  // 営業データ: 選んだ組織ごとに、本人が読める space を並べる。0 件の組織は選択肢に出さない
+  let crmOrgs: CrmConsentOrg[] = []
+  if (isCrm) {
+    const options = await listCrmSpaceOptions(
+      supabase,
+      user.id,
+      orgs.map((o) => o.orgId),
+    ).catch(() => [])
+    crmOrgs = orgs
+      .map((o) => ({
+        orgId: o.orgId,
+        orgName: o.orgName,
+        spaces: options.filter((s) => s.orgId === o.orgId).map((s) => ({ spaceId: s.spaceId, spaceName: s.spaceName })),
+      }))
+      .filter((o) => o.spaces.length > 0)
+  }
+
   return (
     <div className="min-h-screen bg-gray-50 flex items-center justify-center p-4">
       <div className="bg-surface border border-gray-200 rounded-lg p-6 max-w-md w-full">
         <h1 className="text-lg font-semibold text-gray-900">AgentPM への接続を許可しますか？</h1>
+        {isCrm && (
+          <p className="mt-2 text-sm font-medium text-gray-900">営業データ（取引先・商談・リード・責任者）</p>
+        )}
 
         <dl className="mt-5 space-y-3 text-sm">
           <div>
@@ -114,7 +153,32 @@ export default async function OAuthAuthorizePage({ searchParams }: Props) {
           <input type="hidden" name="redirect_uri" value={redirectUri} />
           <input type="hidden" name="state" value={state} />
           <input type="hidden" name="code_challenge" value={codeChallenge} />
+          <input type="hidden" name="resource" value={resource} />
+          <input type="hidden" name="scope" value={scope} />
 
+          {isCrm ? (
+            crmOrgs.length === 0 ? (
+              <>
+                <p className="text-sm text-gray-700">権限がありません</p>
+                <p className="text-xs text-gray-500">
+                  営業データを読める権限のあるプロジェクトがありません。管理者に権限を依頼してください。
+                </p>
+                <div className="flex gap-3 pt-1">
+                  <button
+                    type="submit"
+                    name="decision"
+                    value="deny"
+                    className="flex-1 rounded-md border border-gray-300 bg-surface px-4 py-2 text-sm font-medium text-gray-700"
+                  >
+                    許可しない
+                  </button>
+                </div>
+              </>
+            ) : (
+              <CrmConsentFields orgs={crmOrgs} />
+            )
+          ) : (
+          <>
           <div>
             <label htmlFor="org_id" className="block text-sm font-medium text-gray-900">
               つなぐ組織
@@ -178,6 +242,8 @@ export default async function OAuthAuthorizePage({ searchParams }: Props) {
               許可しない
             </button>
           </div>
+          </>
+          )}
         </form>
       </div>
     </div>

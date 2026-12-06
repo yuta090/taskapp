@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { verifyPkceS256 } from '@/lib/mcp/oauth/validation'
+import { resolveResourceKind, scopeForGrant } from '@/lib/mcp/oauth/consent'
 import {
   consumeAuthorizationCode,
   createOAuthApiKey,
@@ -15,6 +16,7 @@ import {
  *   - 引換券は一度きり。使い回しを見つけたら、そこから出た合鍵を全部止める
  *   - PKCE（S256）の照合。引換券を横取りされても、最初に求めた本人しか引き換えられない
  *   - redirect_uri は許可を求めたときと同じものであること
+ *   - resource があれば、引換券の口（タスク / 営業データ）と同じであること（違えば invalid_target）
  *   - 付け替え用の合鍵も一度きり。使い回しは系列ごと止める
  */
 export const runtime = 'nodejs'
@@ -70,6 +72,14 @@ export async function POST(request: NextRequest) {
       return oauthError('invalid_grant', 'code_verifier が合いません')
     }
 
+    // resource の指定があれば、同意した口と突き合わせる（知らない resource・別の口は鍵を作らない）
+    if (params.resource) {
+      const target = resolveResourceKind({ resource: params.resource, origin: request.nextUrl.origin })
+      if (!target.ok || target.kind !== consumed.resourceKind) {
+        return oauthError('invalid_target', 'resource が許可した接続先と合いません')
+      }
+    }
+
     try {
       const apiKeyId = await createOAuthApiKey({
         clientId,
@@ -77,6 +87,8 @@ export async function POST(request: NextRequest) {
         userId: consumed.userId,
         orgId: consumed.orgId,
         allowedActions: consumed.allowedActions,
+        resourceKind: consumed.resourceKind,
+        allowedSpaceIds: consumed.allowedSpaceIds,
       })
 
       const tokens = await issueTokens({
@@ -93,7 +105,7 @@ export async function POST(request: NextRequest) {
           refresh_token: tokens.refreshToken,
           token_type: 'Bearer',
           expires_in: tokens.expiresIn,
-          scope: consumed.allowedActions.map((a) => `agentpm.${a}`).join(' '),
+          scope: scopeForGrant(consumed.resourceKind, consumed.allowedActions),
         },
         { headers: { 'Cache-Control': 'no-store' } },
       )

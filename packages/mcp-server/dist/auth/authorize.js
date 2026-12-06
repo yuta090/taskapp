@@ -114,6 +114,8 @@ export function createAuthContext(keyData, channel) {
         allowedSpaceIds: keyData.allowed_space_ids,
         allowedActions: keyData.allowed_actions,
         channel,
+        ...(keyData.crm_enabled !== undefined ? { crmEnabled: keyData.crm_enabled } : {}),
+        ...(keyData.issued_via !== undefined ? { issuedVia: keyData.issued_via } : {}),
     };
 }
 //# sourceMappingURL=authorize.js.map

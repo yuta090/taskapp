@@ -170,7 +170,8 @@ select test.check('setup_k_space2',   test.mkkey(:'K_SPACE2',  :'wr',  'space', 
 select test.check('setup_k_allowed2', test.mkkey(:'K_ALLOWED2', :'wr', 'user', null, '{read,write}', false, '{b1000000-0000-0000-0000-000000000002}'), 'rows:1');
 select test.check('setup_k_oauth',    test.mkkey(:'K_OAUTH',   :'wr',  'user', null, '{read,write}', false), 'rows:1');
 select test.check('setup_k_oauth_on', test.mkkey(:'K_OAUTH_ON', :'wr', 'user', null, '{read,write}', true), 'rows:1');
-select test.check('setup_oauth_mark', test.pg(format('update public.api_keys set issued_via = ''oauth'' where id in (%L::uuid, %L::uuid)', :'K_OAUTH', :'K_OAUTH_ON')), 'rows:2');
+-- PR10b: OAuth の鍵が印を持つときは space の範囲が必須（検査 api_keys_oauth_crm_spaces）。同じ 1 文で S1 に絞る
+select test.check('setup_oauth_mark', test.pg(format('update public.api_keys set issued_via = ''oauth'', allowed_space_ids = case when id = %L::uuid then array[%L::uuid] else allowed_space_ids end where id in (%L::uuid, %L::uuid)', :'K_OAUTH_ON', :'S1', :'K_OAUTH', :'K_OAUTH_ON')), 'rows:2');
 
 -- -----------------------------------------------------------------------------
 -- 2) crm_authorize が通るとき
