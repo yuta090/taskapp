@@ -11,7 +11,8 @@
 --   2) 書き込み回数の上限（crm_consume_write_quota）
 --   3) _actor_can_manage_crm（app_can_manage_crm と同じ判定を p_actor で）
 --   4) 削除の予告（crm_dry_run_delete）: 判定・対象の有無・引数
---   5) 削除の実行（crm_confirm_delete）: 確認トークン・判定のやり直し・外部キー・経路と本人が残る
+--   5) 削除の実行（crm_confirm_delete）: 確認トークン・space と種類の一致・判定のやり直し・外部キー・経路と本人が残る
+--      ＋ 独自の項目の足し合わせ（crm_merge_custom_fields）・担当者にできる人（crm_owner_eligible）・SF の Id の 15/18 文字（取り込み）
 --   6) service role の書き込みに経路（cli / mcp）と本人が残る（TS の直接書き込みの前提）
 --   7) 実行権・表の権限・mcp_authorize が変わらない
 -- =============================================================================
@@ -155,18 +156,25 @@ create or replace function test.dry_token(p_key text, p_actor text, p_space text
     p_key, p_actor, p_space, p_obj, p_id))
 $$;
 
--- 削除の実行。返り値は 'ok:<件数>' か error 名（SQLSTATE のときは error:<SQLSTATE>）
-create or replace function test.conf(p_key text, p_actor text, p_tok text, p_headers text default null) returns text language sql as $$
+-- 削除の実行。返り値は 'ok:<件数>' か error 名（SQLSTATE のときは error:<SQLSTATE>）。space は S1 を渡す
+create or replace function test.conf(p_key text, p_actor text, p_tok text, p_obj text, p_headers text default null) returns text language sql as $$
   select test.as('service_role', null, format(
-    'select coalesce(r->>''error'', ''ok:'' || (r->>''deleted_count'')) from (select public.crm_confirm_delete(%L::uuid, %L::uuid, %L) as r) q',
-    p_key, p_actor, p_tok), 'aal1', p_headers)
+    'select coalesce(r->>''error'', ''ok:'' || (r->>''deleted_count'')) from (select public.crm_confirm_delete(%L::uuid, %L::uuid, %L, %L::uuid, %L) as r) q',
+    p_key, p_actor, p_tok, 'b1000000-0000-0000-0000-000000000001', p_obj), 'aal1', p_headers)
 $$;
 
 -- 削除の実行（消す行の id を指す版）。返り値は conf と同じ
-create or replace function test.conf_exp(p_key text, p_actor text, p_tok text, p_expect text) returns text language sql as $$
+create or replace function test.conf_exp(p_key text, p_actor text, p_tok text, p_obj text, p_expect text) returns text language sql as $$
   select test.as('service_role', null, format(
-    'select coalesce(r->>''error'', ''ok:'' || (r->>''deleted_count'')) from (select public.crm_confirm_delete(%L::uuid, %L::uuid, %L, %L::uuid) as r) q',
-    p_key, p_actor, p_tok, p_expect))
+    'select coalesce(r->>''error'', ''ok:'' || (r->>''deleted_count'')) from (select public.crm_confirm_delete(%L::uuid, %L::uuid, %L, %L::uuid, %L, %L::uuid) as r) q',
+    p_key, p_actor, p_tok, 'b1000000-0000-0000-0000-000000000001', p_obj, p_expect))
+$$;
+
+-- 削除の実行（space と種類を自由に渡す版）
+create or replace function test.conf_sp(p_key text, p_actor text, p_tok text, p_space text, p_obj text) returns text language sql as $$
+  select test.as('service_role', null, format(
+    'select coalesce(r->>''error'', ''ok:'' || (r->>''deleted_count'')) from (select public.crm_confirm_delete(%L::uuid, %L::uuid, %L, %L::uuid, %L) as r) q',
+    p_key, p_actor, p_tok, p_space, p_obj))
 $$;
 
 create or replace function test.manage(p_actor text, p_space text, p_org text) returns text language sql as $$
@@ -306,11 +314,11 @@ select test.check('dry_label', test.as('service_role', null, format(
 -- -----------------------------------------------------------------------------
 -- (a) 取引先 A2: 予告 → 実行（見出しつき）
 select test.dry_token(:'K_SADM', :'sadm', :'S1', 'Account', :'A2') as tok_a2 \gset
-select test.check('cf_wrong_key_invalid', test.conf(:'K_OWN', :'own', :'tok_a2'), 'invalid_token');
-select test.check('cf_garbage_invalid',   test.conf(:'K_SADM', :'sadm', 'not-a-token'), 'invalid_token');
-select test.check('cf_account_deleted', test.conf(:'K_SADM', :'sadm', :'tok_a2', test.hdr(:'sadm', :'K_SADM', 'cli')), 'ok:1');
+select test.check('cf_wrong_key_invalid', test.conf(:'K_OWN', :'own', :'tok_a2', 'Account'), 'invalid_token');
+select test.check('cf_garbage_invalid',   test.conf(:'K_SADM', :'sadm', 'not-a-token', 'Account'), 'invalid_token');
+select test.check('cf_account_deleted', test.conf(:'K_SADM', :'sadm', :'tok_a2', 'Account', test.hdr(:'sadm', :'K_SADM', 'cli')), 'ok:1');
 select test.check('cf_account_gone', test.pg(format('select count(*)::text from public.crm_accounts where id = %L::uuid', :'A2')), '0');
-select test.check('cf_token_reuse_invalid', test.conf(:'K_SADM', :'sadm', :'tok_a2'), 'invalid_token');
+select test.check('cf_token_reuse_invalid', test.conf(:'K_SADM', :'sadm', :'tok_a2', 'Account'), 'invalid_token');
 select test.check('cf_change_log_channel_actor', (
   select c.op || '/' || c.channel || '/' || c.actor_kind || '/' || c.actor_user_id::text || '/' || c.api_key_id::text
     from test.last('crm_accounts', :'A2') c),
@@ -318,20 +326,20 @@ select test.check('cf_change_log_channel_actor', (
 
 -- (b) 責任者 C1: 編集のチェックだけの人が消せる。経路は mcp
 select test.dry_token(:'K_SED', :'sed', :'S1', 'Contact', :'C1') as tok_c1 \gset
-select test.check('cf_contact_deleted', test.conf(:'K_SED', :'sed', :'tok_c1', test.hdr(:'sed', :'K_SED', 'mcp')), 'ok:1');
+select test.check('cf_contact_deleted', test.conf(:'K_SED', :'sed', :'tok_c1', 'Contact', test.hdr(:'sed', :'K_SED', 'mcp')), 'ok:1');
 select test.check('cf_contact_change_log', (
   select c.op || '/' || c.channel || '/' || c.actor_user_id::text from test.last('crm_contacts', :'C1') c), 'D/mcp/' || :'sed');
 
 -- (c) 活動 T1（Task）
 select test.dry_token(:'K_SED', :'sed', :'S1', 'Task', :'T1') as tok_t1 \gset
-select test.check('cf_task_deleted', test.conf(:'K_SED', :'sed', :'tok_t1'), 'ok:1');
+select test.check('cf_task_deleted', test.conf(:'K_SED', :'sed', :'tok_t1', 'Task'), 'ok:1');
 select test.check('cf_task_other_remains', test.pg(format('select count(*)::text from public.crm_activities where id = %L::uuid', :'T2')), '1');
 
 -- (d) 期限切れ
 select test.dry_token(:'K_SED', :'sed', :'S1', 'Contact', :'C3') as tok_c3 \gset
 select test.check('cf_expire_setup', test.pg(format(
   'update public.mcp_confirm_tokens set expires_at = now() - interval ''1 second'' where key_id = %L::uuid and resource_ids = array[%L::uuid]', :'K_SED', :'C3')), 'rows:1');
-select test.check('cf_expired_invalid', test.conf(:'K_SED', :'sed', :'tok_c3'), 'invalid_token');
+select test.check('cf_expired_invalid', test.conf(:'K_SED', :'sed', :'tok_c3', 'Contact'), 'invalid_token');
 select test.check('cf_expired_remains', test.pg(format('select count(*)::text from public.crm_contacts where id = %L::uuid', :'C3')), '1');
 
 -- (e) タスク用の確認は CRM のトークンを消せない・CRM の確認はタスク用のトークンを受けない
@@ -342,11 +350,11 @@ select test.check('cf_task_confirm_crm_remains', test.pg(format('select count(*)
 select test.check('cf_task_token_setup', test.pg(format(
   'insert into public.mcp_confirm_tokens (key_id, space_id, action, resource_type, resource_ids, affected_count, token_hash) values (%L::uuid, %L::uuid, ''delete'', ''crm_contact'', array[%L::uuid], 1, encode(digest(''task-token'', ''sha256''), ''hex''))',
   :'K_SED', :'S1', :'C2')), 'rows:1');
-select test.check('cf_task_token_invalid', test.conf(:'K_SED', :'sed', 'task-token'), 'invalid_token');
+select test.check('cf_task_token_invalid', test.conf(:'K_SED', :'sed', 'task-token', 'Contact'), 'invalid_token');
 
 -- (e2) 指した id が予告した行と違えば消さない。トークンも使わない（取り違えの防止）
 select test.dry_token(:'K_SED', :'sed', :'S1', 'Contact', :'C2') as tok_c2b \gset
-select test.check('cf_expect_mismatch', test.conf_exp(:'K_SED', :'sed', :'tok_c2b', :'C3'), 'target_mismatch');
+select test.check('cf_expect_mismatch', test.conf_exp(:'K_SED', :'sed', :'tok_c2b', 'Contact', :'C3'), 'target_mismatch');
 select test.check('cf_expect_mismatch_remains', test.pg(format('select count(*)::text from public.crm_contacts where id = %L::uuid', :'C2')), '1');
 select test.check('cf_expect_mismatch_token_unused', test.pg(format(
   'select count(*)::text from public.mcp_confirm_tokens where token_hash = encode(digest(%L, ''sha256''), ''hex'') and used_at is null', :'tok_c2b')), '1');
@@ -354,30 +362,132 @@ select test.check('cf_expect_mismatch_token_unused', test.pg(format(
 -- (f) 予告から実行までの間に権限が外れたら消せない
 select test.dry_token(:'K_SED', :'sed', :'S1', 'Contact', :'C4') as tok_c4 \gset
 select test.check('cf_revoke_setup', test.pg(format('delete from public.crm_space_access where user_id = %L::uuid and space_id = %L::uuid', :'sed', :'S1')), 'rows:1');
-select test.check('cf_revoked_forbidden', test.conf(:'K_SED', :'sed', :'tok_c4'), 'forbidden');
+select test.check('cf_revoked_forbidden', test.conf(:'K_SED', :'sed', :'tok_c4', 'Contact'), 'forbidden');
 select test.check('cf_revoked_remains', test.pg(format('select count(*)::text from public.crm_contacts where id = %L::uuid', :'C4')), '1');
 select test.check('cf_revoke_restore', test.pg(format('insert into public.crm_space_access (space_id, org_id, user_id, can_write) values (%L,%L,%L,true)', :'S1', :'O1', :'sed')), 'rows:1');
-select test.check('cf_restored_ok', test.conf_exp(:'K_SED', :'sed', :'tok_c4', :'C4'), 'ok:1');
+select test.check('cf_restored_ok', test.conf_exp(:'K_SED', :'sed', :'tok_c4', 'Contact', :'C4'), 'ok:1');
 
 -- (g) 取引先・商談・リードは、予告のあとに space の admin を外されたら消せない（manage が外れる）
 select test.dry_token(:'K_SADM', :'sadm', :'S1', 'Opportunity', :'P2') as tok_p2 \gset
 select test.check('cf_demote_setup', test.pg(format('update public.space_memberships set role = ''editor'' where space_id = %L::uuid and user_id = %L::uuid', :'S1', :'sadm')), 'rows:1');
-select test.check('cf_demoted_manage_required', test.conf(:'K_SADM', :'sadm', :'tok_p2'), 'manage_required');
+select test.check('cf_demoted_manage_required', test.conf(:'K_SADM', :'sadm', :'tok_p2', 'Opportunity'), 'manage_required');
 select test.check('cf_demoted_remains', test.pg(format('select count(*)::text from public.crm_opportunities where id = %L::uuid', :'P2')), '1');
 select test.check('cf_demote_restore', test.pg(format('update public.space_memberships set role = ''admin'' where space_id = %L::uuid and user_id = %L::uuid', :'S1', :'sadm')), 'rows:1');
-select test.check('cf_promoted_ok', test.conf(:'K_SADM', :'sadm', :'tok_p2'), 'ok:1');
+select test.check('cf_promoted_ok', test.conf(:'K_SADM', :'sadm', :'tok_p2', 'Opportunity'), 'ok:1');
 
 -- (h) 商談を持つ取引先は外部キーで消せない（23503・トークンは使い切らない）
 select test.dry_token(:'K_SADM', :'sadm', :'S1', 'Account', :'A1') as tok_a1 \gset
-select test.check('cf_fk_blocked', test.conf(:'K_SADM', :'sadm', :'tok_a1'), 'error:23503');
+select test.check('cf_fk_blocked', test.conf(:'K_SADM', :'sadm', :'tok_a1', 'Account'), 'error:23503');
 select test.check('cf_fk_account_remains', test.pg(format('select count(*)::text from public.crm_accounts where id = %L::uuid', :'A1')), '1');
 select test.check('cf_fk_token_unused', test.pg(format(
   'select count(*)::text from public.mcp_confirm_tokens where key_id = %L::uuid and resource_ids = array[%L::uuid] and used_at is null', :'K_SADM', :'A1')), '1');
 
 -- (i) リード L1
 select test.dry_token(:'K_SADM', :'sadm', :'S1', 'Lead', :'L1') as tok_l1 \gset
-select test.check('cf_lead_deleted', test.conf(:'K_SADM', :'sadm', :'tok_l1'), 'ok:1');
+select test.check('cf_lead_deleted', test.conf(:'K_SADM', :'sadm', :'tok_l1', 'Lead'), 'ok:1');
 select test.check('cf_lead_other_remains', test.pg(format('select count(*)::text from public.crm_leads where id = %L::uuid', :'L2')), '1');
+
+-- (j) 確認は、予告した space と種類を一緒に言わなければ消さない（範囲の外の space で確定できない）。トークンも使わない
+select test.dry_token(:'K_SED', :'sed', :'S1', 'Contact', :'C2') as tok_c2c \gset
+select test.check('cf_space_mismatch', test.conf_sp(:'K_SED', :'sed', :'tok_c2c', :'S2', 'Contact'), 'target_mismatch');
+select test.check('cf_object_mismatch', test.conf_sp(:'K_SED', :'sed', :'tok_c2c', :'S1', 'Account'), 'target_mismatch');
+select test.check('cf_object_task_mismatch', test.conf_sp(:'K_SED', :'sed', :'tok_c2c', :'S1', 'Task'), 'target_mismatch');
+select test.check('cf_unknown_space_mismatch', test.conf_sp(:'K_SED', :'sed', :'tok_c2c', 'b1000000-0000-0000-0000-0000000000ff', 'Contact'), 'target_mismatch');
+select test.check('cf_mismatch_remains', test.pg(format('select count(*)::text from public.crm_contacts where id = %L::uuid', :'C2')), '1');
+select test.check('cf_mismatch_token_unused', test.pg(format(
+  'select count(*)::text from public.mcp_confirm_tokens where token_hash = encode(digest(%L, ''sha256''), ''hex'') and used_at is null', :'tok_c2c')), '1');
+select test.check('cf_space_null_invalid_arg', test.as('service_role', null, format(
+  'select public.crm_confirm_delete(%L::uuid, %L::uuid, %L, null, ''Contact'')::text', :'K_SED', :'sed', :'tok_c2c')), 'error:22023');
+select test.check('cf_object_null_invalid_arg', test.as('service_role', null, format(
+  'select public.crm_confirm_delete(%L::uuid, %L::uuid, %L, %L::uuid, null)::text', :'K_SED', :'sed', :'tok_c2c', :'S1')), 'error:22023');
+select test.check('cf_matching_space_object_ok', test.conf_sp(:'K_SED', :'sed', :'tok_c2c', :'S1', 'Contact'), 'ok:1');
+
+-- (k) 独自の項目の足し合わせ（crm_merge_custom_fields）: DB の中で 1 回の更新。読んでから書く隙間が無い
+select test.check('mf_setup', test.pg(format(
+  'update public.crm_accounts set custom_fields = %L::jsonb where id = %L::uuid', '{"a":1,"b":2}', :'A6')), 'rows:1');
+select test.check('mf_set_and_remove', test.as('service_role', null, format(
+  'select (public.crm_merge_custom_fields(%L::uuid, ''Account'', %L::uuid, %L::jsonb, array[''b''])->''custom_fields'')::text', :'S1', :'A6', '{"c":3}')), '{"a": 1, "c": 3}');
+select test.check('mf_second_keeps_first', test.as('service_role', null, format(
+  'select (public.crm_merge_custom_fields(%L::uuid, ''Account'', %L::uuid, %L::jsonb, array[]::text[])->''custom_fields'')::text', :'S1', :'A6', '{"d":4}')), '{"a": 1, "c": 3, "d": 4}');
+select test.check('mf_overwrite', test.as('service_role', null, format(
+  'select (public.crm_merge_custom_fields(%L::uuid, ''Account'', %L::uuid, %L::jsonb, null)->''custom_fields'')::text', :'S1', :'A6', '{"a":9}')), '{"a": 9, "c": 3, "d": 4}');
+select test.check('mf_remove_only', test.as('service_role', null, format(
+  'select (public.crm_merge_custom_fields(%L::uuid, ''Account'', %L::uuid, null, array[''a'',''zz''])->''custom_fields'')::text', :'S1', :'A6')), '{"c": 3, "d": 4}');
+select test.check('mf_returns_row', test.as('service_role', null, format(
+  'select public.crm_merge_custom_fields(%L::uuid, ''Account'', %L::uuid, %L::jsonb, null)->>''name''', :'S1', :'A6', '{"e":5}')), 'もう 1 社');
+select test.check('mf_other_space_null', test.as('service_role', null, format(
+  'select public.crm_merge_custom_fields(%L::uuid, ''Account'', %L::uuid, %L::jsonb, null)::text', :'S2', :'A6', '{"x":1}')), 'NULL');
+select test.check('mf_other_space_unchanged', test.pg(format('select custom_fields::text from public.crm_accounts where id = %L::uuid', :'A6')), '{"c": 3, "d": 4, "e": 5}');
+select test.check('mf_wrong_object_null', test.as('service_role', null, format(
+  'select public.crm_merge_custom_fields(%L::uuid, ''Contact'', %L::uuid, %L::jsonb, null)::text', :'S1', :'A6', '{"x":1}')), 'NULL');
+select test.check('mf_unsupported_object', test.as('service_role', null, format(
+  'select public.crm_merge_custom_fields(%L::uuid, ''Event'', %L::uuid, %L::jsonb, null)::text', :'S1', :'A6', '{"x":1}')), 'error:22023');
+select test.check('mf_task_ok', test.as('service_role', null, format(
+  'select (public.crm_merge_custom_fields(%L::uuid, ''Task'', %L::uuid, %L::jsonb, null)->''custom_fields'')::text', :'S1', :'T2', '{"t":1}')), '{"t": 1}');
+select test.check('mf_task_wrong_object_null', test.as('service_role', null, format(
+  'select public.crm_merge_custom_fields(%L::uuid, ''Task'', %L::uuid, %L::jsonb, null)::text', :'S1', :'A6', '{"x":1}')), 'NULL');
+select test.check('mf_headers_update_ok', test.as('service_role', null, format(
+  'select (public.crm_merge_custom_fields(%L::uuid, ''Account'', %L::uuid, %L::jsonb, null)->''custom_fields'')::text', :'S1', :'A6', '{"f":6}'), 'aal1', test.hdr(:'sadm', :'K_SADM', 'cli')), '{"c": 3, "d": 4, "e": 5, "f": 6}');
+select test.check('mf_change_log_channel_actor', (
+  select c.op || '/' || c.channel || '/' || c.actor_user_id::text from test.last('crm_accounts', :'A6') c), 'U/cli/' || :'sadm');
+select test.check('mf_updated_by', test.pg(format('select updated_by::text from public.crm_accounts where id = %L::uuid', :'A6')), :'sadm');
+-- 取引開始済みのリードには書かない
+select test.check('mf_lead_convert_setup', test.as('service_role', null, format(
+  'select (public.rpc_crm_lead_convert_as(%L::uuid, %L::uuid, null, null, false, null, null)->>''account_created'')', :'sadm', :'L2')), 'true');
+select test.check('mf_converted_lead_null', test.as('service_role', null, format(
+  'select public.crm_merge_custom_fields(%L::uuid, ''Lead'', %L::uuid, %L::jsonb, null)::text', :'S1', :'L2', '{"x":1}')), 'NULL');
+select test.check('mf_not_callable_by_authenticated', test.as('authenticated', :'sadm', format(
+  'select public.crm_merge_custom_fields(%L::uuid, ''Account'', %L::uuid, %L::jsonb, null)::text', :'S1', :'A6', '{"x":1}')), 'error:42501');
+
+-- (l) 担当者にできる人（crm_owner_eligible）: その space の営業データを使う設定があり、今も社内
+select test.check('ow_editor_ok',  test.as('service_role', null, format('select public.crm_owner_eligible(%L::uuid, %L::uuid)::text', :'S1', :'sed')), 'true');
+select test.check('ow_viewer_ok',  test.as('service_role', null, format('select public.crm_owner_eligible(%L::uuid, %L::uuid)::text', :'S1', :'wr')), 'true');
+select test.check('ow_readonly_check_ok', test.as('service_role', null, format('select public.crm_owner_eligible(%L::uuid, %L::uuid)::text', :'S1', :'ro')), 'true');
+select test.check('ow_no_check_ng', test.as('service_role', null, format('select public.crm_owner_eligible(%L::uuid, %L::uuid)::text', :'S1', :'mem')), 'false');
+select test.check('ow_client_no_check_ng', test.as('service_role', null, format('select public.crm_owner_eligible(%L::uuid, %L::uuid)::text', :'S1', :'cl')), 'false');
+select test.check('ow_null_user', test.as('service_role', null, format('select public.crm_owner_eligible(%L::uuid, null)::text', :'S1')), 'false');
+select test.check('ow_unknown_space', test.as('service_role', null, format('select public.crm_owner_eligible(%L::uuid, %L::uuid)::text', 'b1000000-0000-0000-0000-0000000000ff', :'sed')), 'false');
+-- チェックの行が残っていても、いま社内でなければ（space の役割が vendor になっていれば）担当者にできない
+--   （不変条件に反する食い違いなので、トリガーを止めて作る。PR1 の rc3 と同じ）
+set session_replication_role = replica;
+update public.space_memberships set role = 'vendor' where space_id = :'S1' and user_id = :'wr';
+set session_replication_role = origin;
+select test.check('ow_stale_row_still_there', test.pg(format('select count(*)::text from public.crm_space_access where space_id = %L::uuid and user_id = %L::uuid', :'S1', :'wr')), '1');
+select test.check('ow_vendor_role_ng', test.as('service_role', null, format('select public.crm_owner_eligible(%L::uuid, %L::uuid)::text', :'S1', :'wr')), 'false');
+set session_replication_role = replica;
+update public.space_memberships set role = 'viewer' where space_id = :'S1' and user_id = :'wr';
+set session_replication_role = origin;
+select test.check('ow_viewer_again_ok', test.as('service_role', null, format('select public.crm_owner_eligible(%L::uuid, %L::uuid)::text', :'S1', :'wr')), 'true');
+select test.check('ow_not_callable_by_authenticated', test.as('authenticated', :'sadm', format('select public.crm_owner_eligible(%L::uuid, %L::uuid)::text', :'S1', :'sed')), 'error:42501');
+
+-- (m) SF の Id は 15 文字と 18 文字が同じ行を指す（同じ space の中だけ。取り込みと書く道具で同じ）
+select test.check('sf_import_15_inserts', test.as('authenticated', :'sadm', format(
+  'select (r->>''inserted'') || ''/'' || (r->>''updated'') || ''/'' || (r->>''committed'') from (select public.rpc_crm_import(%L::uuid, ''Account'', %L::jsonb, null, true) as r) q',
+  :'S1', '[{"name":"15文字で取り込む","sf_id":"001A000000AbCdE"}]')), '1/0/true');
+select test.check('sf_import_18_matches_15', test.as('authenticated', :'sadm', format(
+  'select (r->>''inserted'') || ''/'' || (r->>''updated'') || ''/'' || (r->>''committed'') from (select public.rpc_crm_import(%L::uuid, ''Account'', %L::jsonb, null, true) as r) q',
+  :'S1', '[{"name":"18文字で取り込み直す","sf_id":"001A000000AbCdEAAA"}]')), '0/1/true');
+select test.check('sf_import_not_duplicated', test.pg(format(
+  'select count(*)::text from public.crm_accounts where space_id = %L::uuid and left(sf_id, 15) = ''001A000000AbCdE''', :'S1')), '1');
+select test.check('sf_import_row_updated', test.pg(format(
+  'select name from public.crm_accounts where space_id = %L::uuid and left(sf_id, 15) = ''001A000000AbCdE''', :'S1')), '18文字で取り込み直す');
+select test.check('sf_import_18_then_15', test.as('authenticated', :'sadm', format(
+  'select (r->>''inserted'') || ''/'' || (r->>''updated'') from (select public.rpc_crm_import(%L::uuid, ''Account'', %L::jsonb, null, true) as r) q',
+  :'S1', '[{"name":"18で入れる","sf_id":"001A000000XyZwVAAA"},{"name":"15で直す","sf_id":"001A000000XyZwV"}]')), '1/1');
+select test.check('sf_import_18_then_15_one_row', test.pg(format(
+  'select count(*)::text from public.crm_accounts where space_id = %L::uuid and left(sf_id, 15) = ''001A000000XyZwV''', :'S1')), '1');
+-- 15 / 18 文字でない値は、これまでどおり完全一致だけ（前方一致で混ざらない）
+select test.check('sf_import_other_length_exact', test.as('authenticated', :'sadm', format(
+  'select (r->>''inserted'') || ''/'' || (r->>''updated'') from (select public.rpc_crm_import(%L::uuid, ''Account'', %L::jsonb, null, true) as r) q',
+  :'S1', '[{"name":"短い Id","sf_id":"ABC"},{"name":"長い Id","sf_id":"ABCDEF"},{"name":"短い Id を直す","sf_id":"ABC"}]')), '2/1');
+-- 参照（account_ref）も 15 / 18 文字どちらでも引ける
+select test.check('sf_import_ref_18_to_15', test.as('authenticated', :'sadm', format(
+  'select (r->>''inserted'') || ''/'' || (r->>''committed'') from (select public.rpc_crm_import(%L::uuid, ''Contact'', %L::jsonb, null, true) as r) q',
+  :'S1', '[{"last_name":"参照","account_ref":"001A000000AbCdEAAA"}]')), '1/true');
+select test.check('sf_import_ref_resolved', test.pg(format(
+  'select (c.account_id = a.id)::text from public.crm_contacts c, public.crm_accounts a where c.space_id = %L::uuid and c.last_name = ''参照'' and left(a.sf_id, 15) = ''001A000000AbCdE''', :'S1')), 'true');
+select test.check('sf_expr_indexes', test.pg(
+  'select count(*)::text from pg_indexes where schemaname = ''public'' and indexname like ''%\_space\_sf\_id15\_idx'''), '5');
 
 -- -----------------------------------------------------------------------------
 -- 6) service role の書き込みに経路と本人が残る（TS が PostgREST で直接書くときの前提）
@@ -419,10 +529,19 @@ select test.check('pv_dry_service_role',    test.fn_priv('service_role',   'publ
 select test.check('pv_dry_authenticated',   test.fn_priv('authenticated',  'public.crm_dry_run_delete(uuid,uuid,uuid,text,uuid)'), 'false');
 select test.check('pv_dry_anon',            test.fn_priv('anon',           'public.crm_dry_run_delete(uuid,uuid,uuid,text,uuid)'), 'false');
 select test.check('pv_dry_public',          test.fn_public('public.crm_dry_run_delete(uuid,uuid,uuid,text,uuid)'), 'false');
-select test.check('pv_confirm_service_role',  test.fn_priv('service_role',  'public.crm_confirm_delete(uuid,uuid,text,uuid)'), 'true');
-select test.check('pv_confirm_authenticated', test.fn_priv('authenticated', 'public.crm_confirm_delete(uuid,uuid,text,uuid)'), 'false');
-select test.check('pv_confirm_anon',          test.fn_priv('anon',          'public.crm_confirm_delete(uuid,uuid,text,uuid)'), 'false');
-select test.check('pv_confirm_public',        test.fn_public('public.crm_confirm_delete(uuid,uuid,text,uuid)'), 'false');
+select test.check('pv_confirm_service_role',  test.fn_priv('service_role',  'public.crm_confirm_delete(uuid,uuid,text,uuid,text,uuid)'), 'true');
+select test.check('pv_confirm_authenticated', test.fn_priv('authenticated', 'public.crm_confirm_delete(uuid,uuid,text,uuid,text,uuid)'), 'false');
+select test.check('pv_confirm_anon',          test.fn_priv('anon',          'public.crm_confirm_delete(uuid,uuid,text,uuid,text,uuid)'), 'false');
+select test.check('pv_confirm_public',        test.fn_public('public.crm_confirm_delete(uuid,uuid,text,uuid,text,uuid)'), 'false');
+select test.check('pv_merge_service_role',  test.fn_priv('service_role',  'public.crm_merge_custom_fields(uuid,text,uuid,jsonb,text[])'), 'true');
+select test.check('pv_merge_authenticated', test.fn_priv('authenticated', 'public.crm_merge_custom_fields(uuid,text,uuid,jsonb,text[])'), 'false');
+select test.check('pv_merge_anon',          test.fn_priv('anon',          'public.crm_merge_custom_fields(uuid,text,uuid,jsonb,text[])'), 'false');
+select test.check('pv_merge_public',        test.fn_public('public.crm_merge_custom_fields(uuid,text,uuid,jsonb,text[])'), 'false');
+select test.check('pv_owner_service_role',  test.fn_priv('service_role',  'public.crm_owner_eligible(uuid,uuid)'), 'true');
+select test.check('pv_owner_authenticated', test.fn_priv('authenticated', 'public.crm_owner_eligible(uuid,uuid)'), 'false');
+select test.check('pv_owner_anon',          test.fn_priv('anon',          'public.crm_owner_eligible(uuid,uuid)'), 'false');
+select test.check('pv_owner_public',        test.fn_public('public.crm_owner_eligible(uuid,uuid)'), 'false');
+select test.check('pv_confirm_old_signature_gone', test.fn_priv('service_role', 'public.crm_confirm_delete(uuid,uuid,text,uuid)'), 'missing');
 select test.check('pv_manage_service_role',  test.fn_priv('service_role',  'public._actor_can_manage_crm(uuid,uuid,uuid)'), 'false');
 select test.check('pv_manage_authenticated', test.fn_priv('authenticated', 'public._actor_can_manage_crm(uuid,uuid,uuid)'), 'false');
 select test.check('pv_manage_public',        test.fn_public('public._actor_can_manage_crm(uuid,uuid,uuid)'), 'false');
@@ -431,7 +550,7 @@ select test.check('pv_shape_quota', coalesce((select p.prosecdef::text || ':' ||
 select test.check('pv_shape_dry', coalesce((select p.prosecdef::text || ':' || coalesce(p.proconfig::text, '')
   from pg_proc p where p.oid = to_regprocedure('public.crm_dry_run_delete(uuid,uuid,uuid,text,uuid)')), 'missing'), 'true:{"search_path=public, extensions"}');
 select test.check('pv_shape_confirm', coalesce((select p.prosecdef::text || ':' || coalesce(p.proconfig::text, '')
-  from pg_proc p where p.oid = to_regprocedure('public.crm_confirm_delete(uuid,uuid,text,uuid)')), 'missing'), 'true:{"search_path=public, extensions"}');
+  from pg_proc p where p.oid = to_regprocedure('public.crm_confirm_delete(uuid,uuid,text,uuid,text,uuid)')), 'missing'), 'true:{"search_path=public, extensions"}');
 -- 回数の表は関数だけが触る
 select test.check('pv_hits_rls_on', coalesce((select c.relrowsecurity::text from pg_class c where c.oid = to_regclass('public.mcp_crm_write_hits')), 'missing'), 'true');
 select test.check('pv_hits_authenticated_denied', test.as('authenticated', :'wr', 'select count(*)::text from public.mcp_crm_write_hits'), 'error:42501');

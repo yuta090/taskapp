@@ -43,7 +43,7 @@ function businessError(code: string | undefined): ToolUserError {
       )
     case 'target_mismatch':
       return new ToolUserError(
-        '確認用のトークンは、別のレコードの下見のものです。何も消していません。消したいレコードの下見（dryRun=true）で出たトークンを使ってください',
+        '確認用のトークンは、別のレコード（または別のプロジェクト・種類）の下見のものです。何も消していません。消したいレコードの下見（dryRun=true）で出たトークンを使ってください',
         409
       )
     case 'invalid_token':
@@ -90,6 +90,9 @@ export async function dryRunCrmDelete(params: {
 export async function confirmCrmDelete(params: {
   ctx: Pick<AuthContext, 'keyId' | 'userId'>
   confirmToken: string
+  /** 消すつもりの space と種類。下見したものと違えば、消さずに断る（範囲の外の space で確定させない） */
+  spaceId: string
+  object: CrmObjectName
   /** 消すつもりの行の id。下見した行と違えば、消さずに断る（トークンの取り違えの防止） */
   id: string
 }): Promise<CrmConfirmDeleteResult> {
@@ -100,6 +103,8 @@ export async function confirmCrmDelete(params: {
     p_key_id: params.ctx.keyId,
     p_actor: params.ctx.userId,
     p_confirm_token: params.confirmToken,
+    p_space: params.spaceId,
+    p_object: params.object,
     p_expect_id: params.id,
   })
   if (error) {

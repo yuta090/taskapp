@@ -313,18 +313,46 @@ function mapWriteError(error: { code?: string; message?: string }, context: stri
         400,
         { cause: error }
       )
-    case '22023':
-      return new ToolUserError(
-        'この値は設定できません。取引開始済みの状況へ変えるには crm_convert_lead を使ってください',
-        400,
-        { cause: error }
-      )
+    case '22023': {
+      const message = error.message ?? ''
+      if (message.includes('lead already converted')) {
+        return new ToolUserError('取引開始済みのリードには、ToDo を付けられません', 409, { cause: error })
+      }
+      if (message.includes('does not match is_converted')) {
+        return new ToolUserError(
+          'この値は設定できません。取引開始済みの状況へ変えるには crm_convert_lead を使ってください',
+          400,
+          { cause: error }
+        )
+      }
+      return hideDbError(error, context, '営業データの書き込みに失敗しました。しばらくしてからやり直してください')
+    }
     default:
       return hideDbError(error, context, '営業データの書き込みに失敗しました。しばらくしてからやり直してください')
   }
 }
 
 type DbResult = { data: unknown; error: { code?: string; message?: string } | null }
+
+/**
+ * SF の Id は、15 文字（大文字小文字を区別）と 18 文字（15 文字＋確認の 3 文字）が同じ行を指す。
+ * 先頭 15 文字で、同じ space の中だけ探す（15 文字で取り込んだ行を、18 文字の upsert で二重に作らない）。
+ * `_` は 1 文字に当たるので、18 文字ちょうどのものだけが like に当たる
+ */
+function sfIdFilter(sfId: string): string {
+  const head = sfId.slice(0, 15)
+  return `sf_id.eq.${head},sf_id.like.${head}___`
+}
+
+/** 同じ先頭 15 文字の行が複数あって 1 行に決められない（maybeSingle の PGRST116） */
+function ambiguousSfId(error: { code?: string; message?: string }): ToolUserError | null {
+  if (error.code !== 'PGRST116') return null
+  return new ToolUserError(
+    '同じ SfId__c（SF の Id の先頭 15 文字）のレコードがこのプロジェクトに複数あり、1 件に決められません。何も書いていません。uuid の Id で指定してください',
+    409,
+    { cause: error }
+  )
+}
 
 // ---------------------------------------------------------------------------
 // crm_upsert
@@ -356,9 +384,9 @@ async function resolveRef(spaceId: string, ref: CrmRefRequest): Promise<Record<s
 
   const find = async (table: string, value: string): Promise<string | null> => {
     let q = supabase.from(table).select('id').eq('space_id', spaceId)
-    q = UUID_RE.test(value) ? q.eq('id', value) : q.eq('sf_id', value)
+    q = UUID_RE.test(value) ? q.eq('id', value) : q.or(sfIdFilter(value))
     const { data, error } = (await q.maybeSingle()) as DbResult
-    if (error) throw hideDbError(error, 'crm_upsert (ref)', '参照先の確認に失敗しました。しばらくしてからやり直してください')
+    if (error) throw ambiguousSfId(error) ?? hideDbError(error, 'crm_upsert (ref)', '参照先の確認に失敗しました。しばらくしてからやり直してください')
     return (data as { id: string } | null)?.id ?? null
   }
   const notFound = (what: string) =>
@@ -366,15 +394,11 @@ async function resolveRef(spaceId: string, ref: CrmRefRequest): Promise<Record<s
 
   if (ref.target === 'owner') {
     if (ref.value === null) return { [ref.column as string]: null }
-    const { data, error } = (await supabase
-      .from('crm_space_access')
-      .select('user_id')
-      .eq('space_id', spaceId)
-      .eq('user_id', ref.value)
-      .maybeSingle()) as DbResult
+    // 営業データの権限があり、今も社内の人だけ（相手先・外部の協力者にされた人は外す）。判定は DB に任せる
+    const { data, error } = await supabase.rpc('crm_owner_eligible', { p_space: spaceId, p_user: ref.value })
     if (error) throw hideDbError(error, 'crm_upsert (owner)', '担当者の確認に失敗しました。しばらくしてからやり直してください')
-    if (!data) {
-      throw new ToolUserError(`「${ref.sf}」の担当者は、このプロジェクトの営業データを使う設定がある人だけ指せます`, 400)
+    if (data !== true) {
+      throw new ToolUserError(`「${ref.sf}」の担当者は、このプロジェクトの営業データを使う設定がある社内の人だけ指せます`, 400)
     }
     return { [ref.column as string]: ref.value }
   }
@@ -436,17 +460,17 @@ export async function crmUpsert(input: z.infer<typeof crmUpsertSchema>): Promise
   const supabase = getSupabaseClient()
 
   // 1) 更新の相手を探す（同じ space の行だけ）
-  type ExistingRow = { id: string; custom_fields: Record<string, unknown> | null; is_converted?: boolean }
+  type ExistingRow = { id: string; is_converted?: boolean }
   let existing: ExistingRow | null = null
   if (plan.id || plan.sfIdKey) {
     let q = supabase
       .from(spec.table)
-      .select(isLead ? 'id, custom_fields, is_converted' : 'id, custom_fields')
+      .select(isLead ? 'id, is_converted' : 'id')
       .eq('space_id', input.spaceId)
     if (isTask) q = q.eq('sobject', 'Task')
-    q = plan.id ? q.eq('id', plan.id) : q.eq('sf_id', plan.sfIdKey as string)
+    q = plan.id ? q.eq('id', plan.id) : q.or(sfIdFilter(plan.sfIdKey as string))
     const { data, error } = (await q.maybeSingle()) as DbResult
-    if (error) throw hideDbError(error, 'crm_upsert (lookup)', '営業データの取得に失敗しました')
+    if (error) throw ambiguousSfId(error) ?? hideDbError(error, 'crm_upsert (lookup)', '営業データの取得に失敗しました')
     existing = (data as ExistingRow | null) ?? null
     if (!existing && plan.id) {
       throw new ToolUserError('Id のレコードが、このプロジェクトに見つかりません（新しく作るときは Id を付けないでください）', 404)
@@ -469,26 +493,41 @@ export async function crmUpsert(input: z.infer<typeof crmUpsertSchema>): Promise
   // 3) 書く
   if (existing) {
     const payload: Record<string, unknown> = { ...plan.columns, ...refColumns }
-    if (Object.keys(plan.customFields).length > 0) {
-      const merged: Record<string, unknown> = { ...(existing.custom_fields ?? {}) }
-      for (const [key, value] of Object.entries(plan.customFields)) {
-        if (value === null) delete merged[key]
-        else merged[key] = value
-      }
-      payload.custom_fields = merged
-    }
-    if (Object.keys(payload).length === 0) {
+    const customSet = Object.fromEntries(Object.entries(plan.customFields).filter(([, v]) => v !== null))
+    const customRemove = Object.entries(plan.customFields)
+      .filter(([, v]) => v === null)
+      .map(([key]) => key)
+    const hasCustom = Object.keys(plan.customFields).length > 0
+    if (Object.keys(payload).length === 0 && !hasCustom) {
       throw new ToolUserError('変える項目がありません。record に、Id のほかに書き換える項目を 1 つ以上入れてください', 400)
     }
+    const gone = () => new ToolUserError('レコードが見つかりません（直前に消された・取引開始済みになった可能性があります）', 404)
 
-    let q = supabase.from(spec.table).update(payload).eq('id', existing.id).eq('space_id', input.spaceId)
-    if (isTask) q = q.eq('sobject', 'Task')
-    if (isLead) q = q.eq('is_converted', false)
-    const { data, error } = (await q.select('*').maybeSingle()) as DbResult
-    if (error) throw mapWriteError(error, 'crm_upsert (update)')
-    if (!data) throw new ToolUserError('レコードが見つかりません（直前に消された・取引開始済みになった可能性があります）', 404)
-    const row = data as Record<string, unknown>
-    return { success: true, operation: 'updated', Id: String(row.id), record: toSfRecord(plan.object, row) }
+    let row: Record<string, unknown> | null = null
+    // 列の更新。独自の項目は今の値を読んで書き戻さず（同時の更新を消してしまう）、あとで DB が 1 回の更新で足し合わせる
+    if (Object.keys(payload).length > 0) {
+      let q = supabase.from(spec.table).update(payload).eq('id', existing.id).eq('space_id', input.spaceId)
+      if (isTask) q = q.eq('sobject', 'Task')
+      if (isLead) q = q.eq('is_converted', false)
+      const { data, error } = (await q.select('*').maybeSingle()) as DbResult
+      if (error) throw mapWriteError(error, 'crm_upsert (update)')
+      if (!data) throw gone()
+      row = data as Record<string, unknown>
+    }
+    if (hasCustom) {
+      const { data, error } = await supabase.rpc('crm_merge_custom_fields', {
+        p_space: input.spaceId,
+        p_object: plan.object,
+        p_id: existing.id,
+        p_set: customSet,
+        p_remove: customRemove,
+      })
+      if (error) throw mapWriteError(error, 'crm_upsert (custom_fields)')
+      if (!data) throw gone()
+      row = data as Record<string, unknown>
+    }
+    const result = row as Record<string, unknown>
+    return { success: true, operation: 'updated', Id: String(result.id), record: toSfRecord(plan.object, result) }
   }
 
   const { data: space, error: spaceError } = (await supabase
@@ -514,6 +553,8 @@ export async function crmUpsert(input: z.infer<typeof crmUpsertSchema>): Promise
   for (const [column, value] of Object.entries(refColumns)) {
     if (value !== null || column.startsWith('what_') || column.startsWith('who_')) insert[column] = value
   }
+  // 担当者を省略した（または null を渡した）ときは、作った人（鍵の持ち主）にする
+  if (insert.owner_id == null) insert.owner_id = ctx.userId
   if (plan.sfIdKey) insert.sf_id = plan.sfIdKey
   const custom = Object.fromEntries(Object.entries(plan.customFields).filter(([, v]) => v !== null))
   if (Object.keys(custom).length > 0) insert.custom_fields = custom
@@ -633,6 +674,8 @@ export async function crmDelete(input: z.infer<typeof crmDeleteSchema>): Promise
   const object = requireObjectName(input.object)
 
   if (input.dryRun) {
+    // 下見も書き込みの枠を使う（下見を数えないと、1 分の上限を迂回して token を量産できる）
+    await consumeCrmWriteQuota(ctx)
     const r = await dryRunCrmDelete({ ctx, spaceId: input.spaceId, object, id: input.id })
     return {
       success: true,
@@ -650,7 +693,7 @@ export async function crmDelete(input: z.infer<typeof crmDeleteSchema>): Promise
     throw new ToolUserError('削除を実行するには confirmToken が必要です。先に dryRun=true で下見をして、出たトークンを渡してください', 400)
   }
   await consumeCrmWriteQuota(ctx)
-  const r = await confirmCrmDelete({ ctx, confirmToken: input.confirmToken, id: input.id })
+  const r = await confirmCrmDelete({ ctx, confirmToken: input.confirmToken, spaceId: input.spaceId, object, id: input.id })
   return {
     success: true,
     dryRun: false,

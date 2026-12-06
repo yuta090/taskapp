@@ -19,7 +19,7 @@ function businessError(code) {
         case 'manage_required':
             return new ToolUserError('取引先・商談・リードを消せるのは、営業データを使える人を決められる人（プロジェクトの管理者・組織のオーナー）だけです', 403);
         case 'target_mismatch':
-            return new ToolUserError('確認用のトークンは、別のレコードの下見のものです。何も消していません。消したいレコードの下見（dryRun=true）で出たトークンを使ってください', 409);
+            return new ToolUserError('確認用のトークンは、別のレコード（または別のプロジェクト・種類）の下見のものです。何も消していません。消したいレコードの下見（dryRun=true）で出たトークンを使ってください', 409);
         case 'invalid_token':
             return new ToolUserError('確認用のトークンが無効か、期限切れ、またはすでに使われています。もう一度、下見（dryRun=true）からやり直してください', 409);
         default:
@@ -60,6 +60,8 @@ export async function confirmCrmDelete(params) {
         p_key_id: params.ctx.keyId,
         p_actor: params.ctx.userId,
         p_confirm_token: params.confirmToken,
+        p_space: params.spaceId,
+        p_object: params.object,
         p_expect_id: params.id,
     });
     if (error) {

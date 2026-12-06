@@ -16,6 +16,9 @@ const OPP = '0b7a2c1e-5d34-4a52-9f0e-3c6a1d8e4b22'
 const CONTACT = '0b7a2c1e-5d34-4a52-9f0e-3c6a1d8e4b23'
 const LEAD = '0b7a2c1e-5d34-4a52-9f0e-3c6a1d8e4b24'
 const SF18 = '001A000000AbCdEAAA'
+const SF15 = '001A000000AbCdE'
+/** SF の Id は先頭 15 文字で探す（15 文字のものも 18 文字のものも同じ行に当たる） */
+const sfOr = (id: string) => `sf_id.eq.${id.slice(0, 15)},sf_id.like.${id.slice(0, 15)}___`
 
 type Op = { method: string; args: unknown[] }
 type Result = { data: unknown; error: unknown }
@@ -174,6 +177,7 @@ describe('crm_upsert: 作る', () => {
       space_id: SPACE,
       org_id: ORG,
       created_by: USER,
+      owner_id: USER,
       name: '株式会社テスト',
       phone: '03-0000-0000',
     })
@@ -187,6 +191,19 @@ describe('crm_upsert: 作る', () => {
     const payload = opsOf(callsTo('crm_accounts')[0], 'insert')[0][0] as Record<string, unknown>
     expect(payload).not.toHaveProperty('phone')
     expect(payload).not.toHaveProperty('custom_fields')
+  })
+
+  it('OwnerId を省略すると、作った人（鍵の持ち主）を担当者にする', async () => {
+    script({})
+    await crmUpsert({ spaceId: SPACE, object: 'Contact', record: { LastName: '山田' } })
+    expect((opsOf(callsTo('crm_contacts')[0], 'insert')[0][0] as Record<string, unknown>).owner_id).toBe(USER)
+  })
+
+  it('OwnerId を null で渡して作っても、作った人を担当者にする（作るときの null は無視）', async () => {
+    script({})
+    await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Name: 'x', OwnerId: null } })
+    expect((opsOf(callsTo('crm_accounts')[0], 'insert')[0][0] as Record<string, unknown>).owner_id).toBe(USER)
+    expect(rpc).not.toHaveBeenCalled()
   })
 
   it('Task は sobject=Task で作る', async () => {
@@ -208,10 +225,32 @@ describe('crm_upsert: 作る', () => {
     const r = await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: SF18, Name: 'x' } })
     const lookup = callsTo('crm_accounts')[0]
     expect(has(lookup, 'eq', 'space_id', SPACE)).toBe(true)
-    expect(has(lookup, 'eq', 'sf_id', SF18)).toBe(true)
+    expect(has(lookup, 'or', sfOr(SF18))).toBe(true)
     const write = callsTo('crm_accounts')[1]
     expect((opsOf(write, 'insert')[0][0] as Record<string, unknown>).sf_id).toBe(SF18)
     expect(r.operation).toBe('created')
+  })
+
+  it('15 文字の Id でも 18 文字の Id でも、同じ 15 文字の条件で探す（取り込み済みの行を二重に作らない）', async () => {
+    script({ reads: { crm_accounts: { id: ACCOUNT } } })
+    await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: SF15, Name: 'a' } })
+    await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: SF18, Name: 'b' } })
+    const [l15, , l18] = callsTo('crm_accounts')
+    expect(has(l15, 'or', sfOr(SF15))).toBe(true)
+    expect(has(l18, 'or', sfOr(SF18))).toBe(true)
+    expect(sfOr(SF15)).toBe(sfOr(SF18))
+    expect(calls.filter((c) => c.ops.some((o) => o.method === 'insert'))).toEqual([])
+  })
+
+  it('同じ 15 文字の行が 2 つ以上あって決められなければ 409（どれも書かない）', async () => {
+    handler = (c) =>
+      c.table === 'crm_accounts' && !isWrite(c)
+        ? { data: null, error: { code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned' } }
+        : { data: null, error: null }
+    const err = await failure(crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: SF18, Name: 'x' } }))
+    expect(err).toMatchObject({ name: 'ToolUserError', status: 409 })
+    expect(err.message).toContain('SfId__c')
+    expect(calls.some(isWrite)).toBe(false)
   })
 
   it('space が見つからなければ 404', async () => {
@@ -230,6 +269,7 @@ describe('crm_upsert: 更新', () => {
     expect(has(lookup, 'eq', 'space_id', SPACE)).toBe(true)
     expect(has(lookup, 'eq', 'id', ACCOUNT)).toBe(true)
     expect(opsOf(write, 'update')[0][0]).toEqual({ phone: '03-1111-1111', annual_revenue: null })
+    expect(rpc).not.toHaveBeenCalled()
     expect(has(write, 'eq', 'id', ACCOUNT)).toBe(true)
     expect(has(write, 'eq', 'space_id', SPACE)).toBe(true)
     expect(r.operation).toBe('updated')
@@ -245,7 +285,8 @@ describe('crm_upsert: 更新', () => {
   it('SF の Id が同じ space にあれば、その行を更新する', async () => {
     script({ reads: { crm_accounts: { id: ACCOUNT, custom_fields: {} } } })
     const r = await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: SF18, Name: '新しい名前' } })
-    const write = callsTo('crm_accounts')[1]
+    const [lookup, write] = callsTo('crm_accounts')
+    expect(has(lookup, 'or', sfOr(SF18))).toBe(true)
     expect(opsOf(write, 'update')[0][0]).toEqual({ name: '新しい名前' })
     expect(has(write, 'eq', 'id', ACCOUNT)).toBe(true)
     expect(r.operation).toBe('updated')
@@ -273,11 +314,56 @@ describe('crm_upsert: 更新', () => {
     expect(has(callsTo('crm_leads')[1], 'eq', 'is_converted', false)).toBe(true)
   })
 
-  it('独自の項目は、今の値に重ねる（null はその項目を消す）', async () => {
-    script({ reads: { crm_accounts: { id: ACCOUNT, custom_fields: { A__c: 1, B__c: 2 } } } })
-    await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: ACCOUNT, B__c: null, C__c: 3 } })
-    const update = opsOf(callsTo('crm_accounts')[1], 'update')[0][0] as Record<string, unknown>
-    expect(update.custom_fields).toEqual({ A__c: 1, C__c: 3 })
+  it('独自の項目の足し合わせは DB に任せる（読んでから書き戻さない）。null はその項目を消す', async () => {
+    script({ reads: { crm_accounts: { id: ACCOUNT } } })
+    rpc.mockResolvedValue({ data: { id: ACCOUNT, name: 'x', custom_fields: { A__c: 1, C__c: 3 } }, error: null })
+    const r = await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: ACCOUNT, B__c: null, C__c: 3 } })
+    expect(rpc).toHaveBeenCalledWith('crm_merge_custom_fields', {
+      p_space: SPACE,
+      p_object: 'Account',
+      p_id: ACCOUNT,
+      p_set: { C__c: 3 },
+      p_remove: ['B__c'],
+    })
+    // 独自の項目だけなら、表への直接の書き込みは無い。今の値を読みもしない
+    expect(calls.some(isWrite)).toBe(false)
+    expect(opsOf(callsTo('crm_accounts')[0], 'select')[0][0]).toBe('id')
+    expect(r).toMatchObject({ operation: 'updated', Id: ACCOUNT })
+    expect(r.record).toMatchObject({ C__c: 3 })
+  })
+
+  it('列と独自の項目を一緒に書くときは、列を先に書き、そのあと DB で足し合わせる', async () => {
+    const seq: string[] = []
+    handler = (c) => {
+      if (isWrite(c)) {
+        seq.push('update')
+        return { data: { id: ACCOUNT, name: 'y', custom_fields: {} }, error: null }
+      }
+      return { data: { id: ACCOUNT }, error: null }
+    }
+    rpc.mockImplementation(async () => {
+      seq.push('merge')
+      return { data: { id: ACCOUNT, name: 'y', custom_fields: { C__c: 3 } }, error: null }
+    })
+    const r = await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: ACCOUNT, Name: 'y', C__c: 3 } })
+    expect(seq).toEqual(['update', 'merge'])
+    expect(opsOf(callsTo('crm_accounts')[1], 'update')[0][0]).toEqual({ name: 'y' })
+    expect(r.record).toMatchObject({ Name: 'y', C__c: 3 })
+  })
+
+  it('足し合わせの対象が無ければ（直前に消えた・変換された）404', async () => {
+    script({ reads: { crm_accounts: { id: ACCOUNT } } })
+    rpc.mockResolvedValue({ data: null, error: null })
+    const err = await failure(crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: ACCOUNT, C__c: 3 } }))
+    expect(err.status).toBe(404)
+  })
+
+  it('足し合わせの失敗は中身を隠した日本語・一般のエラーにする', async () => {
+    script({ reads: { crm_accounts: { id: ACCOUNT } } })
+    rpc.mockResolvedValue({ data: null, error: { code: 'XX000', message: 'raw internal text' } })
+    const err = await failure(crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: ACCOUNT, C__c: 3 } }))
+    expect(err.name).not.toBe('ToolUserError')
+    expect(err.message).not.toContain('raw internal')
   })
 
   it('変える項目が無ければ 400', async () => {
@@ -308,7 +394,7 @@ describe('crm_upsert: 参照は同じ space の行だけ', () => {
   it('AccountId が SF の Id なら sf_id で探す', async () => {
     script({ reads: { crm_accounts: { id: ACCOUNT } } })
     await crmUpsert({ spaceId: SPACE, object: 'Opportunity', record: { Name: '商談', AccountId: SF18 } })
-    expect(has(callsTo('crm_accounts')[0], 'eq', 'sf_id', SF18)).toBe(true)
+    expect(has(callsTo('crm_accounts')[0], 'or', sfOr(SF18))).toBe(true)
     expect((opsOf(callsTo('crm_opportunities')[0], 'insert')[0][0] as Record<string, unknown>).account_id).toBe(ACCOUNT)
   })
 
@@ -334,21 +420,36 @@ describe('crm_upsert: 参照は同じ space の行だけ', () => {
     expect(err.message).toContain('ParentId')
   })
 
-  it('OwnerId は、その space の営業データを使える人だけ', async () => {
-    script({ reads: { crm_space_access: { user_id: OWNER } } })
+  it('OwnerId は、その space の営業データを使える人（今も社内）だけ。DB の判定で確かめる', async () => {
+    script({})
+    rpc.mockResolvedValue({ data: true, error: null })
     await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Name: 'x', OwnerId: OWNER } })
-    const access = callsTo('crm_space_access')[0]
-    expect(has(access, 'eq', 'space_id', SPACE)).toBe(true)
-    expect(has(access, 'eq', 'user_id', OWNER)).toBe(true)
+    expect(rpc).toHaveBeenCalledWith('crm_owner_eligible', { p_space: SPACE, p_user: OWNER })
     expect((opsOf(callsTo('crm_accounts')[0], 'insert')[0][0] as Record<string, unknown>).owner_id).toBe(OWNER)
   })
 
-  it('チェックの無い人を OwnerId にすると 400', async () => {
-    script({ reads: { crm_space_access: null } })
+  it('チェックの無い人・今は社内でない人を OwnerId にすると 400', async () => {
+    script({})
+    rpc.mockResolvedValue({ data: false, error: null })
     const err = await failure(crmUpsert({ spaceId: SPACE, object: 'Account', record: { Name: 'x', OwnerId: OWNER } }))
     expect(err.status).toBe(400)
     expect(err.message).toContain('OwnerId')
     expect(calls.some(isWrite)).toBe(false)
+  })
+
+  it('OwnerId の確認に失敗したら、中身を隠した一般のエラー（書かない）', async () => {
+    script({})
+    rpc.mockResolvedValue({ data: null, error: { code: 'XX000', message: 'raw internal text' } })
+    const err = await failure(crmUpsert({ spaceId: SPACE, object: 'Account', record: { Name: 'x', OwnerId: OWNER } }))
+    expect(err.message).not.toContain('raw internal')
+    expect(calls.some(isWrite)).toBe(false)
+  })
+
+  it('OwnerId を null にして更新すると、担当者を外す（確認は呼ばない）', async () => {
+    script({ reads: { crm_accounts: { id: ACCOUNT } } })
+    await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: ACCOUNT, OwnerId: null } })
+    expect(opsOf(callsTo('crm_accounts')[1], 'update')[0][0]).toEqual({ owner_id: null })
+    expect(rpc).not.toHaveBeenCalled()
   })
 
   it('Task の WhatId（uuid）は商談 → 取引先の順に探し、列は 2 つとも明示する', async () => {
@@ -363,7 +464,7 @@ describe('crm_upsert: 参照は同じ space の行だけ', () => {
     script({ reads: { crm_opportunities: { id: OPP } } })
     await crmUpsert({ spaceId: SPACE, object: 'Task', record: { Subject: 't', WhatId: '006A000000AbCdEAAA' } })
     expect(callsTo('crm_accounts')).toEqual([])
-    expect(has(callsTo('crm_opportunities')[0], 'eq', 'sf_id', '006A000000AbCdEAAA')).toBe(true)
+    expect(has(callsTo('crm_opportunities')[0], 'or', sfOr('006A000000AbCdEAAA'))).toBe(true)
     expect(opsOf(callsTo('crm_activities')[0], 'insert')[0][0]).toMatchObject({ what_opportunity_id: OPP, what_account_id: null })
   })
 
@@ -389,8 +490,8 @@ describe('crm_upsert: 参照は同じ space の行だけ', () => {
 })
 
 describe('crm_upsert: DB の断りは日本語にする', () => {
-  const run = (code: string) => {
-    script({ write: { data: null, error: { code, message: 'internal detail crm_accounts_pkey' } } })
+  const run = (code: string, message = 'internal detail crm_accounts_pkey') => {
+    script({ write: { data: null, error: { code, message } } })
     return failure(crmUpsert({ spaceId: SPACE, object: 'Account', record: { Name: 'x' } }))
   }
 
@@ -417,10 +518,27 @@ describe('crm_upsert: DB の断りは日本語にする', () => {
     }
   })
 
-  it('リードを取引開始済みの状況へ手で変える（22023）は 400', async () => {
-    const err = await run('22023')
+  it('リードを取引開始済みの状況へ手で変える（22023・状況と変換済みの食い違い）は 400。crm_convert_lead を案内する', async () => {
+    const err = await run('22023', 'crm_leads: status 取引開始済み does not match is_converted (false)')
     expect(err).toMatchObject({ name: 'ToolUserError', status: 400 })
     expect(err.message).toContain('crm_convert_lead')
+    expect(err.message).not.toContain('does not match')
+  })
+
+  it('取引開始済みのリードに ToDo を付ける（22023・lead already converted）は 409。状況の案内は出さない', async () => {
+    const err = await run('22023', 'lead already converted')
+    expect(err).toMatchObject({ name: 'ToolUserError', status: 409 })
+    expect(err.message).toContain('取引開始済み')
+    expect(err.message).toContain('ToDo')
+    expect(err.message).not.toContain('crm_convert_lead')
+    expect(err.message).not.toContain('lead already converted')
+  })
+
+  it('原因の分からない 22023 は、状況の案内を出さず、中身を隠した一般のエラー', async () => {
+    const err = await run('22023', 'something unexpected')
+    expect(err.name).not.toBe('ToolUserError')
+    expect(err.message).not.toContain('something unexpected')
+    expect(err.message).not.toContain('crm_convert_lead')
   })
 
   it('どれにも当たらない失敗は、中身を隠した一般のエラー', async () => {
@@ -525,14 +643,14 @@ describe('crm_convert_lead', () => {
 })
 
 describe('crm_delete', () => {
-  it('下見（既定）: checkAuth(delete) → assertCrmAccess(write) → 下見。回数は数えない', async () => {
+  it('下見（既定）: checkAuth(delete) → assertCrmAccess(write) → 回数 → 下見。下見も書き込みの枠を使う', async () => {
     dryRunSpy.mockResolvedValue({ object: 'Account', id: ACCOUNT, label: '株式会社テスト', confirmToken: 'tok', expiresInSeconds: 300 })
     const r = await crmDelete({ spaceId: SPACE, object: 'Account', id: ACCOUNT, dryRun: true })
     expect(checkAuthSpy).toHaveBeenCalledWith(SPACE, 'delete', 'crm_delete', 'crm', ACCOUNT)
     expect(assertSpy).toHaveBeenCalledWith(ctx, SPACE, 'write')
     expect(dryRunSpy).toHaveBeenCalledWith({ ctx, spaceId: SPACE, object: 'Account', id: ACCOUNT })
-    expect(quotaSpy).not.toHaveBeenCalled()
-    expect(order).toEqual(['checkAuth', 'assertCrmAccess', 'dryRunDelete'])
+    expect(quotaSpy).toHaveBeenCalledWith(ctx)
+    expect(order).toEqual(['checkAuth', 'assertCrmAccess', 'quota', 'dryRunDelete'])
     expect(r).toMatchObject({ success: true, dryRun: true, confirmToken: 'tok', label: '株式会社テスト' })
     expect(r.message).toContain('確定')
   })
@@ -541,7 +659,7 @@ describe('crm_delete', () => {
     confirmSpy.mockResolvedValue({ deletedCount: 1, object: 'Account', id: ACCOUNT })
     const r = await crmDelete({ spaceId: SPACE, object: 'Account', id: ACCOUNT, dryRun: false, confirmToken: 'tok' })
     expect(order).toEqual(['checkAuth', 'assertCrmAccess', 'quota', 'confirmDelete'])
-    expect(confirmSpy).toHaveBeenCalledWith({ ctx, confirmToken: 'tok', id: ACCOUNT })
+    expect(confirmSpy).toHaveBeenCalledWith({ ctx, confirmToken: 'tok', spaceId: SPACE, object: 'Account', id: ACCOUNT })
     expect(r).toMatchObject({ success: true, dryRun: false, object: 'Account', id: ACCOUNT, deletedCount: 1 })
   })
 
@@ -553,10 +671,32 @@ describe('crm_delete', () => {
     expect(quotaSpy).not.toHaveBeenCalled()
   })
 
-  it('知らない種類は 400', async () => {
+  it('知らない種類は 400（回数も数えない）', async () => {
     const err = await failure(crmDelete({ spaceId: SPACE, object: 'Event', id: ACCOUNT, dryRun: true }))
     expect(err.status).toBe(400)
     expect(dryRunSpy).not.toHaveBeenCalled()
+    expect(quotaSpy).not.toHaveBeenCalled()
+  })
+
+  it('回数の上限に達していたら、下見も出さない（下見の数え忘れで上限を迂回させない）', async () => {
+    quotaSpy.mockRejectedValue(Object.assign(new Error('1 分に 60 回'), { name: 'ToolUserError', status: 429 }))
+    expect((await failure(crmDelete({ spaceId: SPACE, object: 'Account', id: ACCOUNT, dryRun: true }))).status).toBe(429)
+    expect(dryRunSpy).not.toHaveBeenCalled()
+  })
+
+  it('確定でも、この鍵の範囲の space か（checkAuth）・営業データの権限か（assertCrmAccess）を、その space で確かめてから消す', async () => {
+    const outside = '00000000-0000-0000-0000-0000000000ff'
+    checkAuthSpy.mockRejectedValue(Object.assign(new Error('この鍵では使えない space'), { name: 'ToolUserError', status: 403 }))
+    expect((await failure(crmDelete({ spaceId: outside, object: 'Account', id: ACCOUNT, dryRun: false, confirmToken: 'tok' }))).status).toBe(403)
+    expect(checkAuthSpy).toHaveBeenCalledWith(outside, 'delete', 'crm_delete', 'crm', ACCOUNT)
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(quotaSpy).not.toHaveBeenCalled()
+
+    checkAuthSpy.mockResolvedValue({ ctx, role: 'admin' })
+    assertSpy.mockRejectedValue(Object.assign(new Error('その space の営業データは使えない'), { name: 'ToolUserError', status: 403 }))
+    expect((await failure(crmDelete({ spaceId: outside, object: 'Account', id: ACCOUNT, dryRun: false, confirmToken: 'tok' }))).status).toBe(403)
+    expect(assertSpy).toHaveBeenCalledWith(ctx, outside, 'write')
+    expect(confirmSpy).not.toHaveBeenCalled()
   })
 
   it('見るだけの鍵は、下見も確定もできない', async () => {

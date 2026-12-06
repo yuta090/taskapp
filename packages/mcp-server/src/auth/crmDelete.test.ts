@@ -56,37 +56,44 @@ describe('dryRunCrmDelete', () => {
 })
 
 describe('confirmCrmDelete', () => {
-  it('鍵・持ち主・トークン・消す行の id を DB に渡し、消した件数を返す', async () => {
+  it('鍵・持ち主・トークン・space・種類・消す行の id を DB に渡し、消した件数を返す', async () => {
     rpc.mockResolvedValue({ data: { success: true, deleted_count: 1, object: 'Contact', id: ID }, error: null })
-    const r = await confirmCrmDelete({ ctx, confirmToken: 'tok', id: ID })
-    expect(rpc).toHaveBeenCalledWith('crm_confirm_delete', { p_key_id: KEY, p_actor: USER, p_confirm_token: 'tok', p_expect_id: ID })
+    const r = await confirmCrmDelete({ ctx, confirmToken: 'tok', spaceId: SPACE, object: 'Contact', id: ID })
+    expect(rpc).toHaveBeenCalledWith('crm_confirm_delete', {
+      p_key_id: KEY,
+      p_actor: USER,
+      p_confirm_token: 'tok',
+      p_space: SPACE,
+      p_object: 'Contact',
+      p_expect_id: ID,
+    })
     expect(r).toEqual({ deletedCount: 1, object: 'Contact', id: ID })
   })
 
   it('invalid_token は 409 で、下見からやり直すよう案内する', async () => {
     rpc.mockResolvedValue({ data: { success: false, error: 'invalid_token' }, error: null })
-    const err = await failure(confirmCrmDelete({ ctx, confirmToken: 'x', id: ID }))
+    const err = await failure(confirmCrmDelete({ ctx, confirmToken: 'x', spaceId: SPACE, object: 'Contact', id: ID }))
     expect(err.status).toBe(409)
     expect(err.message).toContain('下見')
   })
 
-  it('指した id が下見した行と違えば 409。消していないと伝える', async () => {
+  it('指した id・space・種類が下見と違えば 409。消していないと伝える', async () => {
     rpc.mockResolvedValue({ data: { success: false, error: 'target_mismatch' }, error: null })
-    const err = await failure(confirmCrmDelete({ ctx, confirmToken: 'tok', id: ID }))
+    const err = await failure(confirmCrmDelete({ ctx, confirmToken: 'tok', spaceId: SPACE, object: 'Contact', id: ID }))
     expect(err.status).toBe(409)
     expect(err.message).toContain('消していません')
   })
 
   it('manage_required・forbidden は 403', async () => {
     rpc.mockResolvedValue({ data: { success: false, error: 'manage_required' }, error: null })
-    expect((await failure(confirmCrmDelete({ ctx, confirmToken: 'x', id: ID }))).status).toBe(403)
+    expect((await failure(confirmCrmDelete({ ctx, confirmToken: 'x', spaceId: SPACE, object: 'Contact', id: ID }))).status).toBe(403)
     rpc.mockResolvedValue({ data: { success: false, error: 'forbidden' }, error: null })
-    expect((await failure(confirmCrmDelete({ ctx, confirmToken: 'x', id: ID }))).status).toBe(403)
+    expect((await failure(confirmCrmDelete({ ctx, confirmToken: 'x', spaceId: SPACE, object: 'Contact', id: ID }))).status).toBe(403)
   })
 
   it('紐づく行があって消せない（23503）ときは、残っているものを案内する 409', async () => {
     rpc.mockResolvedValue({ data: null, error: { code: '23503', message: 'violates foreign key constraint "crm_opportunities_account_fkey"' } })
-    const err = await failure(confirmCrmDelete({ ctx, confirmToken: 'tok', id: ID }))
+    const err = await failure(confirmCrmDelete({ ctx, confirmToken: 'tok', spaceId: SPACE, object: 'Contact', id: ID }))
     expect(err.name).toBe('ToolUserError')
     expect(err.status).toBe(409)
     expect(err.message).toContain('商談')
@@ -95,13 +102,13 @@ describe('confirmCrmDelete', () => {
 
   it('消した件数が 0 件なら 404', async () => {
     rpc.mockResolvedValue({ data: { success: true, deleted_count: 0, object: 'Task', id: ID }, error: null })
-    const err = await failure(confirmCrmDelete({ ctx, confirmToken: 'tok', id: ID }))
+    const err = await failure(confirmCrmDelete({ ctx, confirmToken: 'tok', spaceId: SPACE, object: 'Contact', id: ID }))
     expect(err.status).toBe(404)
   })
 
   it('それ以外の DB の失敗は中身を隠した一般のエラー', async () => {
     rpc.mockResolvedValue({ data: null, error: { code: 'XX000', message: 'secret internals' } })
-    const err = await failure(confirmCrmDelete({ ctx, confirmToken: 'tok', id: ID }))
+    const err = await failure(confirmCrmDelete({ ctx, confirmToken: 'tok', spaceId: SPACE, object: 'Contact', id: ID }))
     expect(err.name).not.toBe('ToolUserError')
     expect(err.message).not.toContain('secret')
   })

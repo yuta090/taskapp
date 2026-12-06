@@ -602,7 +602,7 @@ select test.check('fp_service_role_crm_functions', (
   select coalesce(string_agg(p.proname, ',' order by p.proname), '') from pg_proc p
    where p.pronamespace = 'public'::regnamespace and p.proname like '%crm%'
      and p.proname not like 'app\_can\_%'
-     and has_function_privilege('service_role', p.oid, 'execute')), 'crm_authorize,crm_confirm_delete,crm_consume_write_quota,crm_dry_run_delete,rpc_crm_import,rpc_crm_lead_convert_as');
+     and has_function_privilege('service_role', p.oid, 'execute')), 'crm_authorize,crm_confirm_delete,crm_consume_write_quota,crm_dry_run_delete,crm_merge_custom_fields,crm_owner_eligible,rpc_crm_import,rpc_crm_lead_convert_as');
 select test.check('fp_definer_three', (select string_agg(format('%s:%s:%s', p.proname, p.prosecdef, array_to_string(p.proconfig, ';')), ',' order by p.proname collate "C")
   from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname like '%crm_lead_convert%'),
   '_crm_lead_convert_impl:t:search_path=public,rpc_crm_lead_convert:t:search_path=public,rpc_crm_lead_convert_as:t:search_path=public');

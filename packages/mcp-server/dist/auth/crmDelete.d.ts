@@ -32,6 +32,9 @@ export declare function dryRunCrmDelete(params: {
 export declare function confirmCrmDelete(params: {
     ctx: Pick<AuthContext, 'keyId' | 'userId'>;
     confirmToken: string;
+    /** 消すつもりの space と種類。下見したものと違えば、消さずに断る（範囲の外の space で確定させない） */
+    spaceId: string;
+    object: CrmObjectName;
     /** 消すつもりの行の id。下見した行と違えば、消さずに断る（トークンの取り違えの防止） */
     id: string;
 }): Promise<CrmConfirmDeleteResult>;
