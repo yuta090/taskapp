@@ -128,6 +128,10 @@ vi.mock('@/lib/hooks/useCrmLeads', () => ({
     convertLead: vi.fn(),
   }),
 }))
+vi.mock('@/lib/hooks/useCrmCustomFieldDefs', () => ({
+  useCrmCustomFieldDefs: () => ({ defs: [], defsOf: () => [], isPending: false, isLoadingError: false, error: null }),
+}))
+vi.mock('@/lib/hooks/useCrmCustomFieldValue', () => ({ useCrmCustomFieldValue: () => vi.fn() }))
 vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({
   useCrmLeadStatuses: () => ({
     statuses: [],

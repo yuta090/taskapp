@@ -38,8 +38,10 @@ export interface CrmFilter {
 export interface CrmQueryPlan {
     object: CrmObjectName;
     table: string;
-    /** 返す SF の項目名（Id を必ず含む） */
+    /** 返す SF の項目名（Id を必ず含む）。定義のあるカスタム項目を頼まれたときは、その API 名も入る */
     fields: string[];
+    /** fields のうち、カスタム項目（custom_fields から読む）のもの */
+    customFields: string[];
     /** 表から読む列 */
     columns: string[];
     filters: CrmFilter[];
@@ -55,6 +57,15 @@ export interface CrmQueryPlan {
 /** 続きの印: 開始位置と、問い合わせの指紋。別の問い合わせの印を使い回すと 400 */
 export declare function encodeCursor(offset: number, signature: string): string;
 export declare function decodeCursor(cursor: string, signature: string): number;
-/** crm_query の入力から、問い合わせの計画を作る。spaceId は続きの印の指紋にだけ使う（絞り込みは呼び出し側） */
-export declare function planCrmQuery(spaceId: string, input: CrmQueryInput): CrmQueryPlan;
+/**
+ * 入力に出てくる、標準の項目に無い名前（fields・条件・並び順）。カスタム項目かもしれないので、
+ * 定義を DB で確かめる必要があるかを呼び出し側が決めるのに使う（標準の項目だけなら定義は読まない）
+ */
+export declare function nonStandardFieldNames(input: CrmQueryInput): string[];
+/**
+ * crm_query の入力から、問い合わせの計画を作る。spaceId は続きの印の指紋にだけ使う（絞り込みは呼び出し側）。
+ * customNames は、この space・この種類で定義されているカスタム項目の API 名（呼び出し側が DB から読む）。
+ * fields には書けるが、条件・並び順には使えない（custom_fields は 1 つの JSON で、表の列ではないため）
+ */
+export declare function planCrmQuery(spaceId: string, input: CrmQueryInput, customNames?: readonly string[]): CrmQueryPlan;
 //# sourceMappingURL=crmQuery.d.ts.map

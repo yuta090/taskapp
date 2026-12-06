@@ -2,6 +2,7 @@
 
 import { useState } from 'react'
 import { X as XIcon } from '@phosphor-icons/react'
+import { CustomFieldsSection, type CustomFieldsSectionData } from '@/components/crm/CustomFieldsSection'
 import { Field, INPUT_CLASS, LABEL_CLASS } from '@/components/crm/InspectorField'
 import {
   ACTIVITY_PRIORITIES,
@@ -104,6 +105,8 @@ interface ActivityInspectorProps {
   onDelete: () => Promise<void> | void
   onClose: () => void
   onOpenRelated?: (target: { kind: ActivityRelated['kind']; id: string }) => void
+  /** その他の項目（カスタム項目）の節。渡さなければ出さない */
+  customFieldsSection?: CustomFieldsSectionData
   /** 別の画面（商談・取引先・責任者の Inspector）から開いたときの戻り先 */
   back?: { label: string; onBack: () => void }
 }
@@ -124,6 +127,7 @@ export function ActivityInspector({
   onDelete,
   onClose,
   onOpenRelated,
+  customFieldsSection,
   back,
 }: ActivityInspectorProps) {
   const [confirmingDelete, setConfirmingDelete] = useState(false)
@@ -358,6 +362,8 @@ export function ActivityInspector({
             </ul>
           )}
         </section>
+
+        {customFieldsSection && <CustomFieldsSection {...customFieldsSection} canEdit={canEdit} />}
 
         {canDelete && (
           <section aria-label="削除" className="pt-2">

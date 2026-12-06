@@ -23,9 +23,13 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const YMD_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/i;
 const objectNamesText = () => CRM_OBJECT_NAMES.join(' / ');
-function queryableField(object, name, purpose) {
+/** 定義のあるカスタム項目の名前（大文字小文字は区別しない）に当たるか */
+const isCustomName = (custom, name) => custom.some((c) => c.toLowerCase() === name.toLowerCase());
+function queryableField(object, name, purpose, custom) {
     const spec = findCrmField(object, name);
     if (!spec) {
+        if (isCustomName(custom, name))
+            throw bad(`カスタム項目は絞り込みに使えません（${name}）。条件・並び順には標準の項目を使ってください`);
         throw bad(`項目「${name}」は${object}にありません。crm_describe で使える項目を確かめてください`);
     }
     if (spec.columns.length !== 1) {
@@ -107,7 +111,7 @@ function normalizeOperator(raw) {
         return op;
     throw bad(`演算子「${raw}」は使えません。使えるのは ${CRM_OPERATORS.join(' ')} です`);
 }
-function planFilters(object, conditions) {
+function planFilters(object, conditions, custom) {
     if (conditions.length > CRM_QUERY_MAX_CONDITIONS) {
         throw bad(`条件は ${CRM_QUERY_MAX_CONDITIONS} 個までです`);
     }
@@ -115,7 +119,7 @@ function planFilters(object, conditions) {
         if (!c || typeof c.field !== 'string' || typeof c.operator !== 'string') {
             throw bad('条件は { field, operator, value } の形にしてください');
         }
-        const spec = queryableField(object, c.field, '条件');
+        const spec = queryableField(object, c.field, '条件', custom);
         const operator = normalizeOperator(c.operator);
         const value = c.value === undefined ? null : c.value;
         if (value === null) {
@@ -131,13 +135,13 @@ function planFilters(object, conditions) {
         return { column: spec.column, op: OPERATOR_TO_OP[operator], value: coerceValue(spec, operator, value) };
     });
 }
-function planOrder(object, order) {
+function planOrder(object, order, custom) {
     const out = [];
     if (order !== undefined && order.trim() !== '') {
         const m = /^\s*([A-Za-z][A-Za-z0-9_]*)(?:\s+(asc|desc))?\s*$/i.exec(order);
         if (!m)
             throw bad('order は「項目名」か「項目名 desc」の形にしてください');
-        const spec = queryableField(object, m[1], '並び順');
+        const spec = queryableField(object, m[1], '並び順', custom);
         out.push({ column: spec.column, ascending: (m[2] ?? 'asc').toLowerCase() !== 'desc' });
     }
     else {
@@ -148,7 +152,7 @@ function planOrder(object, order) {
         out.push({ column: 'id', ascending: true });
     return out;
 }
-function planFields(object, fields) {
+function planFields(object, fields, custom) {
     if (fields === undefined || fields.length === 0)
         return CRM_OBJECTS[object].fields.map((f) => f.sf);
     if (fields.length > CRM_QUERY_MAX_FIELDS)
@@ -158,7 +162,14 @@ function planFields(object, fields) {
         if (typeof name !== 'string')
             throw bad('fields は項目名（文字）の並びにしてください');
         if (!findCrmField(object, name)) {
-            throw bad(`項目「${name}」は${object}にありません。crm_describe で使える項目を確かめてください`);
+            // 定義のあるカスタム項目は、定義の名前（API 名）にそろえて返す
+            const defined = custom.find((c) => c.toLowerCase() === name.toLowerCase());
+            if (!defined) {
+                throw bad(`項目「${name}」は${object}にありません。crm_describe で使える項目を確かめてください`);
+            }
+            if (!out.includes(defined))
+                out.push(defined);
+            continue;
         }
         if (!out.includes(name))
             out.push(name);
@@ -195,27 +206,49 @@ export function decodeCursor(cursor, signature) {
         throw bad('この続きの印（cursor）は、別の検索のものです。最初から検索し直してください');
     return p.o;
 }
-/** crm_query の入力から、問い合わせの計画を作る。spaceId は続きの印の指紋にだけ使う（絞り込みは呼び出し側） */
-export function planCrmQuery(spaceId, input) {
+/**
+ * 入力に出てくる、標準の項目に無い名前（fields・条件・並び順）。カスタム項目かもしれないので、
+ * 定義を DB で確かめる必要があるかを呼び出し側が決めるのに使う（標準の項目だけなら定義は読まない）
+ */
+export function nonStandardFieldNames(input) {
+    if (!isCrmObjectName(input.object))
+        return [];
+    const object = input.object;
+    const names = [...(input.fields ?? []), ...(input.conditions ?? []).map((c) => c?.field)];
+    const m = typeof input.order === 'string' ? /^\s*([A-Za-z][A-Za-z0-9_]*)/.exec(input.order) : null;
+    if (m)
+        names.push(m[1]);
+    return names.filter((n) => typeof n === 'string' && !findCrmField(object, n));
+}
+/**
+ * crm_query の入力から、問い合わせの計画を作る。spaceId は続きの印の指紋にだけ使う（絞り込みは呼び出し側）。
+ * customNames は、この space・この種類で定義されているカスタム項目の API 名（呼び出し側が DB から読む）。
+ * fields には書けるが、条件・並び順には使えない（custom_fields は 1 つの JSON で、表の列ではないため）
+ */
+export function planCrmQuery(spaceId, input, customNames = []) {
     if (!isCrmObjectName(input.object)) {
         throw bad(`object は ${objectNamesText()} のどれかにしてください`);
     }
     const object = input.object;
-    const fields = planFields(object, input.fields);
-    const filters = planFilters(object, input.conditions ?? []);
-    const order = planOrder(object, input.order);
+    const fields = planFields(object, input.fields, customNames);
+    const filters = planFilters(object, input.conditions ?? [], customNames);
+    const order = planOrder(object, input.order, customNames);
     const limit = planLimit(input.limit);
+    const customFields = fields.filter((name) => !findCrmField(object, name));
     const columns = new Set(['id']);
     for (const name of fields) {
-        for (const c of findCrmField(object, name).columns)
+        for (const c of findCrmField(object, name)?.columns ?? [])
             columns.add(c);
     }
+    if (customFields.length > 0)
+        columns.add('custom_fields');
     const signature = hash({ spaceId, object, fields, filters, order });
     const offset = input.cursor ? decodeCursor(input.cursor, signature) : 0;
     return {
         object,
         table: CRM_OBJECTS[object].table,
         fields,
+        customFields,
         columns: [...columns],
         filters,
         order,

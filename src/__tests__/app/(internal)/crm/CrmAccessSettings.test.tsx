@@ -19,6 +19,9 @@ vi.mock('@/lib/hooks/useCrmPermissions', () => ({ useCrmPermissions: (...a: unkn
 vi.mock('@/lib/hooks/useSpaceMembers', () => ({ useSpaceMembers: (...a: unknown[]) => mockSpaceMembers(...a) }))
 vi.mock('@/lib/hooks/useOrgMembers', () => ({ useOrgMembers: (...a: unknown[]) => mockOrgMembers(...a) }))
 vi.mock('@/lib/hooks/useCrmAccess', () => ({ useCrmSpaceAccess: (...a: unknown[]) => mockSpaceAccess(...a) }))
+vi.mock('@/components/crm/CustomFieldDefsSettings', () => ({
+  CustomFieldDefsSettings: () => <div data-testid="custom-field-defs-stub" />,
+}))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 
 const ME = 'user-me'

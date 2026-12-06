@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent } from '@testing-library/react'
 import { ActivityInspector } from '@/components/crm/ActivityInspector'
 import { event, todo } from './activityFixtures'
+import type { CustomFieldsSectionData } from '@/components/crm/CustomFieldsSection'
 import type { CrmActivity, CrmTaskStatus } from '@/types/database'
 
 /**
@@ -227,5 +228,23 @@ describe('ActivityInspector（行動 Event）', () => {
     setup({}, ev())
     fireEvent.click(screen.getByRole('button', { name: '削除' }))
     expect(screen.getByText('この行動を削除します。元に戻せません。')).toBeInTheDocument()
+  })
+})
+
+const customFieldsSection = (): CustomFieldsSectionData => ({
+  defs: [{ id: 'd1', api_name: 'Rank__c', label: 'ランク', data_type: 'text', picklist_values: [], sort_order: 1 }],
+  values: { Rank__c: 'A' },
+  canManage: false,
+  settingsHref: '/o1/project/s1/settings',
+  onSave: vi.fn().mockResolvedValue(null),
+})
+
+describe('ActivityInspector — その他の項目', () => {
+  it('渡すと、カスタム項目を入力欄で出す。渡さなければ出さない', () => {
+    const { unmount } = setup({ customFieldsSection: customFieldsSection() })
+    expect(screen.getByLabelText('ランク')).toHaveValue('A')
+    unmount()
+    setup()
+    expect(screen.queryByRole('region', { name: 'その他の項目' })).toBeNull()
   })
 })

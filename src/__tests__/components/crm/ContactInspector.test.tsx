@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, within } from '@testing-library/react'
 import { ContactInspector } from '@/components/crm/ContactInspector'
 import { todo } from './activityFixtures'
+import type { CustomFieldsSectionData } from '@/components/crm/CustomFieldsSection'
 import type { CrmContact } from '@/types/database'
 
 /**
@@ -223,5 +224,30 @@ describe('ContactInspector — 活動の節', () => {
     setup({ activitySection: activitySection(), canEdit: false })
     expect(screen.getByRole('region', { name: '活動' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '活動を記録' })).toBeNull()
+  })
+})
+
+const customFieldsSection = (): CustomFieldsSectionData => ({
+  defs: [{ id: 'd1', api_name: 'Rank__c', label: 'ランク', data_type: 'text', picklist_values: [], sort_order: 1 }],
+  values: { Rank__c: 'A' },
+  canManage: false,
+  settingsHref: '/o1/project/s1/settings',
+  onSave: vi.fn().mockResolvedValue(null),
+})
+
+describe('ContactInspector — その他の項目', () => {
+  it('渡すと、カスタム項目を入力欄で出す', () => {
+    setup({ customFieldsSection: customFieldsSection() })
+    expect(screen.getByRole('region', { name: 'その他の項目' })).toBeInTheDocument()
+    expect(screen.getByLabelText('ランク')).toHaveValue('A')
+  })
+  it('渡さなければ節を出さない', () => {
+    setup()
+    expect(screen.queryByRole('region', { name: 'その他の項目' })).toBeNull()
+  })
+  it('見るだけの人には入力欄を出さない', () => {
+    setup({ customFieldsSection: customFieldsSection(), canEdit: false })
+    expect(screen.queryByLabelText('ランク')).toBeNull()
+    expect(screen.getByRole('region', { name: 'その他の項目' })).toHaveTextContent('A')
   })
 })

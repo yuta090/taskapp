@@ -10,20 +10,25 @@ import { consumeCrmWriteQuota } from '../auth/crmWriteQuota.js';
 import { confirmCrmDelete, dryRunCrmDelete } from '../auth/crmDelete.js';
 import { actionNotAllowedReason } from '../lib/authReasonLabels.js';
 import { CRM_OBJECTS, CRM_OBJECT_NAMES, isCrmObjectName, toSfRecord, } from '../lib/crmSf.js';
-import { CRM_OPERATORS, CRM_QUERY_DEFAULT_LIMIT, CRM_QUERY_MAX_CONDITIONS, CRM_QUERY_MAX_LIMIT, encodeCursor, planCrmQuery, } from '../lib/crmQuery.js';
+import { CRM_OPERATORS, CRM_QUERY_DEFAULT_LIMIT, CRM_QUERY_MAX_CONDITIONS, CRM_QUERY_MAX_LIMIT, encodeCursor, nonStandardFieldNames, planCrmQuery, } from '../lib/crmQuery.js';
 import { planCrmWrite } from '../lib/crmWrite.js';
 /**
- * 営業データ（CRM）を SF（Salesforce）の形で読む・書く道具。
- *
- * 認可は 2 段。checkAuth（鍵 × space × 役割）のあとに、必ず assertCrmAccess（DB の crm_authorize。
- * 鍵の「営業データを扱う」の印・持ち主・今も社内か・その space の CRM のチェック）を通す。
- * 書く道具は assertCrmAccess(write) のあとに、鍵ごとの書き込みの回数（1 分に 60 回）も数える。
- * 表は service role で読み書きするので RLS が効かない。行は必ず space_id で絞り、参照は同じ space の行だけにする。
- * SOQL は解釈しない。入力は決まった形で、読む道具はレコードや ID の配列を受けない。
- * **書く道具は 1 件ずつ**（crm_upsert はレコード 1 件・crm_delete は ID 1 件）。まとめて書く入口（bulk・配列）は作らない。
- * 項目名は schema.ts にある SF の名前だけ（packages/mcp-server/src/lib/crmSf.ts に写してある）。
- * crm_delete は消す道具なので CLI だけ（リモート MCP には出さない）。
+ * この space のカスタム項目の定義を、並び順どおりに読む（表は service role で読むので、必ず space_id で絞る）。
+ * sobject を渡すと、その種類のものだけ
  */
+async function loadCustomFieldDefs(spaceId, context, sobject) {
+    const supabase = getSupabaseClient();
+    let query = supabase
+        .from('crm_custom_field_defs')
+        .select('sobject, api_name, label, data_type, picklist_values, sort_order')
+        .eq('space_id', spaceId);
+    if (sobject)
+        query = query.eq('sobject', sobject);
+    const { data, error } = await query.order('sort_order', { ascending: true }).order('api_name', { ascending: true });
+    if (error)
+        throw hideDbError(error, context, 'カスタム項目の定義の取得に失敗しました');
+    return (data ?? []);
+}
 const objectDescription = `種類（${CRM_OBJECT_NAMES.join(' / ')}）。Task は ToDo`;
 // ---------------------------------------------------------------------------
 // crm_describe
@@ -42,18 +47,34 @@ export async function crmDescribe(input) {
         }
         names = [input.object];
     }
+    const defs = await loadCustomFieldDefs(input.spaceId, 'crm_describe');
     return {
         objects: names.map((name) => ({
             name,
             label: CRM_OBJECTS[name].label,
-            fields: CRM_OBJECTS[name].fields.map((f) => ({
-                name: f.sf,
-                label: f.label,
-                type: f.type,
-                readOnly: f.readOnly,
-                // 条件・並び順に使えるのは、表の列が 1 つに決まる項目だけ
-                filterable: f.columns.length === 1,
-            })),
+            fields: [
+                ...CRM_OBJECTS[name].fields.map((f) => ({
+                    name: f.sf,
+                    label: f.label,
+                    type: f.type,
+                    readOnly: f.readOnly,
+                    // 条件・並び順に使えるのは、表の列が 1 つに決まる項目だけ
+                    filterable: f.columns.length === 1,
+                    custom: false,
+                })),
+                // この space で定義したカスタム項目（custom_fields に入る）。読み書きできるが、条件・並び順には使えない
+                ...defs
+                    .filter((d) => d.sobject === name)
+                    .map((d) => ({
+                    name: d.api_name,
+                    label: d.label,
+                    type: d.data_type,
+                    readOnly: false,
+                    filterable: false,
+                    custom: true,
+                    ...(d.data_type === 'picklist' ? { picklistValues: d.picklist_values ?? [] } : {}),
+                })),
+            ],
         })),
         operators: [...CRM_OPERATORS],
         query: {
@@ -91,7 +112,11 @@ export const crmQuerySchema = z.object({
 export async function crmQuery(input) {
     const { ctx } = await checkAuth(input.spaceId, 'read', 'crm_query', 'crm');
     await assertCrmAccess(ctx, input.spaceId, 'read');
-    const plan = planCrmQuery(input.spaceId, input);
+    // fields・条件・並び順に標準の項目に無い名前があるときだけ、カスタム項目の定義を読む
+    const customNames = isCrmObjectName(input.object) && nonStandardFieldNames(input).length > 0
+        ? (await loadCustomFieldDefs(input.spaceId, 'crm_query', input.object)).map((d) => d.api_name)
+        : [];
+    const plan = planCrmQuery(input.spaceId, input, customNames);
     const supabase = getSupabaseClient();
     // 行は必ず space_id で絞る（service role は RLS を通らない）
     let query = supabase.from(plan.table).select(plan.columns.join(',')).eq('space_id', input.spaceId);
@@ -138,13 +163,27 @@ export async function crmQuery(input) {
     const rows = (data ?? []);
     const hasMore = rows.length > plan.limit;
     const wanted = new Set(plan.fields);
+    const wantedCustom = new Map(plan.customFields.map((n) => [n.toLowerCase(), n]));
     const records = rows.slice(0, plan.limit).map((row) => {
         const record = toSfRecord(plan.object, row);
         // 同じ列から複数の項目が決まる（更新日時と SystemModstamp など）ので、頼まれた項目だけに絞る
         for (const key of Object.keys(record)) {
-            if (key !== 'attributes' && !wanted.has(key))
+            if (key === 'attributes')
+                continue;
+            const custom = wantedCustom.get(key.toLowerCase());
+            if (custom !== undefined && custom !== key) {
+                // 保存されている名前の大文字小文字が定義と違っても、定義の API 名で返す
+                record[custom] = record[key];
                 delete record[key];
+            }
+            else if (custom === undefined && !wanted.has(key)) {
+                delete record[key];
+            }
         }
+        // 頼まれたカスタム項目は、値が無い行でも null で出す（行ごとに形が変わらないように）
+        for (const name of plan.customFields)
+            if (!(name in record))
+                record[name] = null;
         return record;
     });
     return {
@@ -252,6 +291,10 @@ function mapWriteError(error, context) {
             return new ToolUserError('値が決まりに合っていません（文字数・桁数・範囲・形式を確かめてください。法人番号は 13 桁の数字、確度は 0〜100 です）', 400, { cause: error });
         case '22023': {
             const message = error.message ?? '';
+            // カスタム項目の値が定義の型・選択肢に合わない。DB の文は「どの項目が・なぜ」だけで内部の情報を含まないのでそのまま返す
+            if (message.startsWith('custom_field_invalid:')) {
+                return new ToolUserError(message, 400, { cause: error });
+            }
             if (message.includes('lead already converted')) {
                 return new ToolUserError('取引開始済みのリードには、ToDo を付けられません', 409, { cause: error });
             }

@@ -534,6 +534,22 @@ describe('crm_upsert: DB の断りは日本語にする', () => {
     expect(err.message).not.toContain('lead already converted')
   })
 
+  it('カスタム項目の値の誤り（22023・custom_field_invalid）は 400。DB の理由をそのまま返す', async () => {
+    const message = 'custom_field_invalid: Rank__c: 数で渡してください'
+    const err = await run('22023', message)
+    expect(err).toMatchObject({ name: 'ToolUserError', status: 400 })
+    expect(err.message).toBe(message)
+  })
+
+  it('独自の項目の足し合わせ（crm_merge_custom_fields）で断られたときも、同じ 400', async () => {
+    const message = 'custom_field_invalid: Stage__c: 選択肢（A / B 社）のどれかにしてください'
+    script({ reads: { crm_accounts: { id: ACCOUNT } } })
+    rpc.mockResolvedValue({ data: null, error: { code: '22023', message } })
+    const err = await failure(crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: ACCOUNT, Stage__c: 'C' } }))
+    expect(err).toMatchObject({ name: 'ToolUserError', status: 400 })
+    expect(err.message).toBe(message)
+  })
+
   it('原因の分からない 22023 は、状況の案内を出さず、中身を隠した一般のエラー', async () => {
     const err = await run('22023', 'something unexpected')
     expect(err.name).not.toBe('ToolUserError')
