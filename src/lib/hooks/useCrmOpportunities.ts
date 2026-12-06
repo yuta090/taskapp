@@ -28,7 +28,7 @@ const PAGE_SIZE = TASKS_PAGE_SIZE
 const EMPTY_OPPORTUNITIES: CrmOpportunity[] = []
 
 /** DB が決める列。更新が返ってきたら、これだけを手元の行へ取り込む（通信中に直した別の項目を消さないため） */
-const SERVER_OWNED_KEYS = ['updated_at', 'updated_by', 'created_by', 'created_at', 'is_closed', 'is_won'] as const
+const SERVER_OWNED_KEYS = ['updated_at', 'updated_by', 'created_by', 'created_at'] as const
 
 function pickServerOwned(row: Partial<CrmOpportunity> | null | undefined): Partial<CrmOpportunity> {
   const out: Record<string, unknown> = {}
@@ -37,6 +37,32 @@ function pickServerOwned(row: Partial<CrmOpportunity> | null | undefined): Parti
     if (row[key] !== undefined) out[key] = row[key]
   }
   return out as Partial<CrmOpportunity>
+}
+
+/**
+ * フェーズから DB のトリガーが決める値（完了・受注・確度・予想区分、作るときの既定のフェーズ）を、
+ * 返ってきた行から手元へ取り込む。applied は、通信の前に手元へ入れた行。
+ * 通信中にフェーズを直し直していたら、その更新の返事が値を持ってくるので、この返事は何も取り込まない。
+ * 確度・予想区分は、通信中に直した値を消さないよう、手元がまだ applied のままのときだけ取り込む。
+ */
+function mergeStageDerived(
+  row: CrmOpportunity,
+  server: Partial<CrmOpportunity> | null | undefined,
+  applied: CrmOpportunity,
+  opts: { adoptStageName: boolean; adoptPicklistValues: boolean }
+): CrmOpportunity {
+  if (!server || row.stage_name !== applied.stage_name) return row
+  const next: CrmOpportunity = { ...row }
+  if (opts.adoptStageName && server.stage_name !== undefined) next.stage_name = server.stage_name
+  if (server.is_closed !== undefined) next.is_closed = server.is_closed
+  if (server.is_won !== undefined) next.is_won = server.is_won
+  if (opts.adoptPicklistValues) {
+    if (server.probability !== undefined && row.probability === applied.probability) next.probability = server.probability
+    if (server.forecast_category !== undefined && row.forecast_category === applied.forecast_category) {
+      next.forecast_category = server.forecast_category
+    }
+  }
+  return next
 }
 
 /** 空欄を null にして保存する、任意の文字の項目（商談名 name は別に扱う） */
@@ -177,21 +203,22 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
       const name = input.name.trim()
       if (name === '') throw new Error('商談名を入力してください')
 
+      // フェーズを選ばれたときだけ送る。選ばれなければ送らず、DB のトリガーが今の既定のフェーズを入れる
+      // （手元の既定は古いことがある。別の人が既定を変えたあとも、古い既定を送って分類がずれたり断られたりしないため）。
+      // 手元の行には、読めている既定のフェーズを仮に入れ、返事が来たら DB が決めた値に差し替える
       const stages = stagesNow()
-      const stageName = input.stage_name ?? defaultStageOf(stages)?.api_name
-      if (!stageName) throw new Error('フェーズを読み込めていません。少し待ってからもう一度お試しください')
+      const stageName = input.stage_name ?? defaultStageOf(stages)?.api_name ?? ''
       const stage = stages.find((s) => s.api_name === stageName)
 
       const id = crypto.randomUUID()
       const now = localTimestamp()
-      // フェーズと完了予定日は決めて送る（確度・予想区分はフェーズの既定を DB が入れるので送らない）
+      // 完了予定日は決めて送る（確度・予想区分はフェーズの既定を DB が入れるので送らない）
       const payload: CrmOpportunityInsert = {
         ...normalizeText(input),
         name,
         id,
         space_id: spaceId,
         org_id: orgId,
-        stage_name: stageName,
         close_date: input.close_date ?? defaultCloseDate(),
       }
 
@@ -234,10 +261,16 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '商談を作れませんでした')
       }
 
+      // 更新時刻などに加え、フェーズから DB が決めた値（既定のフェーズ・確度・予想区分・完了・受注）も取り込む。
+      // 通信中に直した項目は消さない
       const serverOwned = pickServerOwned(created as CrmOpportunity)
-      patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...serverOwned } : r)))
+      const server = created as CrmOpportunity
+      const derivedOpts = { adoptStageName: input.stage_name === undefined, adoptPicklistValues: true }
+      patchList((rows) =>
+        rows.map((r) => (r.id === id ? mergeStageDerived({ ...r, ...serverOwned }, server, optimistic, derivedOpts) : r))
+      )
       void markListStale(neverLoaded)
-      return { ...optimistic, ...serverOwned }
+      return mergeStageDerived({ ...optimistic, ...serverOwned }, server, optimistic, derivedOpts)
     },
     [spaceId, orgId, meId, supabase, stagesNow, patchList, cancelInFlightList, markListStale]
   )
@@ -266,11 +299,15 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
 
       const stages = stagesNow()
       const now = localTimestamp()
+      // 通信の前に手元へ入れた行（返事の取り込みで、通信中に直した値を消さないための比べ元）
+      const appliedRef: { row: CrmOpportunity | null } = { row: null }
       // 直した行は先頭へ（読み込みの並び＝updated_at の新しい順に合わせる）
       patchList((rows) => {
         const target = rows.find((r) => r.id === id)
         if (!target) return rows
-        return [{ ...withDerived(target, patch, stages), updated_at: now }, ...rows.filter((r) => r.id !== id)]
+        const next = { ...withDerived(target, patch, stages), updated_at: now }
+        appliedRef.row = next
+        return [next, ...rows.filter((r) => r.id !== id)]
       })
 
       const { data: updated, error: err } = await supabase
@@ -285,8 +322,19 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
       }
 
+      // 更新時刻などに加え、フェーズから DB が決めた値（確度・予想区分・完了・受注）も取り込む。
+      // 確度・予想区分はフェーズを直したときだけ（ほかの更新の返事で、別の更新の確度を戻さない）
       const serverOwned = pickServerOwned(updated as CrmOpportunity)
-      patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...serverOwned } : r)))
+      const server = updated as CrmOpportunity
+      const derivedOpts = { adoptStageName: false, adoptPicklistValues: 'stage_name' in patch }
+      const applied = appliedRef.row
+      patchList((rows) =>
+        rows.map((r) => {
+          if (r.id !== id) return r
+          const merged = { ...r, ...serverOwned } as CrmOpportunity
+          return applied ? mergeStageDerived(merged, server, applied, derivedOpts) : merged
+        })
+      )
       // 取引先を付け替えたら、ぶら下がる活動の取引先も DB が直す。手元の活動の一覧も合わせる
       if ('account_id' in patch) syncActivitiesAfterAccountMove(queryClient, spaceId, { opportunityId: id }, patch.account_id ?? null)
       void markListStale(neverLoaded)

@@ -195,9 +195,9 @@ describe('useCrmOpportunities — 作る（楽観的）', () => {
 
     await waitFor(() => expect(mock.calls.some((c) => hasOp(c, 'insert'))).toBe(true))
     const payload = opArgs(mock.calls.find((c) => hasOp(c, 'insert'))!, 'insert')![0] as Record<string, unknown>
-    expect(payload).toMatchObject({ id: created.id, space_id: SPACE, org_id: ORG, name: '新規の商談', stage_name: '見積提出', close_date: created.close_date })
-    // 書けない列は送らない（is_closed / is_won は DB のトリガーが作る）
-    for (const key of ['is_closed', 'is_won', 'created_by', 'updated_at', 'probability', 'forecast_category']) expect(payload).not.toHaveProperty(key)
+    expect(payload).toMatchObject({ id: created.id, space_id: SPACE, org_id: ORG, name: '新規の商談', close_date: created.close_date })
+    // フェーズは選ばれなかったので送らない（既定は DB が入れる）。書けない列も送らない（is_closed / is_won は DB のトリガーが作る）
+    for (const key of ['stage_name', 'is_closed', 'is_won', 'created_by', 'updated_at', 'probability', 'forecast_category']) expect(payload).not.toHaveProperty(key)
 
     release({ data: { ...created, updated_at: '2030-01-01T00:00:00+09:00' }, error: null })
     await act(async () => { await promise })
@@ -206,7 +206,7 @@ describe('useCrmOpportunities — 作る（楽観的）', () => {
 
   it('フェーズを選んで作ると、そのフェーズの属性（受注なら完了・受注）で手元の行を作る', async () => {
     // 返事は DB のトリガーが決めた値（受注なら完了・受注）
-    setup((call) => (hasOp(call, 'insert') ? { data: opp({ id: 'x', stage_name: '受注', is_closed: true, is_won: true }), error: null } : { data: [], error: null }))
+    setup((call) => (hasOp(call, 'insert') ? { data: opp({ id: 'x', stage_name: '受注', is_closed: true, is_won: true, probability: 100, forecast_category: 'Closed' }), error: null } : { data: [], error: null }))
     const { result } = render(newClient())
     await waitFor(() => expect(result.current.isPending).toBe(false))
     act(() => { void result.current.createOpportunity({ name: '済み', stage_name: '受注' }).catch(() => {}) })
@@ -244,14 +244,76 @@ describe('useCrmOpportunities — 作る（楽観的）', () => {
     expect(mock.calls.some((c) => hasOp(c, 'insert'))).toBe(false)
   })
 
-  it('フェーズが指定されず、既定のフェーズも分からないときは通信せず断る', async () => {
-    const mock = setup(() => ({ data: [], error: null }))
+  it('フェーズを選んだときは、そのフェーズを送る', async () => {
+    const mock = setup((call) => (hasOp(call, 'insert') ? { data: opp({ id: 'x', stage_name: '受注' }), error: null } : { data: [], error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    await act(async () => { await result.current.createOpportunity({ name: '商談', stage_name: '受注' }) })
+    const payload = opArgs(mock.calls.find((c) => hasOp(c, 'insert'))!, 'insert')![0] as Record<string, unknown>
+    expect(payload.stage_name).toBe('受注')
+  })
+
+  it('手元の既定のフェーズが古くても、古い既定は送らず、返ってきた行（DB が決めた既定）を画面に出す', async () => {
+    // 手元は「見積提出」が既定。別の人が既定を「対応待ち」に変えたあと
+    const mock = setup((call) =>
+      hasOp(call, 'insert')
+        ? { data: opp({ id: 'x', stage_name: '対応待ち', probability: 20, forecast_category: 'Pipeline' }), error: null }
+        : { data: [], error: null }
+    )
+    const { result } = render(newClient())
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    let created: CrmOpportunity | undefined
+    await act(async () => { created = await result.current.createOpportunity({ name: '商談' }) })
+    const payload = opArgs(mock.calls.find((c) => hasOp(c, 'insert'))!, 'insert')![0] as Record<string, unknown>
+    expect(payload).not.toHaveProperty('stage_name')
+    const id = payload.id as string
+    await waitFor(() => expect(result.current.opportunities.find((o) => o.id === id)).toMatchObject({ stage_name: '対応待ち', probability: 20, forecast_category: 'Pipeline' }))
+    expect(created).toMatchObject({ stage_name: '対応待ち', probability: 20 })
+  })
+
+  it('フェーズを読めていなくても、通信して作る（既定は DB が入れる）', async () => {
+    const mock = setup((call) =>
+      hasOp(call, 'insert')
+        ? { data: opp({ id: 'x', stage_name: '見積提出', probability: 50 }), error: null }
+        : { data: [], error: null }
+    )
     const { result } = render(newClient(false))
     await waitFor(() => expect(mock.calls).toHaveLength(1))
-    await act(async () => {
-      await expect(result.current.createOpportunity({ name: '商談' })).rejects.toThrow()
-    })
-    expect(mock.calls.some((c) => hasOp(c, 'insert'))).toBe(false)
+    await act(async () => { await result.current.createOpportunity({ name: '商談' }) })
+    const insert = mock.calls.find((c) => hasOp(c, 'insert'))!
+    expect(opArgs(insert, 'insert')![0]).not.toHaveProperty('stage_name')
+    const id = (opArgs(insert, 'insert')![0] as { id: string }).id
+    await waitFor(() => expect(result.current.opportunities.find((o) => o.id === id)).toMatchObject({ stage_name: '見積提出', probability: 50 }))
+  })
+
+  it('作った返事の確度・予想区分（DB が決めた値）を画面に出す。通信中に直した確度は上書きしない', async () => {
+    const d = deferred()
+    const mock = setup((call) => (hasOp(call, 'insert') ? d.promise : { data: [], error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    let promise: Promise<CrmOpportunity> | undefined
+    act(() => { promise = result.current.createOpportunity({ name: '商談' }) })
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+    const created = result.current.opportunities[0]
+    // 手元の見込み（50）と DB の値（35 / Commit）がずれている。返事の前に、確度だけ自分で直す
+    act(() => { void result.current.updateOpportunity(created.id, { probability: 80 }).catch(() => {}) })
+    await waitFor(() => expect(result.current.opportunities[0].probability).toBe(80))
+    d.resolve({ data: { ...created, probability: 35, forecast_category: 'Commit', updated_at: '2030-01-01T00:00:00+09:00' }, error: null })
+    await act(async () => { await promise })
+    // 直した確度は残り、直していない予想区分は DB の値になる
+    await waitFor(() => expect(result.current.opportunities[0]).toMatchObject({ probability: 80, forecast_category: 'Commit' }))
+  })
+
+  it('作った返事の確度（DB が決めた値）を、直していなければ画面に出す', async () => {
+    setup((call) =>
+      hasOp(call, 'insert')
+        ? { data: opp({ id: 'x', probability: 35, forecast_category: 'Commit' }), error: null }
+        : { data: [], error: null }
+    )
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    await act(async () => { await result.current.createOpportunity({ name: '商談' }) })
+    await waitFor(() => expect(result.current.opportunities[0]).toMatchObject({ probability: 35, forecast_category: 'Commit' }))
   })
 })
 
@@ -326,6 +388,58 @@ describe('useCrmOpportunities — 直す・消す（楽観的）', () => {
     await act(async () => { await result.current.updateOpportunity('a', { stage_name: '受注' }) })
     const payload = opArgs(mock.calls.find((c) => hasOp(c, 'update'))!, 'update')![0] as Record<string, unknown>
     expect(payload).toEqual({ stage_name: '受注' })
+  })
+
+  it('フェーズを変えた返事の確度・予想区分（DB が決めた値）を画面に出す', async () => {
+    // 手元のフェーズの既定（受注=100）は古く、DB は 90 を決めた
+    setup((call) =>
+      hasOp(call, 'update')
+        ? { data: opp({ id: 'a', stage_name: '受注', is_closed: true, is_won: true, probability: 90, forecast_category: 'Closed' }), error: null }
+        : { data: [opp({ id: 'a' })], error: null }
+    )
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+    await act(async () => { await result.current.updateOpportunity('a', { stage_name: '受注' }) })
+    await waitFor(() =>
+      expect(result.current.opportunities[0]).toMatchObject({ stage_name: '受注', probability: 90, forecast_category: 'Closed', is_closed: true, is_won: true })
+    )
+  })
+
+  it('フェーズを変えた返事が遅れて届いても、通信中に直した確度は上書きしない', async () => {
+    const d = deferred()
+    setup((call) => (hasOp(call, 'update') && (opArgs(call, 'update')![0] as Record<string, unknown>).stage_name ? d.promise : hasOp(call, 'update') ? new Promise(() => {}) : { data: [opp({ id: 'a' })], error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+    let p1: Promise<void> | undefined
+    act(() => { p1 = result.current.updateOpportunity('a', { stage_name: '受注' }) })
+    await waitFor(() => expect(result.current.opportunities[0].stage_name).toBe('受注'))
+    act(() => { void result.current.updateOpportunity('a', { probability: 75 }).catch(() => {}) })
+    await waitFor(() => expect(result.current.opportunities[0].probability).toBe(75))
+    d.resolve({ data: opp({ id: 'a', stage_name: '受注', is_closed: true, is_won: true, probability: 90, forecast_category: 'Closed' }), error: null })
+    await act(async () => { await p1 })
+    await waitFor(() => expect(result.current.opportunities[0]).toMatchObject({ probability: 75, forecast_category: 'Closed' }))
+  })
+
+  it('フェーズをもう一度変えていたら、前の更新の返事の完了・受注・確度は取り込まない', async () => {
+    const d1 = deferred()
+    const d2 = deferred()
+    setup((call) => {
+      if (hasOp(call, 'update')) return (opArgs(call, 'update')![0] as Record<string, unknown>).stage_name === '受注' ? d1.promise : d2.promise
+      return { data: [opp({ id: 'a' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+    let p1: Promise<void> | undefined
+    let p2: Promise<void> | undefined
+    act(() => { p1 = result.current.updateOpportunity('a', { stage_name: '受注' }) })
+    await waitFor(() => expect(result.current.opportunities[0].stage_name).toBe('受注'))
+    act(() => { p2 = result.current.updateOpportunity('a', { stage_name: '対応待ち' }) })
+    await waitFor(() => expect(result.current.opportunities[0].stage_name).toBe('対応待ち'))
+    d1.resolve({ data: opp({ id: 'a', stage_name: '受注', is_closed: true, is_won: true, probability: 100, forecast_category: 'Closed' }), error: null })
+    await act(async () => { await p1 })
+    expect(result.current.opportunities[0]).toMatchObject({ stage_name: '対応待ち', is_closed: false, is_won: false, probability: 20, forecast_category: 'Pipeline' })
+    d2.resolve({ data: opp({ id: 'a', stage_name: '対応待ち', probability: 20 }), error: null })
+    await act(async () => { await p2 })
   })
 
   it('商談名を空にする更新は通信せず断る', async () => {
