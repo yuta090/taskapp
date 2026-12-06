@@ -472,6 +472,8 @@ describe('useCrmOpportunities — 直す・消す（楽観的）', () => {
     resolvers[0]({ data: opp({ id: 'a', stage_name: '受注', probability: 90 }), error: null })
     await act(async () => { await p1 })
     await waitFor(() => expect(resolvers).toHaveLength(2))
+    // 先の更新が終わっても、後の更新が通信中のあいだは確認を出したまま
+    expect(fire()).toBe(true)
     resolvers[1]({ data: opp({ id: 'a', stage_name: '受注', probability: 75 }), error: null })
     await act(async () => { await p2 })
     await waitFor(() => expect(fire()).toBe(false))
