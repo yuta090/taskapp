@@ -64,6 +64,17 @@ export function sortPicklistRows<T extends { sort_order: number; api_name: strin
   return [...rows].sort((a, b) => a.sort_order - b.sort_order || a.api_name.localeCompare(b.api_name))
 }
 
+/** 押した時点で隣にいた行（partner）が、今の並びでも指の方向に隣り合っているときだけ、その 2 行を入れ替えた並びを返す。離れた・知らない id は null */
+export function swapWithPartner(ids: readonly string[], id: string, partner: string, direction: 'up' | 'down'): string[] | null {
+  const index = ids.indexOf(id)
+  if (index < 0) return null
+  const target = direction === 'up' ? index - 1 : index + 1
+  if (target < 0 || target >= ids.length || ids[target] !== partner) return null
+  const next = [...ids]
+  ;[next[index], next[target]] = [next[target], next[index]]
+  return next
+}
+
 /** id の並びの中で、id を 1 つ上げる・下げた並びを返す。端・知らない id は null（何もしない） */
 export function moveId(ids: readonly string[], id: string, direction: 'up' | 'down'): string[] | null {
   const index = ids.indexOf(id)

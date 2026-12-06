@@ -64,7 +64,8 @@
 --
 -- 冪等: 関数は create or replace、トリガーは create or replace、権限は毎回 revoke → grant をやり直す。
 -- 当て方: 新しい関数を足し、商談のトリガー関数を差し替え、3 つの表にトリガーを付ける。既存の行は変えない。
---   3 つの表への書き込みを数秒止める（share row exclusive。待つのは 3 秒まで。取れなければ migration ごと失敗するので流し直す）。
+--   3 つの表への書き込みを短く止める（share row exclusive。待たずに取りに行き〈nowait〉、取れなければ migration ごと失敗する。
+--   失敗したら時間を置いて、もう一度当てる）。
 --   先に migration、そのあとコード（コードが先だと、まだ無い関数を画面が呼ぶ）。
 -- 不可逆な点: なし（ロールバックは末尾）。
 -- =============================================================================
@@ -79,10 +80,14 @@ declare
   v_name text;
 begin
   set local lock_timeout = '3s';
-  -- 順番はリードの変換（リード → 商談 → 活動の順に書く）と同じ。逆に取ると、再実行のときに変換とデッドロックする
+  -- 取れなければ待たずに失敗する（nowait）。待つと、すでに押さえた表を持ったまま次の表を待つことになり、
+  -- 逆の順に取る処理とデッドロックしうる（例: 商談の削除は、商談の表を押さえたあと、リードの外部キー
+  -- （ON DELETE SET NULL）で crm_leads の更新を待つ。ここは crm_leads → crm_opportunities の順）。
+  -- 失敗したら migration 全体が戻る（単一トランザクション）。時間を置いて、もう一度当てる（冪等）。
+  -- 順番はリードの変換（リード → 商談 → 活動の順に書く）と同じにそろえてある
   -- （設定の関数は 1 つの表しか押さえないので、ほかの順序とは交わらない）
   foreach v_name in array array['crm_leads', 'crm_opportunities', 'crm_activities'] loop
-    execute format('lock table public.%I in share row exclusive mode', v_name);
+    execute format('lock table public.%I in share row exclusive mode nowait', v_name);
   end loop;
 end $$;
 

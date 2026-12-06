@@ -135,6 +135,27 @@ SQL
   fi
   CST="$(psql "$conn" -qtA -c "select status || ':' || is_converted::text from public.crm_leads where id = '$CLX'")"
   if [ "$CST" = "取引開始済み:true" ]; then echo "PASS[conc_lead_converted]: $CST" >> "$RES"; else echo "FAIL[conc_lead_converted]: got $CST" >> "$RES"; fi
+
+  # migration の当て方: 商談の表が使われている間は、待たずに全体が失敗し（nowait）、空いたら当たる
+  #   待つと、リード → 商談の順に表を取る migration が、商談 → リードの順に取る商談の削除とデッドロックしうる
+  psql "$conn" -qtA -v ON_ERROR_STOP=1 > "$WORK/nw_c.out" 2>&1 <<SQL &
+begin;
+lock table public.crm_opportunities in row exclusive mode;
+select pg_sleep(4);
+commit;
+SQL
+  pid_nw=$!
+  sleep 0.7
+  nw_start=$(date +%s)
+  if apply_tx "$TARGET" 2> "$WORK/nw_apply.err"; then nw_ok=1; else nw_ok=0; fi
+  nw_sec=$(( $(date +%s) - nw_start ))
+  wait "$pid_nw" || true
+  if [ "$nw_ok" = "0" ] && grep -q "could not obtain lock" "$WORK/nw_apply.err" && [ "$nw_sec" -lt 3 ]; then
+    echo "PASS[conc_migration_nowait]: failed in ${nw_sec}s without waiting" >> "$RES"
+  else
+    echo "FAIL[conc_migration_nowait]: ok=$nw_ok sec=$nw_sec $(head -c 300 "$WORK/nw_apply.err" | tr '\n' ' ')" >> "$RES"
+  fi
+  if apply_tx "$TARGET" 2> "$WORK/nw_apply2.err"; then echo "PASS[conc_migration_reapply_after]: applied" >> "$RES"; else echo "FAIL[conc_migration_reapply_after]: $(head -c 300 "$WORK/nw_apply2.err" | tr '\n' ' ')" >> "$RES"; fi
 fi
 NPASS="$(grep -c '^PASS\[' "$RES" || true)"
 NFAIL="$(grep -c '^FAIL\[' "$RES" || true)"

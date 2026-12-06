@@ -141,6 +141,15 @@ describe('PicklistSettings — 権限・タブ', () => {
     expect(screen.getByText('選択肢を読み込めませんでした')).toBeInTheDocument()
   })
 
+  it('並べ替えに失敗したあとの取り直しも失敗したら、未保存かもしれない一覧は隠し、エラーと「もう一度読み込む」を出す', () => {
+    const refetch = vi.fn()
+    setup({ stage: [stage()] }, { isRefetchError: true, refetch })
+    expect(screen.getByText('最新の並びを読み込めませんでした')).toBeInTheDocument()
+    expect(screen.queryByLabelText('提案の表示名')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'もう一度読み込む' }))
+    expect(refetch).toHaveBeenCalledTimes(1)
+  })
+
   it('1 件も無ければ案内を出す', () => {
     setup({ stage: [] })
     expect(screen.getByText('まだ選択肢がありません')).toBeInTheDocument()

@@ -8,6 +8,7 @@ import {
   validateProbability,
   picklistErrorMessage,
   moveId,
+  swapWithPartner,
   sortPicklistRows,
 } from '@/lib/crm/picklistSettings'
 
@@ -102,6 +103,30 @@ describe('moveId', () => {
   it('元の配列を書き換えない', () => {
     const ids = ['a', 'b']
     moveId(ids, 'b', 'up')
+    expect(ids).toEqual(['a', 'b'])
+  })
+})
+
+describe('swapWithPartner', () => {
+  it('押した時点の隣（partner）が今も隣り合っていれば、その 2 行を入れ替える', () => {
+    expect(swapWithPartner(['a', 'b', 'c'], 'b', 'a', 'up')).toEqual(['b', 'a', 'c'])
+    expect(swapWithPartner(['a', 'b', 'c'], 'b', 'c', 'down')).toEqual(['a', 'c', 'b'])
+  })
+
+  it('別の人が並べ替えて partner が離れた・向きが逆になったときは null（別の行と入れ替えない）', () => {
+    // 画面は A,B,C,D で「B を下へ」（相手は C）。DB は A,C,B,D になっていた
+    expect(swapWithPartner(['a', 'c', 'b', 'd'], 'b', 'c', 'down')).toBeNull()
+    expect(swapWithPartner(['a', 'b', 'x', 'c'], 'b', 'c', 'down')).toBeNull()
+  })
+
+  it('端・知らない id は null', () => {
+    expect(swapWithPartner(['a', 'b'], 'a', 'b', 'up')).toBeNull()
+    expect(swapWithPartner(['a', 'b'], 'z', 'a', 'up')).toBeNull()
+  })
+
+  it('元の配列を書き換えない', () => {
+    const ids = ['a', 'b']
+    swapWithPartner(ids, 'b', 'a', 'up')
     expect(ids).toEqual(['a', 'b'])
   })
 })

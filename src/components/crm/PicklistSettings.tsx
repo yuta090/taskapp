@@ -344,7 +344,7 @@ function PicklistRowItem({
 export function PicklistSettings({ spaceId, canRead }: { spaceId: string; canRead: boolean }) {
   const [kind, setKind] = useState<PicklistKind>('stage')
   // CRM を見られない人には、一覧が RLS で空になる。取りに行かず、断りだけを出す
-  const { rows, isPending, isLoadingError, createRow, updateRow, deleteRow, moveRow } = useCrmPicklistSettings({
+  const { rows, isPending, isLoadingError, isRefetchError, refetch, createRow, updateRow, deleteRow, moveRow } = useCrmPicklistSettings({
     spaceId,
     kind,
     enabled: canRead,
@@ -458,8 +458,18 @@ export function PicklistSettings({ spaceId, canRead }: { spaceId: string; canRea
         })}
       </div>
 
-      {isLoadingError ? (
-        <p className="mt-3 text-xs text-red-600">選択肢を読み込めませんでした</p>
+      {isLoadingError || isRefetchError ? (
+        // 取り直しに失敗したときは、手元の一覧（未保存の並びかもしれない）を隠し、取り直せるようにする
+        <div className="mt-3 flex items-center gap-3">
+          <p className="text-xs text-red-600">{isRefetchError ? '最新の並びを読み込めませんでした' : '選択肢を読み込めませんでした'}</p>
+          <button
+            type="button"
+            onClick={() => refetch()}
+            className="h-7 px-3 text-xs font-medium rounded-md border border-gray-200 text-gray-700 hover:bg-gray-50"
+          >
+            もう一度読み込む
+          </button>
+        </div>
       ) : isPending ? (
         <div className="mt-3 h-16 rounded-md bg-gray-100" aria-hidden />
       ) : rows.length === 0 ? (

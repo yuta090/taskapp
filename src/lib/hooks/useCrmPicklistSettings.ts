@@ -5,7 +5,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
-import { moveId, PICKLIST_KINDS, sortPicklistRows, type PicklistKind } from '@/lib/crm/picklistSettings'
+import { moveId, PICKLIST_KINDS, sortPicklistRows, swapWithPartner, type PicklistKind } from '@/lib/crm/picklistSettings'
 import { localTimestamp } from '@/lib/crm/time'
 import type { CrmLeadStatus, CrmOpportunityStage, CrmTaskStatus } from '@/types/database'
 
@@ -52,6 +52,10 @@ export interface UseCrmPicklistSettingsResult {
   /** 一度も取れていない（キャッシュも無い）間だけ true */
   isPending: boolean
   isLoadingError: boolean
+  /** 取り直しに失敗した（手元の一覧は未保存の並びかもしれない。画面は一覧を隠し、取り直せるようにする） */
+  isRefetchError: boolean
+  /** 一覧を取り直す */
+  refetch: () => void
   error: Error | null
   /** 足す。DB が決める id・並びが要るので、返ってきてから一覧に足す（失敗は例外） */
   createRow: (input: CreatePicklistRowInput) => Promise<PicklistRow>
@@ -185,6 +189,11 @@ function takeSlot(key: string): SaveSlot {
   }
 }
 
+/** 押した行の隣が、保存の直前には変わっていた（DB の 40001 と同じ出し方で画面に出す） */
+function moveConflictError(): Error & { code: string } {
+  return Object.assign(new Error('picklist: ほかの人が並びを変えました。最新の並びを表示しました'), { code: '40001' })
+}
+
 async function fetchRows(supabase: SupabaseClient, kind: PicklistKind, spaceId: string): Promise<PicklistRow[]> {
   const { data, error } = await supabase
     .from(TABLES[kind])
@@ -218,7 +227,7 @@ export function useCrmPicklistSettings({
 
   const queryKey = queryKeyOf(kind, spaceId)
 
-  const { data, isPending, isLoadingError, error } = useQuery<PicklistRow[]>({
+  const { data, isPending, isLoadingError, isRefetchError, refetch, error } = useQuery<PicklistRow[]>({
     queryKey,
     queryFn: () => fetchRows(supabase, kind, spaceId),
     enabled: enabled && !!spaceId,
@@ -373,15 +382,15 @@ export function useCrmPicklistSettings({
       const slot = takeSlot(queueKey)
       try {
         await cancelInFlightList()
-        // 画面には押した時点ですぐ反映する（見せるだけ。DB に送る並びには使わない）
+        // 画面には押した時点ですぐ反映する（見せるだけ）。入れ替える相手も、このとき見えていた並びから決めて持つ
         const shown = sortPicklistRows(queryClient.getQueryData<PicklistRow[]>(queryKey) ?? EMPTY_ROWS).map((r) => r.id)
         const shownIds = moveId(shown, id, direction)
-        if (shownIds) {
-          const orderOf = new Map(shownIds.map((rid, i) => [rid, i + 1]))
-          patchList((list) => list.map((r) => (orderOf.has(r.id) ? { ...r, sort_order: orderOf.get(r.id) as number } : r)))
-        }
+        if (!shownIds) return
+        const partner = shown[shown.indexOf(id) + (direction === 'up' ? -1 : 1)]
+        const orderOf = new Map(shownIds.map((rid, i) => [rid, i + 1]))
+        patchList((list) => list.map((r) => (orderOf.has(r.id) ? { ...r, sort_order: orderOf.get(r.id) as number } : r)))
 
-        // 前の保存（足す・消す・並べ替える）が終わってから、DB の今の並びを読み、それを基に並べ替える。
+        // 前の保存（足す・消す・並べ替える）が終わってから、DB の今の並びを読む。
         // 手元の一覧は、あとの保存の先取り（消した行が無い）や失敗した並びを含むので、送る並びには使わない
         await slot.previous
         const { data: dbRows, error: readError } = await supabase
@@ -392,8 +401,10 @@ export function useCrmPicklistSettings({
           .order('api_name', { ascending: true })
         if (readError) throw readError
         const seenIds = ((dbRows ?? []) as Array<{ id: string }>).map((r) => r.id)
-        const ids = moveId(seenIds, id, direction)
-        if (!ids) return
+        // 押した相手が今も指の方向に隣り合っているときだけ、その 2 行を入れ替える。
+        // 別の人が先に並べ替えていたら、別の行と入れ替えてしまわないよう、送らずに競合とする
+        const ids = swapWithPartner(seenIds, id, partner, direction)
+        if (!ids) throw moveConflictError()
 
         // 全件の id を新しい順に並べて、1 回の RPC で並べ替える（DB は 1 から振り直す。途中で止まって半端な並びにならない）
         // 読んだ並び（p_prev_ids）も渡す。そのあいだにほかの人が並べ替えた・足した・消したなら、DB が 40001 で断る
@@ -417,12 +428,14 @@ export function useCrmPicklistSettings({
       rows,
       isPending: !!spaceId && isPending && !data,
       isLoadingError,
+      isRefetchError,
+      refetch: () => void refetch(),
       error: error ?? null,
       createRow,
       updateRow,
       deleteRow,
       moveRow,
     }),
-    [rows, spaceId, isPending, data, isLoadingError, error, createRow, updateRow, deleteRow, moveRow]
+    [rows, spaceId, isPending, data, isLoadingError, isRefetchError, refetch, error, createRow, updateRow, deleteRow, moveRow]
   )
 }

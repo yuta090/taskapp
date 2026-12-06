@@ -41,16 +41,16 @@ const KEYS: Record<PicklistKind, (s: string) => readonly unknown[]> = {
   task_status: crmQueryKeys.taskStatuses,
 }
 
-function setup(kind: PicklistKind, rows: Row[], extra: (qc: QueryClient) => void = () => {}) {
+function setup(kind: PicklistKind, rows: Row[], extra: (qc: QueryClient) => void = () => {}, enabled = false) {
   // db: 「DB の今の中身」（一覧の取得・並べ替えの前の並びの読み取りは、ここから返す）
-  const db = { rows }
-  const mock = makeSupabaseMock(() => ({ data: [...db.rows].sort((x, y) => x.sort_order - y.sort_order || x.api_name.localeCompare(y.api_name)), error: null }))
+  const db = { rows, failFetch: false }
+  const mock = makeSupabaseMock(() => db.failFetch ? { data: null, error: { message: 'down' } } : ({ data: [...db.rows].sort((x, y) => x.sort_order - y.sort_order || x.api_name.localeCompare(y.api_name)), error: null }))
   mocks.client = mock.client
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   qc.setQueryData(KEYS[kind](SPACE), rows)
   extra(qc)
   const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>
-  const { result } = renderHook(() => useCrmPicklistSettings({ spaceId: SPACE, kind, enabled: false }), { wrapper })
+  const { result } = renderHook(() => useCrmPicklistSettings({ spaceId: SPACE, kind, enabled }), { wrapper })
   const cached = () => qc.getQueryData<Row[]>(KEYS[kind](SPACE)) ?? []
   const order = () => [...cached()].sort((a, b) => a.sort_order - b.sort_order).map((r) => r.id)
   return { mock, qc, result, cached, order, db }
@@ -237,7 +237,7 @@ describe('useCrmPicklistSettings.moveRow', () => {
       first = result.current.moveRow('c', 'up').catch((e) => {
         caught = e
       })
-      second = result.current.moveRow('a', 'up')
+      second = result.current.moveRow('a', 'down')
       await flush()
     })
     // 通信の途中で、別の人が a と b を入れ替えた（DB は b, a, c になる）
@@ -248,13 +248,82 @@ describe('useCrmPicklistSettings.moveRow', () => {
       await flush()
     })
     expect(caught).toMatchObject({ code: '40001' })
-    // 2 回目は DB の今の並び（b, a, c）を読み、そこから a を上へ
+    // 2 回目は DB の今の並び（b, a, c）を読み、画面で見えていた相手（c）と入れ替える
     expect(mock.rpcCalls).toHaveLength(2)
-    expect(mock.rpcCalls[1].args).toEqual({ p_space: SPACE, p_ids: ['a', 'b', 'c'], p_prev_ids: ['b', 'a', 'c'] })
+    expect(mock.rpcCalls[1].args).toEqual({ p_space: SPACE, p_ids: ['b', 'c', 'a'], p_prev_ids: ['b', 'a', 'c'] })
     await act(async () => {
       await second
     })
-    expect(db.rows.sort((x, y) => x.sort_order - y.sort_order).map((r) => r.id)).toEqual(['a', 'b', 'c'])
+    expect(db.rows.sort((x, y) => x.sort_order - y.sort_order).map((r) => r.id)).toEqual(['b', 'c', 'a'])
+  })
+
+  it('画面で見えていた相手が、DB では隣にいなければ、別の行と入れ替えず RPC を送らない（競合として扱う）', async () => {
+    // 画面は A,B,C,D。「B を下へ」を押した時点の相手は C。ところが DB は A,C,B,D になっていた
+    const rows = [stage('a', 1), stage('b', 2), stage('c', 3), stage('d', 4)]
+    const { mock, db, result } = setup('stage', rows)
+    installFakeDb(mock, db)
+    db.rows = [stage('a', 1), stage('c', 2), stage('b', 3), stage('d', 4)]
+    let caught: unknown
+    await act(async () => {
+      await result.current.moveRow('b', 'down').catch((e) => {
+        caught = e
+      })
+    })
+    expect(mock.rpcCalls).toHaveLength(0)
+    expect(caught).toMatchObject({ code: '40001' })
+    expect((caught as Error).message).toContain('ほかの人が並びを変えました')
+  })
+
+  it('画面で見えていた相手が、DB でも隣にいれば、その相手と入れ替えて送る（前の並びは読み直した順）', async () => {
+    const rows = [stage('a', 1), stage('b', 2), stage('c', 3), stage('d', 4)]
+    const { mock, db, result } = setup('stage', rows)
+    installFakeDb(mock, db)
+    // DB では a が末尾へ動いたが、b と c は隣のまま
+    db.rows = [stage('b', 1), stage('c', 2), stage('d', 3), stage('a', 4)]
+    await act(async () => {
+      await result.current.moveRow('b', 'down')
+    })
+    expect(mock.rpcCalls).toEqual([{ name: 'rpc_crm_stage_reorder', args: { p_space: SPACE, p_ids: ['c', 'b', 'd', 'a'], p_prev_ids: ['b', 'c', 'd', 'a'] } }])
+  })
+
+  it('一覧を読んでいる状態で、並べ替えが失敗しても、読み直しが成功すれば画面は DB の並びに戻る', async () => {
+    const rows = [stage('a', 1), stage('b', 2), stage('c', 3), stage('d', 4)]
+    const { mock, db, result, order, qc } = setup('stage', rows, () => {}, true)
+    installFakeDb(mock, db)
+    await waitFor(() => expect(qc.isFetching()).toBe(0))
+    // 画面は A,B,C,D → 「B を下へ」で A,C,B,D と見せるが、DB は A,C,D,B（相手の C が B の隣にいない）
+    db.rows = [stage('a', 1), stage('c', 2), stage('d', 3), stage('b', 4)]
+    await act(async () => {
+      await result.current.moveRow('b', 'down').catch(() => {})
+    })
+    await waitFor(() => expect(order()).toEqual(['a', 'c', 'd', 'b']))
+    expect(qc.isFetching()).toBe(0)
+    expect(result.current.isRefetchError).toBe(false)
+  })
+
+  it('一覧を読んでいる状態で、並べ替えが失敗し、読み直しも失敗したら、エラーを出し、やり直せる（保存していない並びのまま編集させない）', async () => {
+    const rows = [stage('a', 1), stage('b', 2), stage('c', 3), stage('d', 4)]
+    const { mock, db, result, order, qc } = setup('stage', rows, () => {}, true)
+    installFakeDb(mock, db)
+    await waitFor(() => expect(qc.isFetching()).toBe(0))
+    // 画面は A,B,C,D → 「B を下へ」で A,C,B,D と見せるが、DB は A,C,D,B（相手の C が B の隣にいない）
+    db.rows = [stage('a', 1), stage('c', 2), stage('d', 3), stage('b', 4)]
+    await act(async () => {
+      await result.current.moveRow('b', 'down').catch(() => {})
+    })
+    // 読み直しも失敗させる
+    db.failFetch = true
+    await act(async () => {
+      await result.current.refetch()
+    })
+    await waitFor(() => expect(result.current.isRefetchError).toBe(true))
+    // やり直し: 通信が戻れば、DB の並びに直る
+    db.failFetch = false
+    await act(async () => {
+      result.current.refetch()
+    })
+    await waitFor(() => expect(result.current.isRefetchError).toBe(false))
+    expect(order()).toEqual(['a', 'c', 'd', 'b'])
   })
 
   it('端の並べ替え（何もしない）が間に入っても、あとの保存は前の保存が終わるまで送らない（追い越さない）', async () => {
