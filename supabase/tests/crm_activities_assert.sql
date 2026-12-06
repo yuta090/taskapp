@@ -725,7 +725,7 @@ select test.check('fp_authenticated_crm_functions', (
      and has_function_privilege('authenticated', p.oid, 'execute')), 'app_list_readable_crm_spaces,crm_check_custom_fields,crm_merge_custom_fields,crm_update_record,rpc_api_key_set_crm_enabled,rpc_crm_custom_field_def_create,rpc_crm_custom_field_def_delete,rpc_crm_custom_field_def_reorder,rpc_crm_custom_field_def_update,rpc_crm_enable_space,rpc_crm_import,rpc_crm_lead_convert,rpc_crm_lead_status_create,rpc_crm_lead_status_delete,rpc_crm_lead_status_reorder,rpc_crm_lead_status_update,rpc_crm_search,rpc_crm_stage_create,rpc_crm_stage_delete,rpc_crm_stage_reorder,rpc_crm_stage_update,rpc_crm_task_status_create,rpc_crm_task_status_delete,rpc_crm_task_status_reorder,rpc_crm_task_status_update');
 select test.check('fp_derive_definer', (select format('definer=%s lang=%s config=%s', p.prosecdef, l.lanname, array_to_string(p.proconfig, ';'))
   from pg_proc p join pg_language l on l.oid = p.prolang
-  where p.oid = to_regprocedure('public.crm_activities_derive()')), 'definer=t lang=plpgsql config=search_path=public');
+  where p.oid = to_regprocedure('public.crm_activities_derive()')), 'definer=t lang=plpgsql config=search_path=pg_catalog, pg_temp');
 select test.check('fp_follow_definer', (select format('definer=%s lang=%s config=%s', p.prosecdef, l.lanname, array_to_string(p.proconfig, ';'))
   from pg_proc p join pg_language l on l.oid = p.prolang
   where p.oid = to_regprocedure('public.crm_activities_follow_account()')), 'definer=t lang=plpgsql config=search_path=public');

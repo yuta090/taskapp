@@ -16,6 +16,7 @@
 --   7) 追従と他のトリガー（custom_fields・change_log・活動の派生）
 --   8) 実行権・表の権限・カタログ・最後の 1 件
 --   9) codex 1 周目の是正（再有効化・無効なフェーズの入口・並べ替えの古さ・参照する行のロック）
+--  10) codex 2 周目の是正（越境の確認・search_path）
 -- =============================================================================
 set client_min_messages = notice;
 
@@ -641,15 +642,15 @@ select test.check('fp_internal_not_callable', (
   select string_agg(test.fn_priv(r, f), ',') from unnest(array['authenticated', 'anon', 'service_role']) r,
     unnest(array['public.crm_picklist_authorize(uuid)', 'public.crm_picklist_check(text,uuid)', 'public.crm_picklist_in_use(text,uuid,text)',
                  'public.crm_picklist_lock_users(text)', 'public.crm_picklist_serialize(text,uuid)', 'public.crm_picklist_text(text,text)',
-                 'public.crm_untouch_on_rename()']) f),
-  'false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false');
+                 'public.crm_untouch_on_rename()', 'public.crm_picklist_assign_guard(uuid,uuid,text)']) f),
+  'false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false');
 select test.check('fp_definer_search_path', (
   select string_agg(p.proname || ':' || p.prosecdef::text || ':' || coalesce(array_to_string(p.proconfig, ','), ''), ',' order by p.proname)
     from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname ~ '^rpc_crm_(stage|lead_status|task_status)_(create|update|delete|reorder)$'),
   'rpc_crm_lead_status_create:true:search_path=pg_catalog, pg_temp,rpc_crm_lead_status_delete:true:search_path=pg_catalog, pg_temp,rpc_crm_lead_status_reorder:true:search_path=pg_catalog, pg_temp,rpc_crm_lead_status_update:true:search_path=pg_catalog, pg_temp,rpc_crm_stage_create:true:search_path=pg_catalog, pg_temp,rpc_crm_stage_delete:true:search_path=pg_catalog, pg_temp,rpc_crm_stage_reorder:true:search_path=pg_catalog, pg_temp,rpc_crm_stage_update:true:search_path=pg_catalog, pg_temp,rpc_crm_task_status_create:true:search_path=pg_catalog, pg_temp,rpc_crm_task_status_delete:true:search_path=pg_catalog, pg_temp,rpc_crm_task_status_reorder:true:search_path=pg_catalog, pg_temp,rpc_crm_task_status_update:true:search_path=pg_catalog, pg_temp');
 select test.check('fp_single_overload', (
   select count(*)::text from pg_proc p where p.pronamespace = 'public'::regnamespace
-     and (p.proname ~ '^rpc_crm_(stage|lead_status|task_status)_(create|update|delete|reorder)$' or p.proname like 'crm_picklist_%' or p.proname = 'crm_untouch_on_rename')), '20');
+     and (p.proname ~ '^rpc_crm_(stage|lead_status|task_status)_(create|update|delete|reorder)$' or p.proname like 'crm_picklist_%' or p.proname = 'crm_untouch_on_rename')), '21');
 select test.check('tp_stage_select', test.tbl_priv('authenticated', 'public.crm_opportunity_stages', 'select'), 'true');
 select test.check('tp_no_write', (
   select string_agg(test.tbl_priv('authenticated', t, p), ',') from unnest(array['public.crm_opportunity_stages', 'public.crm_lead_statuses', 'public.crm_task_statuses']) t,
@@ -823,5 +824,88 @@ select test.check('lk_task_update_other_column_free', test.lock_probe('crm_task_
 select test.check('lk_convert_pick', test.lock_probe('crm_lead_statuses', test.pid('crm_lead_statuses', :'S1', '取引開始済み'), format(
   'select public._crm_lead_convert_impl(%L::uuid, %L::uuid, null, %L, false, null, null)', :'sadm', :'LD4', 'ロック変換')), 'free>locked:55P03');
 drop extension dblink;
+
+-- -----------------------------------------------------------------------------
+-- 10) codex 2 周目の是正: 越境の確認（権限の無い space・二要素認証が未確認の人に、選択肢の有無・有効無効を漏らさない）
+--     フェーズの有無・有効無効にかかわらず、RLS と同じ 42501 になること。書ける人・service_role・postgres には、従来どおりの理由を返す
+-- -----------------------------------------------------------------------------
+select test.check('g_setup_madm_access', test.pg(format(
+  'insert into public.crm_space_access (space_id, org_id, user_id, can_write) values (%L,%L,%L,true) on conflict do nothing', :'S1', :'O1', :'madm')), 'rows:1');
+
+create or replace function test.g_opp(p_role text, p_uid text, p_stage text, p_aal text default 'aal1') returns text language sql as $$
+  select test.as(p_role, p_uid, format('insert into public.crm_opportunities (space_id, org_id, name, stage_name) values (%L,%L,%L,%L)',
+    'b1000000-0000-0000-0000-000000000001', 'a1000000-0000-0000-0000-000000000001', '越境の確認', p_stage), p_aal)
+$$;
+create or replace function test.g_lead(p_role text, p_uid text, p_status text, p_aal text default 'aal1') returns text language sql as $$
+  select test.as(p_role, p_uid, format('insert into public.crm_leads (space_id, org_id, last_name, company, status) values (%L,%L,%L,%L,%L)',
+    'b1000000-0000-0000-0000-000000000001', 'a1000000-0000-0000-0000-000000000001', '越境', '越境商事', p_status), p_aal)
+$$;
+create or replace function test.g_task(p_role text, p_uid text, p_status text, p_aal text default 'aal1') returns text language sql as $$
+  select test.as(p_role, p_uid, format('insert into public.crm_activities (space_id, org_id, sobject, subject, status, what_account_id) values (%L,%L,''Task'',%L,%L,%L)',
+    'b1000000-0000-0000-0000-000000000001', 'a1000000-0000-0000-0000-000000000001', '越境', p_status, '94100000-0000-0000-0000-000000000001'), p_aal)
+$$;
+-- 取り込み済みの行の付け替え: 読めて書ける商談を、別の space に動かそうとする
+select test.check('g_opp_ro_base', test.cnt('crm_opportunities', :'S1') ~ '^[0-9]+$', 'true');
+
+-- 10a) 書けない人（読むだけ・別の組織・別 space の管理者・相手先）は、フェーズが有効・無効・無い・指定なしのどれでも 42501
+select test.check('g_opp_ro', concat_ws(',', test.g_opp('authenticated', :'ro', '調査'), test.g_opp('authenticated', :'ro', '無効B'),
+  test.g_opp('authenticated', :'ro', '存在しない'), test.g_opp('authenticated', :'ro', null)), 'error:42501,error:42501,error:42501,error:42501');
+select test.check('g_opp_o2', concat_ws(',', test.g_opp('authenticated', :'o2', '調査'), test.g_opp('authenticated', :'o2', '無効B'),
+  test.g_opp('authenticated', :'o2', '存在しない'), test.g_opp('authenticated', :'o2', null)), 'error:42501,error:42501,error:42501,error:42501');
+select test.check('g_opp_s2adm', concat_ws(',', test.g_opp('authenticated', :'s2adm', '調査'), test.g_opp('authenticated', :'s2adm', '無効B'),
+  test.g_opp('authenticated', :'s2adm', '存在しない')), 'error:42501,error:42501,error:42501');
+select test.check('g_opp_client', concat_ws(',', test.g_opp('authenticated', :'cl', '無効B'), test.g_opp('authenticated', :'cl', '存在しない')), 'error:42501,error:42501');
+select test.check('g_opp_no_user', concat_ws(',', test.g_opp('authenticated', null, '無効B'), test.g_opp('authenticated', null, '存在しない')), 'error:42501,error:42501');
+select test.check('g_lead_ro', concat_ws(',', test.g_lead('authenticated', :'ro', 'フォロー中'), test.g_lead('authenticated', :'ro', '取引開始済み'),
+  test.g_lead('authenticated', :'ro', '存在しない'), test.g_lead('authenticated', :'ro', null)), 'error:42501,error:42501,error:42501,error:42501');
+select test.check('g_lead_o2', concat_ws(',', test.g_lead('authenticated', :'o2', 'フォロー中'), test.g_lead('authenticated', :'o2', '取引開始済み'),
+  test.g_lead('authenticated', :'o2', '存在しない')), 'error:42501,error:42501,error:42501');
+select test.check('g_lead_s2adm', concat_ws(',', test.g_lead('authenticated', :'s2adm', '取引開始済み'), test.g_lead('authenticated', :'s2adm', '存在しない')), 'error:42501,error:42501');
+select test.check('g_task_ro', concat_ws(',', test.g_task('authenticated', :'ro', '作業中'), test.g_task('authenticated', :'ro', '存在しない'),
+  test.g_task('authenticated', :'ro', null)), 'error:42501,error:42501,error:42501');
+select test.check('g_task_o2', concat_ws(',', test.g_task('authenticated', :'o2', '作業中'), test.g_task('authenticated', :'o2', '存在しない')), 'error:42501,error:42501');
+select test.check('g_task_s2adm', concat_ws(',', test.g_task('authenticated', :'s2adm', '作業中'), test.g_task('authenticated', :'s2adm', '存在しない')), 'error:42501,error:42501');
+
+-- 10b) 二要素認証が未確認（登録済みで aal1）の人は、書ける権限があっても 42501。aal2 になれば、書ける人と同じ理由が返る
+select test.check('g_opp_mfa_aal1', concat_ws(',', test.g_opp('authenticated', :'madm', '調査'), test.g_opp('authenticated', :'madm', '無効B'),
+  test.g_opp('authenticated', :'madm', '存在しない')), 'error:42501,error:42501,error:42501');
+select test.check('g_lead_mfa_aal1', concat_ws(',', test.g_lead('authenticated', :'madm', 'フォロー中'), test.g_lead('authenticated', :'madm', '取引開始済み'),
+  test.g_lead('authenticated', :'madm', '存在しない')), 'error:42501,error:42501,error:42501');
+select test.check('g_task_mfa_aal1', concat_ws(',', test.g_task('authenticated', :'madm', '作業中'), test.g_task('authenticated', :'madm', '存在しない')), 'error:42501,error:42501');
+select test.check('g_opp_mfa_aal2', concat_ws(',', test.g_opp('authenticated', :'madm', '調査', 'aal2'), test.g_opp('authenticated', :'madm', '無効B', 'aal2'),
+  test.g_opp('authenticated', :'madm', '存在しない', 'aal2')), 'rows:1,error:22023,error:23503');
+
+-- 10c) 書ける人・service_role・postgres には、従来どおりの理由（有効なら通る・無効は 22023・無い名前は 23503・状況の食い違いは 22023）
+select test.check('g_opp_writer', concat_ws(',', test.g_opp('authenticated', :'wr', '調査'), test.g_opp('authenticated', :'wr', '無効B'),
+  test.g_opp('authenticated', :'wr', '存在しない')), 'rows:1,error:22023,error:23503');
+select test.check('g_lead_writer', concat_ws(',', test.g_lead('authenticated', :'wr', 'フォロー中'), test.g_lead('authenticated', :'wr', '取引開始済み'),
+  test.g_lead('authenticated', :'wr', null)), 'rows:1,error:22023,rows:1');
+select test.check('g_task_writer', concat_ws(',', test.g_task('authenticated', :'wr', '作業中'), test.g_task('authenticated', :'wr', null)), 'rows:1,rows:1');
+select test.check('g_opp_service_role', concat_ws(',', test.g_opp('service_role', null, '調査'), test.g_opp('service_role', null, '無効B'),
+  test.g_opp('service_role', null, '存在しない')), 'rows:1,error:22023,error:23503');
+select test.check('g_lead_service_role', concat_ws(',', test.g_lead('service_role', null, 'フォロー中'), test.g_lead('service_role', null, '取引開始済み')), 'rows:1,error:22023');
+select test.check('g_opp_postgres', concat_ws(',', test.pg(format('insert into public.crm_opportunities (space_id, org_id, name, stage_name) values (%L,%L,%L,%L)', :'S1', :'O1', '越境 postgres', '調査')),
+  test.pg(format('insert into public.crm_opportunities (space_id, org_id, name, stage_name) values (%L,%L,%L,%L)', :'S1', :'O1', '越境 postgres', '無効B'))), 'rows:1,error:22023');
+
+-- 10d) 権限の無い space へ付け替える更新も、選択肢を読む前に 42501（space の付け替えは、元々 RLS が断る）
+select test.check('g_opp_move_space', test.as('authenticated', :'wr', format(
+  'update public.crm_opportunities set space_id = %L, org_id = %L where id = %L', :'S2', :'O1', :'OP1')), 'error:42501');
+
+-- 10e) 確認済みの内部処理（リードの変換・名前の変更の追従）は、そのまま通る
+select test.check('g_internal_rename_cascade', test.cr(:'sadm', 'rpc_crm_lead_status_update', format('%L::uuid, p_api_name => %L', test.pid('crm_lead_statuses', :'S1', 'フォロー中'), 'フォロー中2')) ~ '^[0-9a-f-]{36}$', 'true');
+select test.check('g_internal_rename_back', test.cr(:'sadm', 'rpc_crm_lead_status_update', format('%L::uuid, p_api_name => %L', test.pid('crm_lead_statuses', :'S1', 'フォロー中2'), 'フォロー中')) ~ '^[0-9a-f-]{36}$', 'true');
+\set LD5 '94400000-0000-0000-0000-000000000005'
+select test.check('g_internal_convert_prep', test.pg(format('insert into public.crm_leads (id, space_id, org_id, last_name, company) values (%L,%L,%L,%L,%L)', :'LD5', :'S1', :'O1', '越境変換', '越境変換商事')), 'rows:1');
+select test.check('g_internal_convert', test.as('authenticated', :'sadm', format(
+  'select (public.rpc_crm_lead_convert(%L::uuid, null, %L, true))->>''account_created''', :'LD5', '越境の変換')), 'true');
+
+-- 10f) 差し替えた definer は、search_path を pg_catalog, pg_temp に固定している
+select test.check('g_definer_search_path', (
+  select string_agg(p.proname || ':' || p.prosecdef::text || ':' || coalesce(array_to_string(p.proconfig, ','), ''), ',' order by p.proname)
+    from pg_proc p where p.pronamespace = 'public'::regnamespace
+     and p.proname in ('crm_opportunities_sync_stage', 'crm_leads_sync_status', 'crm_activities_derive', '_crm_lead_convert_impl', 'rpc_crm_enable_space', 'crm_picklist_assign_guard')),
+  '_crm_lead_convert_impl:true:search_path=pg_catalog, pg_temp,crm_activities_derive:true:search_path=pg_catalog, pg_temp,crm_leads_sync_status:true:search_path=pg_catalog, pg_temp,crm_opportunities_sync_stage:true:search_path=pg_catalog, pg_temp,crm_picklist_assign_guard:false:search_path=pg_catalog, pg_temp,rpc_crm_enable_space:true:search_path=pg_catalog, pg_temp');
+select test.check('g_guard_not_callable', (
+  select string_agg(test.fn_priv(r, 'public.crm_picklist_assign_guard(uuid,uuid,text)'), ',') from unnest(array['authenticated', 'anon', 'service_role']) r), 'false,false,false');
 
 \echo CRM PICKLIST SETTINGS CHECKS DONE

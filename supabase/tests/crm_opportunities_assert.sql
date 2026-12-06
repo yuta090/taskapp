@@ -621,6 +621,8 @@ select test.check('bf_hand_edit_s1', test.pg(format(
 \i :target_migration
 -- 本体を差し替えた後続の migration（20261205033000_crm_opp_explicit_probability.sql）も流し直す
 \i :fix_migration
+-- さらに後続の PR13（選択肢の設定）も流し直す（商談のトリガー関数の最終の定義に戻す）
+\i :picklist_migration
 select test.check('bf_after', test.pg(format('select count(*) from public.crm_opportunity_stages where space_id = %L', :'S5')), '10');
 select test.check('bf_after_default', test.pg(format(
   'select api_name from public.crm_opportunity_stages where space_id = %L and is_default', :'S5')), '見積提出');
@@ -661,9 +663,9 @@ select test.check('fp_authenticated_crm_functions', (
    where p.pronamespace = 'public'::regnamespace and p.proname like '%crm%'
      and p.proname not like 'app\_can\_%'
      and has_function_privilege('authenticated', p.oid, 'execute')), 'app_list_readable_crm_spaces,crm_check_custom_fields,crm_merge_custom_fields,crm_update_record,rpc_api_key_set_crm_enabled,rpc_crm_custom_field_def_create,rpc_crm_custom_field_def_delete,rpc_crm_custom_field_def_reorder,rpc_crm_custom_field_def_update,rpc_crm_enable_space,rpc_crm_import,rpc_crm_lead_convert,rpc_crm_lead_status_create,rpc_crm_lead_status_delete,rpc_crm_lead_status_reorder,rpc_crm_lead_status_update,rpc_crm_search,rpc_crm_stage_create,rpc_crm_stage_delete,rpc_crm_stage_reorder,rpc_crm_stage_update,rpc_crm_task_status_create,rpc_crm_task_status_delete,rpc_crm_task_status_reorder,rpc_crm_task_status_update');
-select test.check('fp_trigger_fn_invoker', (select format('definer=%s lang=%s config=%s', p.prosecdef, l.lanname, array_to_string(p.proconfig, ';'))
+select test.check('fp_trigger_fn_definer', (select format('definer=%s lang=%s config=%s', p.prosecdef, l.lanname, array_to_string(p.proconfig, ';'))
   from pg_proc p join pg_language l on l.oid = p.prolang
-  where p.oid = to_regprocedure('public.crm_opportunities_sync_stage()')), 'definer=f lang=plpgsql config=search_path=pg_catalog, public');
+  where p.oid = to_regprocedure('public.crm_opportunities_sync_stage()')), 'definer=t lang=plpgsql config=search_path=pg_catalog, pg_temp');
 select test.check('fp_seed_definer', (select format('definer=%s lang=%s config=%s', p.prosecdef, l.lanname, array_to_string(p.proconfig, ';'))
   from pg_proc p join pg_language l on l.oid = p.prolang
   where p.oid = to_regprocedure('public.crm_seed_opportunity_stages(uuid,uuid)')), 'definer=t lang=plpgsql config=search_path=public');

@@ -136,7 +136,7 @@ interface SaveQueue {
   seq: number
   /** 出したが、まだ終わっていない保存の数 */
   pending: number
-  /** 最後に出した保存の通信が終わると解ける（次の保存は、これを待ってから送る） */
+  /** それまでに出した保存が全部終わると解ける（次の保存は、これを待ってから送る） */
   tail: Promise<void>
 }
 const saveQueues = new Map<string, SaveQueue>()
@@ -162,9 +162,11 @@ function takeSlot(key: string): SaveSlot {
   q.pending += 1
   const previous = q.tail
   let release!: () => void
-  q.tail = new Promise<void>((resolve) => {
+  const mine = new Promise<void>((resolve) => {
     release = resolve
   })
+  // 自分が先に終わっても（何も送らずに戻っても）、前の保存が終わるまでは解けない（あとの保存が追い越さないため）
+  q.tail = Promise.all([previous, mine]).then(() => undefined)
   let finished = false
   return {
     previous,
@@ -371,6 +373,9 @@ export function useCrmPicklistSettings({
       const slot = takeSlot(queueKey)
       try {
         await cancelInFlightList()
+        // 前の保存（足す・消すなど）が終わって一覧に反映されてから、並びを決める
+        // （先に決めると、足した行が抜けた並びを p_prev_ids に渡して 40001 で断られる）
+        await slot.previous
         const sorted = sortPicklistRows(queryClient.getQueryData<PicklistRow[]>(queryKey) ?? EMPTY_ROWS)
         const seenIds = sorted.map((r) => r.id)
         const ids = moveId(seenIds, id, direction)
@@ -382,7 +387,6 @@ export function useCrmPicklistSettings({
         const orderOf = new Map(ids.map((rid, i) => [rid, i + 1]))
         patchList((list) => list.map((r) => (orderOf.has(r.id) ? { ...r, sort_order: orderOf.get(r.id) as number } : r)))
 
-        await slot.previous
         const { error: rpcError } = await supabase.rpc(`${RPC_PREFIX[kind]}_reorder`, {
           p_space: spaceId,
           p_ids: ids,

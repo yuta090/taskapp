@@ -54,6 +54,11 @@ function setup(kind: PicklistKind, rows: Row[], extra: (qc: QueryClient) => void
   return { mock, qc, result, cached, order }
 }
 
+/** 非同期の続きが進むまで、マイクロタスクを何回か回す */
+const flush = async () => {
+  for (let i = 0; i < 20; i++) await Promise.resolve()
+}
+
 const stages = () => [stage('a', 1, { is_default: true }), stage('b', 2), stage('c', 3)]
 
 describe('useCrmPicklistSettings.moveRow', () => {
@@ -95,8 +100,7 @@ describe('useCrmPicklistSettings.moveRow', () => {
     let promise!: Promise<void>
     await act(async () => {
       promise = result.current.moveRow('c', 'up')
-      await Promise.resolve()
-      await Promise.resolve()
+      await flush()
     })
     expect(order()).toEqual(['a', 'c', 'b'])
     const caught = promise.catch((e) => e)
@@ -120,7 +124,7 @@ describe('useCrmPicklistSettings.moveRow', () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunityStages(SPACE) })
   })
 
-  it('続けて 2 回並べ替えると、2 回目は 1 回目の結果の並びを「見ていた並び」として渡す（1 つずつ送る）', async () => {
+  it('続けて 2 回並べ替えると、2 回目は 1 回目が終わってから、1 回目の結果の並びを「見ていた並び」として渡す（1 つずつ送る）', async () => {
     const { mock, result, order } = setup('stage', stages())
     const settles: Array<(r: MockResult) => void> = []
     mock.setRpc(() => new Promise<MockResult>((resolve) => settles.push(resolve)))
@@ -129,23 +133,76 @@ describe('useCrmPicklistSettings.moveRow', () => {
     await act(async () => {
       first = result.current.moveRow('c', 'up')
       second = result.current.moveRow('c', 'up')
-      await Promise.resolve()
-      await Promise.resolve()
+      await flush()
     })
+    // 2 回目の並びは、1 回目が終わるまで決めない（間に足す・消すが入っても、その結果の並びで送るため）
     expect(mock.rpcCalls).toHaveLength(1)
-    expect(order()).toEqual(['c', 'a', 'b'])
+    expect(order()).toEqual(['a', 'c', 'b'])
     await act(async () => {
       settles[0]({ data: [], error: null })
       await first
-      await Promise.resolve()
-      await Promise.resolve()
+      await flush()
     })
     expect(mock.rpcCalls).toHaveLength(2)
+    expect(order()).toEqual(['c', 'a', 'b'])
     expect(mock.rpcCalls[1].args).toEqual({ p_space: SPACE, p_ids: ['c', 'a', 'b'], p_prev_ids: ['a', 'c', 'b'] })
     await act(async () => {
       settles[1]({ data: [], error: null })
       await second
     })
+  })
+
+  it('足す通信の返事を待っている間に並べ替えても、並べ替えは足した行を含む並びで送る（40001 にならない）', async () => {
+    const { mock, result, order } = setup('stage', stages())
+    const created = stage('d', 4)
+    let settleCreate!: (r: MockResult) => void
+    mock.setRpc((name) => {
+      if (name === 'rpc_crm_stage_create') return new Promise<MockResult>((resolve) => (settleCreate = resolve))
+      return { data: [], error: null }
+    })
+    let create!: Promise<unknown>
+    let move!: Promise<void>
+    await act(async () => {
+      create = result.current.createRow({ apiName: 'd', label: 'd' })
+      move = result.current.moveRow('c', 'down')
+      await flush()
+    })
+    // 足す通信の返事がまだ。並べ替えは送っていない
+    expect(mock.rpcCalls.map((c) => c.name)).toEqual(['rpc_crm_stage_create'])
+    await act(async () => {
+      settleCreate({ data: created, error: null })
+      await create
+      await move
+    })
+    expect(mock.rpcCalls.map((c) => c.name)).toEqual(['rpc_crm_stage_create', 'rpc_crm_stage_reorder'])
+    expect(mock.rpcCalls[1].args).toEqual({ p_space: SPACE, p_ids: ['a', 'b', 'd', 'c'], p_prev_ids: ['a', 'b', 'c', 'd'] })
+    expect(order()).toEqual(['a', 'b', 'd', 'c'])
+  })
+
+  it('端の並べ替え（何もしない）が間に入っても、あとの保存は前の保存が終わるまで送らない（追い越さない）', async () => {
+    const { mock, result } = setup('stage', stages())
+    let settleCreate!: (r: MockResult) => void
+    mock.setRpc((name) => {
+      if (name === 'rpc_crm_stage_create') return new Promise<MockResult>((resolve) => (settleCreate = resolve))
+      return { data: [], error: null }
+    })
+    let create!: Promise<unknown>
+    let noop!: Promise<void>
+    let later!: Promise<void>
+    await act(async () => {
+      create = result.current.createRow({ apiName: 'd', label: 'd' })
+      noop = result.current.moveRow('a', 'up')
+      later = result.current.deleteRow('b')
+      await flush()
+    })
+    expect(mock.rpcCalls.map((c) => c.name)).toEqual(['rpc_crm_stage_create'])
+    await act(async () => {
+      settleCreate({ data: stage('d', 4), error: null })
+      await create
+      await noop
+      await later
+    })
+    expect(mock.rpcCalls.map((c) => c.name)).toEqual(['rpc_crm_stage_create', 'rpc_crm_stage_delete'])
   })
 })
 

@@ -83,6 +83,59 @@ fi
 
 RES="$WORK/results.txt"
 grep -oE "(PASS|FAIL)\[[a-z0-9_]+\].*" "$OUT" > "$RES" || true
+
+# -----------------------------------------------------------------------------
+# 同時実行: リードの変換と、そのリードの状況の名前の変更（追従）が重なってもデッドロックしないこと
+#   変換は、リードの行を取る前に crm_leads の ROW EXCLUSIVE を取る（取らないと、
+#   「変換: リードの行 → 表の ROW EXCLUSIVE」と「設定: 表の SHARE ROW EXCLUSIVE → リードの行」が逆順で、40P01 になる）。
+#   順序を決めるため、3 つの接続を時間差で動かす:
+#     C(0 秒)  crm_accounts を ACCESS EXCLUSIVE で 2.5 秒握る（変換が取引先を作るところで止める）
+#     B(0.5 秒) リードを変換する（C が済むまで、取引先の作成で待つ）
+#     A(1 秒)  そのリードの状況の名前を変える（B がリードの行を持ったまま止まっている間に、追従で同じ行を書きに行く）
+# -----------------------------------------------------------------------------
+if [ "$RED" != "1" ]; then
+  echo "== concurrency: lead convert vs. lead status rename =="
+  CS1='b1000000-0000-0000-0000-000000000001'
+  CO1='a1000000-0000-0000-0000-000000000001'
+  CADM='c1000000-0000-0000-0000-000000000009'
+  CLX='94400000-0000-0000-0000-0000000000e1'
+  CCLAIMS="{\"sub\":\"$CADM\",\"role\":\"authenticated\",\"aal\":\"aal1\"}"
+  psql "$conn" -qtA -v ON_ERROR_STOP=1 -c "insert into public.crm_leads (id, space_id, org_id, last_name, company, status) values ('$CLX','$CS1','$CO1','同時','同時商事','フォロー中')" >/dev/null
+  CSID="$(psql "$conn" -qtA -c "select id from public.crm_lead_statuses where space_id = '$CS1' and api_name = 'フォロー中'")"
+  psql "$conn" -qtA -v ON_ERROR_STOP=1 > "$WORK/dl_c.out" 2>&1 <<SQL &
+begin;
+lock table public.crm_accounts in access exclusive mode;
+select pg_sleep(2.5);
+commit;
+SQL
+  pid_c=$!
+  sleep 0.5
+  psql "$conn" -qtA -v ON_ERROR_STOP=1 > "$WORK/dl_b.out" 2>&1 <<SQL &
+select 'convert=' || ((public._crm_lead_convert_impl('$CADM', '$CLX', null, '同時変換の取引先', false, null, null)) ->> 'account_created');
+SQL
+  pid_b=$!
+  sleep 0.5
+  psql "$conn" -qtA -v ON_ERROR_STOP=1 > "$WORK/dl_a.out" 2>&1 <<SQL &
+begin;
+set local role authenticated;
+select set_config('request.jwt.claims', '$CCLAIMS', true);
+select 'rename=' || ((public.rpc_crm_lead_status_update('$CSID'::uuid, p_api_name => 'フォロー中同時')).api_name);
+commit;
+SQL
+  pid_a=$!
+  rc_c=0; rc_b=0; rc_a=0
+  wait "$pid_c" || rc_c=$?
+  wait "$pid_b" || rc_b=$?
+  wait "$pid_a" || rc_a=$?
+  DL_OUT="$(cat "$WORK/dl_c.out" "$WORK/dl_b.out" "$WORK/dl_a.out" | tr '\n' ' ')"
+  if [ "$rc_c$rc_b$rc_a" = "000" ] && grep -q '^convert=true' "$WORK/dl_b.out" && grep -q '^rename=フォロー中同時' "$WORK/dl_a.out"; then
+    echo "PASS[conc_convert_vs_rename]: both finished" >> "$RES"
+  else
+    echo "FAIL[conc_convert_vs_rename]: rc=$rc_c$rc_b$rc_a $DL_OUT" >> "$RES"
+  fi
+  CST="$(psql "$conn" -qtA -c "select status || ':' || is_converted::text from public.crm_leads where id = '$CLX'")"
+  if [ "$CST" = "取引開始済み:true" ]; then echo "PASS[conc_lead_converted]: $CST" >> "$RES"; else echo "FAIL[conc_lead_converted]: got $CST" >> "$RES"; fi
+fi
 NPASS="$(grep -c '^PASS\[' "$RES" || true)"
 NFAIL="$(grep -c '^FAIL\[' "$RES" || true)"
 

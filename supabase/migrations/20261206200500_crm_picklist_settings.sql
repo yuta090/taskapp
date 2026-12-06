@@ -33,6 +33,20 @@
 --   3 つ目 値の行の FOR UPDATE
 --   付ける側（商談・リード・活動のトリガー）は、その表の行を書いてから、値の行を FOR SHARE で押さえる。
 --   だから関数も「参照する表 → 値の行」の順に取る。
+--   リードの変換（_crm_lead_convert_impl）は、リードの行を FOR UPDATE で取る。FOR UPDATE は表の ROW SHARE しか取らず、
+--   設定側の SHARE ROW EXCLUSIVE と衝突しないので、そのまま取ると「変換: リードの行 → 状況の行」と
+--   「設定: 状況の行 → リードの行（名前・表示名を変えたときの追従）」が逆順になり、デッドロックする。
+--   だから変換も、リードの行を取る前に crm_leads の ROW EXCLUSIVE を取る（設定側が済むまでここで待つ。何も持たずに待つので循環しない）。
+--   ほかの書き込み（商談・活動の挿入・更新）は、行を書く時点で表の ROW EXCLUSIVE を取るので、設定側と順番が合っている
+--   （FOR UPDATE だけで取る経路は、変換のほかに無い。リードを FOR SHARE で読む活動のトリガーは、活動の表の ROW EXCLUSIVE を持ってから読む）。
+--
+-- 越境の確認: 新しく付けるトリガー（商談・リード・活動）は definer で値の表を読む。RLS の WITH CHECK はトリガーのあとに働くので、
+--   そのまま読むと、権限の無い space・二要素認証が未確認の人に、フェーズの有無・有効無効が 23503 / 22023 の違いで漏れる。
+--   そこで、作る（または space を変える）とき、呼んだ役割が authenticated / anon なら、値の表を読む前に
+--   「その space に書ける人（app_can_write_crm）・二要素認証済み」を crm_picklist_assign_guard で確かめ、満たさなければ
+--   RLS と同じ文の 42501 で断る。service_role（MCP・取り込み）・postgres と、確認済みの definer の内部処理は、そのまま通る
+--   （役割は current_setting('role') で見る。definer の中でも、呼んだ人の役割のまま）。
+--   既にある行を直すだけ（space を変えない更新）は、RLS の USING が先に絞るので、確認しない（改名の追従も通る）。
 --
 -- 並べ替えの古さ: *_reorder は、画面が見ていた並び（p_prev_ids）も受け取り、今の並びと違えば 40001 で断る
 --   （省くと確かめない）。ほかの人が先に並べ替えた・足した・消した並びを、黙って上書きしない。
@@ -184,6 +198,28 @@ $$;
 revoke all on function public.crm_picklist_serialize(text, uuid) from public, anon, authenticated, service_role;
 
 
+-- 越境の確認（トリガーが値の表を読む前に呼ぶ）。画面（authenticated・anon）から来たなら、その space に書ける人・
+-- 二要素認証済みでなければ、RLS の WITH CHECK と同じ 42501 で断る。service_role・postgres などは何もしない
+create or replace function public.crm_picklist_assign_guard(p_space uuid, p_org uuid, p_table text)
+  returns void
+  language plpgsql
+  set search_path = pg_catalog, pg_temp
+as $$
+begin
+  if coalesce(pg_catalog.current_setting('role', true), '') in ('authenticated', 'anon') then
+    if public.app_can_write_crm(p_space, p_org) is not true or public.mfa_satisfied() is not true then
+      raise exception 'new row violates row-level security policy for table "%"', p_table using errcode = '42501';
+    end if;
+  end if;
+end;
+$$;
+
+comment on function public.crm_picklist_assign_guard(uuid, uuid, text) is
+  '商談・リード・活動のトリガーが値の表を読む前に呼ぶ: 画面から来たなら、その space に書ける・二要素認証済みでなければ RLS と同じ 42501。service_role・postgres は通す。外からは呼べない';
+
+revoke all on function public.crm_picklist_assign_guard(uuid, uuid, text) from public, anon, authenticated, service_role;
+
+
 -- 不変条件（直したあとに呼ぶ。外れていれば 22023。メッセージは picklist: で始まる）
 create or replace function public.crm_picklist_check(p_kind text, p_space uuid)
   returns void
@@ -277,13 +313,15 @@ revoke all on function public.crm_picklist_check_stage_attrs(boolean, boolean, b
 --      FOR UPDATE で取るので、「無効でないと読んだあとに無効にされる」「読んだあとに消される・名前が変わる」が起きない
 --      （外部キーの確認の FOR KEY SHARE は、行を直したあとに取られるので、これだけでは防げない）
 --   definer: FOR SHARE は値の表への UPDATE 権限が要るので、呼んだ人の権限によらず、表の持ち主で動かす。実行権は誰にも付けない。
+--   3) 値の表を読む前に crm_picklist_assign_guard（越境の確認。ヘッダー参照）。
+--   search_path は pg_catalog, pg_temp（本文の表・関数は public. で修飾している）。
 -- =============================================================================
 
 create or replace function public.crm_opportunities_sync_stage()
   returns trigger
   language plpgsql
   security definer
-  set search_path = pg_catalog, public
+  set search_path = pg_catalog, pg_temp
 as $$
 declare
   v_stage        public.crm_opportunity_stages%rowtype;
@@ -291,6 +329,13 @@ declare
   v_set_prob     boolean := false;
   v_set_forecast boolean := false;
 begin
+  -- 値の表を読む前に、画面から来たなら書ける人かを確かめる（権限の無い space に、フェーズの有無・有効無効を漏らさない）
+  if tg_op = 'INSERT' then
+    perform public.crm_picklist_assign_guard(new.space_id, new.org_id, tg_table_name);
+  elsif new.space_id is distinct from old.space_id then
+    perform public.crm_picklist_assign_guard(new.space_id, new.org_id, tg_table_name);
+  end if;
+
   -- 印は先に読んで消す（このあと途中で return しても、次の行・次の文に残さない）
   if tg_op = 'UPDATE' then
     v_set_prob := coalesce(current_setting('crm.opp_explicit_probability', true), '') = new.id::text;
@@ -388,12 +433,18 @@ create or replace function public.crm_leads_sync_status()
   returns trigger
   language plpgsql
   security definer
-  set search_path = public
+  set search_path = pg_catalog, pg_temp
 as $$
 declare
   v_converted boolean;
   v_assigning boolean;
 begin
+  if tg_op = 'INSERT' then
+    perform public.crm_picklist_assign_guard(new.space_id, new.org_id, tg_table_name);
+  elsif new.space_id is distinct from old.space_id then
+    perform public.crm_picklist_assign_guard(new.space_id, new.org_id, tg_table_name);
+  end if;
+
   if tg_op = 'INSERT' then
     v_assigning := true;
   else
@@ -442,13 +493,19 @@ create or replace function public.crm_activities_derive()
   returns trigger
   language plpgsql
   security definer
-  set search_path = public
+  set search_path = pg_catalog, pg_temp
 as $$
 declare
   v_account   uuid;
   v_closed    boolean := false;
   v_assigning boolean;
 begin
+  if tg_op = 'INSERT' then
+    perform public.crm_picklist_assign_guard(new.space_id, new.org_id, tg_table_name);
+  elsif new.space_id is distinct from old.space_id then
+    perform public.crm_picklist_assign_guard(new.space_id, new.org_id, tg_table_name);
+  end if;
+
   v_account := public.crm_activity_account(new.space_id, new.what_account_id, new.what_opportunity_id, new.who_contact_id);
   if v_account is null and tg_op = 'UPDATE'
      and old.who_contact_id is not null and new.who_contact_id is null
@@ -518,7 +575,7 @@ create or replace function public._crm_lead_convert_impl(
   returns jsonb
   language plpgsql
   security definer
-  set search_path = public
+  set search_path = pg_catalog, pg_temp
 as $$
 declare
   v_lead        public.crm_leads%rowtype;
@@ -531,6 +588,9 @@ declare
   v_status      text;
 begin
   -- 「変換してよいか」は呼び出し元（rpc_crm_lead_convert / rpc_crm_lead_convert_as）が確かめ済み
+  -- リードの行を取る前に、表の ROW EXCLUSIVE を取る（設定側の SHARE ROW EXCLUSIVE と順番をそろえる。
+  -- 設定側が名前・表示名を直している間は、何も持たずにここで待つ。ヘッダーのロックの順を参照）
+  lock table public.crm_leads in row exclusive mode;
   select * into v_lead from public.crm_leads l where l.id = p_lead for update;
   if not found then
     raise exception 'lead not found' using errcode = 'P0002';
@@ -642,7 +702,7 @@ create or replace function public.rpc_crm_enable_space(p_space uuid)
   returns void
   language plpgsql
   security definer
-  set search_path = public
+  set search_path = pg_catalog, pg_temp
 as $$
 declare
   v_uid uuid := auth.uid();
