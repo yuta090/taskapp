@@ -9,11 +9,21 @@ import type { QueryClient } from '@tanstack/react-query'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
 import type { CrmActivity } from '@/types/database'
 
+/**
+ * 未完了の一覧のクエリのデータ。上限（10,000 件）で切れたかどうかは、取得したときの事実なので件数から決めず、
+ * 一緒に持つ（楽観更新で件数が減っても変えない。取り直したときだけ更新される）
+ */
+export interface OpenActivitiesData {
+  rows: CrmActivity[]
+  truncated: boolean
+}
+
 /** 全件と未完了の一覧（どちらも同じ連鎖を受ける）。読んでいない一覧は作らない */
 function patch(qc: QueryClient, spaceId: string, updater: (rows: CrmActivity[]) => CrmActivity[]): void {
-  for (const key of [crmQueryKeys.activities(spaceId), crmQueryKeys.openActivities(spaceId)]) {
-    qc.setQueryData<CrmActivity[]>(key, (old) => (old ? updater(old) : old))
-  }
+  qc.setQueryData<CrmActivity[]>(crmQueryKeys.activities(spaceId), (old) => (old ? updater(old) : old))
+  qc.setQueryData<OpenActivitiesData>(crmQueryKeys.openActivities(spaceId), (old) =>
+    old ? { ...old, rows: updater(old.rows) } : old
+  )
 }
 
 /** 商談を消したあと: その商談の活動を手元から消す */

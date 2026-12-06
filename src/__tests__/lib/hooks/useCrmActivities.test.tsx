@@ -298,7 +298,7 @@ describe('useCrmActivities — 行動（Event）を作る（楽観的）', () =>
       return { data: [act1({ id: 'old', subject: '既存' })], error: null }
     })
     const qc = newClient()
-    qc.setQueryData(crmQueryKeys.openActivities(SPACE), [act1({ id: 'old' })])
+    qc.setQueryData(crmQueryKeys.openActivities(SPACE), { rows: [act1({ id: 'old' })], truncated: false })
     const { result } = render(qc)
     await waitFor(() => expect(result.current.activities).toHaveLength(1))
 
@@ -318,7 +318,7 @@ describe('useCrmActivities — 行動（Event）を作る（楽観的）', () =>
       is_all_day: false,
       created_by: 'user-me',
     })
-    expect(qc.getQueryData<CrmActivity[]>(crmQueryKeys.openActivities(SPACE))?.map((r) => r.id)).toEqual(['old'])
+    expect(qc.getQueryData<{ rows: CrmActivity[] }>(crmQueryKeys.openActivities(SPACE))?.rows.map((r) => r.id)).toEqual(['old'])
 
     await waitFor(() => expect(mock.calls.some((c) => hasOp(c, 'insert'))).toBe(true))
     const payload = opArgs(mock.calls.find((c) => hasOp(c, 'insert'))!, 'insert')![0] as Record<string, unknown>
@@ -486,6 +486,32 @@ describe('useCrmActivities — 未完了の ToDo の別の読み込み', () => {
     await waitFor(() => expect(result.current.openActivities).toHaveLength(CRM_OPEN_ACTIVITIES_MAX_ROWS))
     expect(mock.calls.filter(isOpenQuery)).toHaveLength(10)
     expect(result.current.openTruncated).toBe(true)
+  })
+
+  it('上限で切れた一覧から 1 件を完了にしても（件数が 9,999 になっても）、openTruncated は true のまま。取り直したときだけ変わる', async () => {
+    let refetched = false
+    setup((call) => {
+      if (hasOp(call, 'update')) return { data: act1({ id: 'act-0', status: '完了', is_closed: true, updated_at: '2030-01-01T00:00:00+09:00' }), error: null }
+      if (isOpenQuery(call)) {
+        const range = opArgs(call, 'range') as [number, number]
+        return { data: refetched ? (range[0] === 0 ? makeRows(5, 0) : []) : makeRows(1000, range[0]), error: null }
+      }
+      return { data: [], error: null }
+    })
+    const qc = newClient()
+    const { result } = renderWithOpen(qc)
+    await waitFor(() => expect(result.current.openActivities).toHaveLength(CRM_OPEN_ACTIVITIES_MAX_ROWS))
+    expect(result.current.openTruncated).toBe(true)
+
+    await act(async () => { await result.current.updateActivity('act-0', { status: '完了' }) })
+    await waitFor(() => expect(result.current.openActivities).toHaveLength(CRM_OPEN_ACTIVITIES_MAX_ROWS - 1))
+    expect(result.current.openTruncated).toBe(true)
+
+    // 一覧を取り直したときだけ、切れたかどうかも更新される
+    refetched = true
+    await act(async () => { await qc.refetchQueries({ queryKey: crmQueryKeys.openActivities(SPACE) }) })
+    await waitFor(() => expect(result.current.openActivities).toHaveLength(5))
+    expect(result.current.openTruncated).toBe(false)
   })
 
   it('全件の読み込みに入らない古い未完了の ToDo も、未完了の一覧には入る', async () => {
