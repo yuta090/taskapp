@@ -71,9 +71,9 @@ export function isRemoteToolAllowedFor(name: string, allowedActions: readonly st
  *
  * REMOTE_TOOLS（/api/mcp）とは別の定数にしてある。OAuth の接続は口 1 つにだけ通す（Fable 裁定 PR10）ので、
  * タスク用の口に営業データの道具は出さず、営業データ用の口にタスクの道具は出さない。
- * PR10 は読むだけ（crm_describe・crm_query）。書く道具は PR11 以降で、1 件ずつ判断して足す。
+ * PR10 は読むだけ（crm_describe・crm_query・crm_list_spaces）。書く道具は PR11 以降で、1 件ずつ判断して足す。
  */
-export const CRM_REMOTE_TOOLS: readonly string[] = ['crm_describe', 'crm_query']
+export const CRM_REMOTE_TOOLS: readonly string[] = ['crm_describe', 'crm_query', 'crm_list_spaces']
 
 const CRM_REMOTE_TOOL_SET = new Set(CRM_REMOTE_TOOLS)
 

@@ -102,6 +102,16 @@ describe('/api/oauth/token — 営業データ', () => {
 })
 
 describe('/api/oauth/token — タスク用は今までどおり', () => {
+  it('tasks の引換券に resource がオリジンだけ（末尾スラッシュ有無）で来ても通る', async () => {
+    for (const resource of ['https://agentpm.app', 'https://agentpm.app/']) {
+      createdKeys.length = 0
+      consumed = code('tasks')
+      const res = await POST(post({ ...GRANT, resource }))
+      expect(res.status).toBe(200)
+      expect(createdKeys[0].resourceKind).toBe('tasks')
+    }
+  })
+
   it('tasks の引換券は space を持たず、scope は同意した範囲', async () => {
     consumed = code('tasks')
     const body = await (await POST(post(GRANT))).json()

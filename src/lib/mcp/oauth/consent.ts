@@ -89,11 +89,12 @@ export type ResolvedResourceKind = { ok: true; kind: ResourceKind } | { ok: fals
  * 接続の口を決める。**種別の判定はここ 1 か所だけ**（同意画面・同意の受け口・引換券の交換が同じ関数を使う）。
  *
  *   - resource が `<origin>/api/mcp/crm` なら crm、`<origin>/api/mcp` なら tasks（scope に agentpm.crm があっても tasks）
+ *   - resource が `<origin>` または `<origin>/`（サーバー自身を指す）なら tasks。RFC 8707 の素直な書き方を断らない
  *   - resource が無く、scope に agentpm.crm があれば crm
  *   - resource も scope も無ければ tasks
  *   - 知らない resource（別のオリジン・別のパス・クエリや断片つき）は invalid_target
  *
- * origin は、いま来ているリクエストのオリジン。hidden の値や過去の値は信じず、受けるたびにこの関数で出し直す。
+ * origin は、いま来ているリクエストのオリジン（requestOrigin で出す）。hidden の値や過去の値は信じず、受けるたびにこの関数で出し直す。
  */
 export function resolveResourceKind(params: {
   resource?: string | null
@@ -114,12 +115,27 @@ export function resolveResourceKind(params: {
     }
     const path = url.pathname.replace(/\/+$/, '')
     if (path === CRM_PATH) return { ok: true, kind: 'crm' }
-    if (path === TASKS_PATH) return { ok: true, kind: 'tasks' }
+    if (path === TASKS_PATH || path === '') return { ok: true, kind: 'tasks' }
     return { ok: false, error: 'invalid_target' }
   }
 
   const scopes = (params.scope ?? '').split(/\s+/).filter(Boolean)
   return { ok: true, kind: scopes.includes(CRM_SCOPE) ? 'crm' : 'tasks' }
+}
+
+/**
+ * いま来ているリクエストのオリジン。**同意画面・同意の受け口・引換券の交換が、この 1 つの関数で出す**
+ * （画面はヘッダーから、受け口は request.headers から。出し方が違うと resource の突き合わせがずれる）。
+ * 転送ヘッダー（x-forwarded-host / x-forwarded-proto）を優先し、無ければ host。host が取れなければ fallback。
+ * 値がカンマ区切りで複数あれば先頭を使う。
+ */
+export function requestOrigin(headers: { get(name: string): string | null }, fallbackOrigin = ''): string {
+  const first = (v: string | null) => (v ?? '').split(',')[0].trim()
+  const host = first(headers.get('x-forwarded-host')) || first(headers.get('host'))
+  if (!host) return fallbackOrigin
+  const proto =
+    first(headers.get('x-forwarded-proto')) || (host.startsWith('localhost') || host.startsWith('127.') ? 'http' : 'https')
+  return `${proto}://${host}`
 }
 
 /** 引換券を替えるときに返す scope。営業データは `agentpm.crm agentpm.read` の形（PR10 は read 固定） */
@@ -181,32 +197,15 @@ export async function verifyCrmSpaces(
 }
 
 /**
- * 同意画面に並べる space。本人が読める（チェックがあり、社内の）space だけを、組織ごとに返す。
- * 並べるのは便宜で、同意の受け口が 1 件ずつ確かめ直すのが本体。
+ * 同意画面に並べる space。本人が読める（チェックがあり、社内の）space を、DB の app_list_readable_crm_spaces 1 回で返す
+ * （space ごとに聞くと N+1 になる）。DB 側で本人（auth.uid()）に絞り、上限は MAX_CRM_CONSENT_SPACES。
+ * 組織の絞り込みは呼ぶ側（つなげる組織だけ残す）。並べるのは便宜で、同意の受け口が 1 件ずつ確かめ直すのが本体。
  */
-export async function listCrmSpaceOptions(
-  supabase: SupabaseClient,
-  userId: string,
-  orgIds: readonly string[],
-): Promise<CrmSpaceOption[]> {
-  if (orgIds.length === 0) return []
+export async function listCrmSpaceOptions(supabase: SupabaseClient): Promise<CrmSpaceOption[]> {
+  const { data, error } = await supabase.rpc('app_list_readable_crm_spaces')
+  if (error || !data) return []
 
-  const { data: accessRows } = await supabase
-    .from('crm_space_access')
-    .select('space_id, org_id')
-    .eq('user_id', userId)
-    .in('org_id', orgIds as string[])
-
-  const candidates = ((accessRows ?? []) as { space_id: string; org_id: string }[]).slice(0, MAX_CRM_CONSENT_SPACES * 4)
-  if (candidates.length === 0) return []
-
-  const [{ data: spaceRows }, readable] = await Promise.all([
-    supabase.from('spaces').select('id, name').in('id', candidates.map((c) => c.space_id)),
-    Promise.all(candidates.map((c) => canAccessCrmSpace(supabase, c.org_id, c.space_id, 'read'))),
-  ])
-
-  const names = new Map(((spaceRows ?? []) as { id: string; name: string | null }[]).map((s) => [s.id, s.name]))
-  return candidates
-    .filter((_, i) => readable[i])
-    .map((c) => ({ orgId: c.org_id, spaceId: c.space_id, spaceName: names.get(c.space_id) || '（名称未設定）' }))
+  return (data as { space_id: string; org_id: string; name: string | null }[])
+    .slice(0, MAX_CRM_CONSENT_SPACES)
+    .map((r) => ({ orgId: r.org_id, spaceId: r.space_id, spaceName: r.name || '（名称未設定）' }))
 }

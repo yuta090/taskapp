@@ -7,7 +7,7 @@ import { NextRequest } from 'next/server'
  * ⚠ 守るのは:
  *   - 通るのは、営業データ用に同意した OAuth の鍵だけ（印が真・出どころが oauth）。
  *     タスク用の OAuth の鍵・画面で発行した鍵・古い DB（印の列なし）は 401
- *   - 出す道具は crm_describe と crm_query だけ。タスクの道具は、実装があっても実行しない
+ *   - 出す道具は crm_describe・crm_query・crm_list_spaces だけ。タスクの道具は、実装があっても実行しない
  *   - 401 には営業データ用の resource_metadata と scope を付ける
  */
 
@@ -101,12 +101,16 @@ describe('/api/mcp/crm — 認証', () => {
   it('タスク用の OAuth の鍵（印が偽）は 401 で、何も実行しない', async () => {
     const res = await POST(rpc(call('crm_query'), 'tasks-oauth-key-0123456789'))
     expect(res.status).toBe(401)
+    const body = await readRpc(res)
+    expect((body.error as { message: string }).message).toContain('営業データ用ではありません')
     expect(dispatched).toEqual([])
   })
 
   it('画面で発行した鍵は、印があってもこの口には通さない', async () => {
     const res = await POST(rpc(INIT, 'ui-dual-key-0123456789'))
     expect(res.status).toBe(401)
+    const body = await readRpc(res)
+    expect((body.error as { message: string }).message).toContain('この口は外部チャットの OAuth 接続専用です')
   })
 
   it('印の列が読めなかった（古い DB）鍵は、迷ったら閉じる', async () => {
@@ -127,11 +131,11 @@ describe('/api/mcp/crm — 認証', () => {
 })
 
 describe('/api/mcp/crm — 道具の絞り込み', () => {
-  it('tools/list は crm_describe と crm_query だけを返す', async () => {
+  it('tools/list は crm_describe・crm_query・crm_list_spaces だけを返す', async () => {
     const res = await POST(rpc(LIST, CRM_KEY))
     const body = await readRpc(res)
     const names = ((body.result as { tools: { name: string }[] }).tools).map((t) => t.name).sort()
-    expect(names).toEqual(['crm_describe', 'crm_query'])
+    expect(names).toEqual(['crm_describe', 'crm_list_spaces', 'crm_query'])
   })
 
   it('許可リストの道具は実行される', async () => {

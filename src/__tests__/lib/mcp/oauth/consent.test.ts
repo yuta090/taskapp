@@ -4,6 +4,7 @@ import {
   scopeForGrant,
   verifyCrmSpaces,
   listCrmSpaceOptions,
+  requestOrigin,
   MAX_CRM_CONSENT_SPACES,
 } from '@/lib/mcp/oauth/consent'
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -49,6 +50,20 @@ describe('resolveResourceKind', () => {
 
   it('末尾のスラッシュは同じものとして扱う', () => {
     expect(resolveResourceKind({ resource: `${ORIGIN}/api/mcp/crm/`, origin: ORIGIN })).toEqual({ ok: true, kind: 'crm' })
+  })
+
+  it('origin そのもの（末尾スラッシュ有無）は tasks（/api/mcp と同じ口）', () => {
+    expect(resolveResourceKind({ resource: ORIGIN, origin: ORIGIN })).toEqual({ ok: true, kind: 'tasks' })
+    expect(resolveResourceKind({ resource: `${ORIGIN}/`, origin: ORIGIN })).toEqual({ ok: true, kind: 'tasks' })
+    expect(resolveResourceKind({ resource: `${ORIGIN}/`, scope: 'agentpm.crm', origin: ORIGIN })).toEqual({
+      ok: true,
+      kind: 'tasks',
+    })
+  })
+
+  it('/api/mcp/crm は crm のまま、/api/mcp は tasks のまま', () => {
+    expect(resolveResourceKind({ resource: `${ORIGIN}/api/mcp/crm`, origin: ORIGIN })).toEqual({ ok: true, kind: 'crm' })
+    expect(resolveResourceKind({ resource: `${ORIGIN}/api/mcp`, origin: ORIGIN })).toEqual({ ok: true, kind: 'tasks' })
   })
 
   it.each([
@@ -133,44 +148,72 @@ describe('verifyCrmSpaces', () => {
 })
 
 describe('listCrmSpaceOptions', () => {
-  function listSupabase(access: { space_id: string; org_id: string }[], readable: Set<string>) {
-    const chain = (rows: unknown[]) => {
-      const c: Record<string, unknown> = {
-        select: () => c,
-        eq: () => c,
-        in: () => c,
-        then: (resolve: (v: { data: unknown[]; error: null }) => void) => resolve({ data: rows, error: null }),
-      }
-      return c
-    }
-    return {
-      from: (table: string) =>
-        table === 'crm_space_access'
-          ? chain(access)
-          : chain([
-              { id: S1, name: '案件A' },
-              { id: S2, name: null },
-            ]),
-      rpc: async (_fn: string, args: Record<string, unknown>) => ({ data: readable.has(args.p_space as string), error: null }),
+  /** rpc が 1 回だけ呼ばれることと、返した行を確かめるための最小のクライアント */
+  function listSupabase(rows: { space_id: string; org_id: string; name: string | null }[], error: unknown = null) {
+    const calls: { fn: string; args: unknown }[] = []
+    const sb = {
+      rpc: async (fn: string, args?: unknown) => {
+        calls.push({ fn, args })
+        return { data: error ? null : rows, error }
+      },
+      from: () => {
+        throw new Error('表を直接読んではいけない（N+1 の元）')
+      },
     } as unknown as SupabaseClient
+    return { sb, calls }
   }
 
-  it('本人が今読める space だけを、名前つきで返す', async () => {
-    const sb = listSupabase(
-      [
-        { space_id: S1, org_id: 'org-1' },
-        { space_id: S2, org_id: 'org-1' },
-        { space_id: S3, org_id: 'org-1' },
-      ],
-      new Set([S1, S2]),
-    )
-    const res = await listCrmSpaceOptions(sb, 'user-1', ['org-1'])
-    expect(res.map((r) => r.spaceId)).toEqual([S1, S2])
-    expect(res[0].spaceName).toBe('案件A')
-    expect(res[1].spaceName).toBe('（名称未設定）')
+  it('rpc 1 回で、本人が読める space を名前つきで返す', async () => {
+    const { sb, calls } = listSupabase([
+      { space_id: S1, org_id: 'org-1', name: '案件A' },
+      { space_id: S2, org_id: 'org-1', name: null },
+    ])
+    const res = await listCrmSpaceOptions(sb)
+    expect(calls).toEqual([{ fn: 'app_list_readable_crm_spaces', args: undefined }])
+    expect(res).toEqual([
+      { orgId: 'org-1', spaceId: S1, spaceName: '案件A' },
+      { orgId: 'org-1', spaceId: S2, spaceName: '（名称未設定）' },
+    ])
   })
 
-  it('組織が無ければ何も読まない', async () => {
-    expect(await listCrmSpaceOptions(listSupabase([], new Set()), 'user-1', [])).toEqual([])
+  it('エラーや空は、空で返す', async () => {
+    expect(await listCrmSpaceOptions(listSupabase([], { message: 'boom' }).sb)).toEqual([])
+    expect(await listCrmSpaceOptions(listSupabase([]).sb)).toEqual([])
+  })
+
+  it('上限（MAX_CRM_CONSENT_SPACES）を超えては返さない', async () => {
+    const rows = Array.from({ length: MAX_CRM_CONSENT_SPACES + 5 }, (_, i) => ({
+      space_id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+      org_id: 'org-1',
+      name: `s${i}`,
+    }))
+    expect(await listCrmSpaceOptions(listSupabase(rows).sb)).toHaveLength(MAX_CRM_CONSENT_SPACES)
+  })
+})
+
+describe('requestOrigin — 同意画面・同意の受け口・引換券の交換で共通のオリジンの出し方', () => {
+  const h = (o: Record<string, string>) => ({ get: (k: string) => o[k.toLowerCase()] ?? null })
+
+  it('x-forwarded-host / x-forwarded-proto を優先する', () => {
+    expect(requestOrigin(h({ 'x-forwarded-host': 'agentpm.app', 'x-forwarded-proto': 'https', host: 'internal:3000' }))).toBe(
+      'https://agentpm.app',
+    )
+  })
+
+  it('転送ヘッダーが無ければ host。localhost・127.* は http、それ以外は https', () => {
+    expect(requestOrigin(h({ host: 'localhost:4000' }))).toBe('http://localhost:4000')
+    expect(requestOrigin(h({ host: '127.0.0.1:4000' }))).toBe('http://127.0.0.1:4000')
+    expect(requestOrigin(h({ host: 'agentpm.app' }))).toBe('https://agentpm.app')
+  })
+
+  it('値がカンマ区切りで複数あれば、先頭を使う', () => {
+    expect(requestOrigin(h({ 'x-forwarded-host': 'agentpm.app, proxy.local', 'x-forwarded-proto': 'https, http' }))).toBe(
+      'https://agentpm.app',
+    )
+  })
+
+  it('host が取れなければ fallback を返す', () => {
+    expect(requestOrigin(h({}), 'https://fallback.test')).toBe('https://fallback.test')
+    expect(requestOrigin(h({}))).toBe('')
   })
 })

@@ -6,6 +6,7 @@ import { matchesRegisteredRedirectUri } from '@/lib/mcp/oauth/validation'
 import {
   listConnectableOrgs,
   listCrmSpaceOptions,
+  requestOrigin,
   resolveResourceKind,
   type ConnectableOrg,
 } from '@/lib/mcp/oauth/consent'
@@ -77,6 +78,12 @@ export default async function OAuthAuthorizePage({ searchParams }: Props) {
   const clientPromise = getClient(clientId)
   const orgsPromise = listConnectableOrgs(supabase, user.id).catch(() => [] as ConnectableOrg[])
 
+  // 接続の口（タスク / 営業データ）。同意の受け口・引換券の交換と同じ関数でオリジンを出し、同じ関数で判定する（hidden は信じない）。
+  // 営業データなら、本人が読める space の取得も組織の取得と同時に始める（判断の順序は下の await のまま）
+  const resolved = resolveResourceKind({ resource, scope, origin: requestOrigin(await headers()) })
+  const spacesPromise =
+    resolved.ok && resolved.kind === 'crm' ? listCrmSpaceOptions(supabase).catch(() => []) : null
+
   const client = await clientPromise
   if (!client) return <ErrorScreen message="登録されていないつなぎ先です。" />
 
@@ -97,11 +104,6 @@ export default async function OAuthAuthorizePage({ searchParams }: Props) {
     )
   }
 
-  // 接続の口（タスク / 営業データ）。同意の受け口でも同じ関数で出し直す（hidden は信じない）
-  const h = await headers()
-  const host = h.get('x-forwarded-host') ?? h.get('host') ?? ''
-  const proto = h.get('x-forwarded-proto') ?? (host.startsWith('localhost') || host.startsWith('127.') ? 'http' : 'https')
-  const resolved = resolveResourceKind({ resource, scope, origin: `${proto}://${host}` })
   if (!resolved.ok) {
     return <ErrorScreen message="接続先の指定が正しくありません。" />
   }
@@ -110,11 +112,7 @@ export default async function OAuthAuthorizePage({ searchParams }: Props) {
   // 営業データ: 選んだ組織ごとに、本人が読める space を並べる。0 件の組織は選択肢に出さない
   let crmOrgs: CrmConsentOrg[] = []
   if (isCrm) {
-    const options = await listCrmSpaceOptions(
-      supabase,
-      user.id,
-      orgs.map((o) => o.orgId),
-    ).catch(() => [])
+    const options = (await spacesPromise) ?? []
     crmOrgs = orgs
       .map((o) => ({
         orgId: o.orgId,

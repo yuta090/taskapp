@@ -157,6 +157,15 @@ describe('/api/oauth/consent — タスク用は今までどおり', () => {
     expect(verifyCalls).toEqual([])
   })
 
+  it('resource がオリジンだけ（末尾スラッシュ有無）でも tasks', async () => {
+    for (const resource of ['https://agentpm.app', 'https://agentpm.app/']) {
+      codes.length = 0
+      const res = await POST(post({ ...BASE, resource }, [S1]))
+      expect(res.status).toBe(303)
+      expect(codes[0].resourceKind).toBe('tasks')
+    }
+  })
+
   it('resource=/api/mcp なら、scope に agentpm.crm があっても tasks', async () => {
     await POST(post({ ...BASE, resource: 'https://agentpm.app/api/mcp', scope: 'agentpm.crm' }, [S1]))
     expect(codes[0].resourceKind).toBe('tasks')

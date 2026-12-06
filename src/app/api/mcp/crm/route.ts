@@ -139,7 +139,13 @@ export async function POST(request: NextRequest) {
 
   // この口に通すのは、営業データ用に同意した OAuth の鍵だけ。印が偽（タスク用の OAuth の鍵）・出どころが違う
   // （画面で発行した鍵）・印の列が読めなかった（古い DB）は、すべて断る（迷ったら閉じる）
-  if (ctx.issuedVia !== 'oauth' || ctx.crmEnabled !== true) {
+  if (ctx.issuedVia !== 'oauth') {
+    return unauthorized(
+      request,
+      'この口は外部チャットの OAuth 接続専用です。API キーでは使えません。外部チャットの接続の画面で、営業データ用の接続を許可してください',
+    )
+  }
+  if (ctx.crmEnabled !== true) {
     return unauthorized(request, 'この接続は営業データ用ではありません。営業データ用の接続（/api/mcp/crm）を、あらためて許可してください')
   }
 

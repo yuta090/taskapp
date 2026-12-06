@@ -12,6 +12,7 @@
 --   3) rpc_validate_oauth_token（印と issued_via・古い呼び出しの列・失効・付け替え）
 --   4) OAuth の CRM 鍵に対する crm_authorize（選んだ space だけ・チェックを外すと断る・タスク用の鍵は断る）
 --   5) 権限・カタログ（実行権・mcp_authorize が変わらない）
+--   6) app_list_readable_crm_spaces（同意画面に並べる space を 1 回で返す。N+1 をやめる）
 -- =============================================================================
 set client_min_messages = notice;
 
@@ -262,5 +263,56 @@ select test.check('mcp_authorize_md5_unchanged', (
 -- crm_authorize も PR10a のまま（ctx を信じず DB で全部見る本体）
 select test.check('crm_authorize_still_checks_mark', coalesce((select (p.prosrc ~ 'key_not_crm' and p.prosrc ~ 'space_not_allowed' and p.prosrc ~ 'no_crm_access')::text
   from pg_proc p where p.proname = 'crm_authorize' and p.pronamespace = 'public'::regnamespace), 'missing'), 'true');
+
+-- -----------------------------------------------------------------------------
+-- 6) app_list_readable_crm_spaces
+--   本人が今 CRM を読める space（crm_space_access の行 ＋ 社内）だけを、id・org・名前つきで 1 回で返す。上限 50 件
+--   mem : チェックなし／cl : 組織 client にチェックの行がある／vd : 同じく client（space の役割は vendor）
+-- -----------------------------------------------------------------------------
+\set mem 'c1000000-0000-0000-0000-000000000003'
+\set cl  'c1000000-0000-0000-0000-000000000005'
+\set vd  'c1000000-0000-0000-0000-000000000006'
+
+-- 外部の人（client / vendor）にチェックの行があっても返らない（行は食い違いの再現なので、トリガーを止めて入れる）
+select test.pg('set session_replication_role = replica');
+select test.pg(format('insert into public.crm_space_access (space_id, org_id, user_id, can_write) values (%L::uuid, %L::uuid, %L::uuid, false), (%L::uuid, %L::uuid, %L::uuid, false)',
+  :'S1', :'O1', :'cl', :'S1', :'O1', :'vd'));
+
+create or replace function test.listspaces(p_uid text, p_cols text default 'count(*)::text') returns text language sql as $$
+  select test.as('authenticated', p_uid, format('select %s from public.app_list_readable_crm_spaces()', p_cols))
+$$;
+
+select test.check('list_spaces_wr_count', test.listspaces(:'wr'), '2');
+select test.check('list_spaces_wr_names', test.listspaces(:'wr', 'string_agg(name, '','' order by name)'), '別の営業,営業');
+select test.check('list_spaces_wr_ids_orgs', test.listspaces(:'wr', 'string_agg(space_id::text || '':'' || org_id::text, '','' order by space_id)'),
+  'b1000000-0000-0000-0000-000000000001:a1000000-0000-0000-0000-000000000001,b1000000-0000-0000-0000-000000000002:a1000000-0000-0000-0000-000000000001');
+select test.check('list_spaces_ro_only_checked', test.listspaces(:'ro', 'string_agg(space_id::text, '','')'), 'b1000000-0000-0000-0000-000000000001');
+select test.check('list_spaces_no_check_none', test.listspaces(:'mem'), '0');
+select test.check('list_spaces_client_none', test.listspaces(:'cl'), '0');
+select test.check('list_spaces_vendor_none', test.listspaces(:'vd'), '0');
+-- 本人以外の行は返らない（引数が無く、auth.uid() だけで絞る）
+select test.check('list_spaces_args_none', coalesce((select pronargs::text from pg_proc p
+  where p.proname = 'app_list_readable_crm_spaces' and p.pronamespace = 'public'::regnamespace), 'missing'), '0');
+-- 1 件ずつ呼ぶ app_can_read_crm と同じ結果になる
+select test.check('list_spaces_same_as_can_read', test.as('authenticated', :'wr', format(
+  'select (select count(*) from public.app_list_readable_crm_spaces()) = (select count(*) from public.spaces s where public.app_can_read_crm(s.id, s.org_id))::bigint')), 'true');
+
+-- 実行権: authenticated だけ（anon・public は呼べない）
+select test.check('priv_list_authenticated', coalesce((select has_function_privilege('authenticated', p.oid, 'execute')::text
+  from pg_proc p where p.proname = 'app_list_readable_crm_spaces' and p.pronamespace = 'public'::regnamespace), 'missing'), 'true');
+select test.check('priv_list_anon', coalesce((select has_function_privilege('anon', p.oid, 'execute')::text
+  from pg_proc p where p.proname = 'app_list_readable_crm_spaces' and p.pronamespace = 'public'::regnamespace), 'missing'), 'false');
+select test.check('priv_list_public', coalesce((select (p.proacl is not null and exists (
+    select 1 from aclexplode(p.proacl) x where x.grantee = 0))::text
+  from pg_proc p where p.proname = 'app_list_readable_crm_spaces' and p.pronamespace = 'public'::regnamespace), 'missing'), 'false');
+select test.check('priv_list_anon_call_denied', test.as('anon', null, 'select count(*)::text from public.app_list_readable_crm_spaces()'), 'error:42501');
+select test.check('shape_list_definer_search_path', coalesce((select p.prosecdef::text || ':' || coalesce(p.proconfig::text, '')
+  from pg_proc p where p.proname = 'app_list_readable_crm_spaces' and p.pronamespace = 'public'::regnamespace), 'missing'),
+  'true:{search_path=public}');
+
+-- 上限 50 件（MAX_CRM_CONSENT_SPACES と同じ）。space を 52 作って wr にチェックを付けても 50 で止まる
+select test.pg(format('insert into public.spaces (id, org_id, type, name) select gen_random_uuid(), %L::uuid, ''project'', ''多数-'' || lpad(g::text, 3, ''0'') from generate_series(1, 52) g', :'O1'));
+select test.pg(format('insert into public.crm_space_access (space_id, org_id, user_id, can_write) select s.id, s.org_id, %L::uuid, false from public.spaces s where s.name like ''多数-%%''', :'wr'));
+select test.check('list_spaces_limit_50', test.listspaces(:'wr'), '50');
 
 \echo CRM MCP OAUTH CHECKS DONE

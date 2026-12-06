@@ -54,7 +54,7 @@ describe('crm 道具の入力の形', () => {
 
   it('crm で始まる道具の入力に、レコード・ID・SQL を表す名前が無い', () => {
     const crm = allTools.filter((t) => t.name.startsWith('crm_'))
-    expect(crm.map((t) => t.name).sort()).toEqual(['crm_describe', 'crm_query'])
+    expect(crm.map((t) => t.name).sort()).toEqual(['crm_describe', 'crm_list_spaces', 'crm_query'])
     for (const tool of crm) {
       for (const key of Object.keys(tool.inputSchema.shape)) {
         expect(FORBIDDEN_KEYS).not.toContain(key.toLowerCase())

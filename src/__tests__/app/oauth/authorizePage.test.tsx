@@ -15,6 +15,7 @@ const REDIRECT = 'https://chatgpt.com/connector_platform_oauth_redirect'
 const S1 = '11111111-1111-4111-8111-111111111111'
 
 let spaces: { orgId: string; spaceId: string; spaceName: string }[] = []
+let events: string[] = []
 
 vi.mock('next/navigation', () => ({
   redirect: (url: string) => {
@@ -39,8 +40,18 @@ vi.mock('@/lib/mcp/oauth/consent', async (orig) => {
   const actual = (await orig()) as Record<string, unknown>
   return {
     ...actual,
-    listConnectableOrgs: async () => [{ orgId: 'org-1', orgName: '自社' }],
-    listCrmSpaceOptions: async () => spaces,
+    listConnectableOrgs: async () => {
+      events.push('orgs:start')
+      await new Promise((r) => setTimeout(r, 5))
+      events.push('orgs:end')
+      return [{ orgId: 'org-1', orgName: '自社' }]
+    },
+    listCrmSpaceOptions: async () => {
+      events.push('spaces:start')
+      await new Promise((r) => setTimeout(r, 5))
+      events.push('spaces:end')
+      return spaces
+    },
   }
 })
 
@@ -62,6 +73,7 @@ async function render(extra: Record<string, string>) {
 
 beforeEach(() => {
   spaces = []
+  events = []
 })
 
 describe('同意画面 — 営業データ', () => {
@@ -102,6 +114,22 @@ describe('同意画面 — 営業データ', () => {
     expect(html).toContain('営業データ（取引先・商談・リード・責任者）')
   })
 
+  it('space の取得は、組織の取得と同時に始める（順番に待たない）', async () => {
+    spaces = [{ orgId: 'org-1', spaceId: S1, spaceName: '案件A' }]
+    await render(CRM)
+    expect(events.slice(0, 2)).toEqual(['orgs:start', 'spaces:start'])
+  })
+
+  it('つなげない組織の space は並べない', async () => {
+    spaces = [
+      { orgId: 'org-1', spaceId: S1, spaceName: '案件A' },
+      { orgId: 'org-x', spaceId: '99999999-9999-4999-8999-999999999999', spaceName: '他社案件' },
+    ]
+    const html = await render(CRM)
+    expect(html).toContain('案件A')
+    expect(html).not.toContain('他社案件')
+  })
+
   it('知らない resource はエラー画面で止める', async () => {
     const html = await render({ resource: 'https://evil.test/api/mcp/crm' })
     expect(html).toContain('接続できません')
@@ -115,6 +143,19 @@ describe('同意画面 — タスク用は今までどおり', () => {
     expect(html).toContain('name="level"')
     expect(html).not.toContain('営業データ（取引先・商談・リード・責任者）')
     expect(html).not.toContain('space_ids')
+  })
+
+  it('space の取得はしない', async () => {
+    await render({})
+    expect(events).not.toContain('spaces:start')
+  })
+
+  it('resource がオリジンだけ（末尾スラッシュ有無）でもタスク用', async () => {
+    for (const resource of ['https://agentpm.app', 'https://agentpm.app/']) {
+      const html = await render({ resource })
+      expect(html).toContain('name="level"')
+      expect(html).not.toContain('space_ids')
+    }
   })
 
   it('resource=/api/mcp なら、scope に agentpm.crm があってもタスク用', async () => {

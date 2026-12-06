@@ -8,6 +8,7 @@ import {
   isConsentLevel,
   isUuid,
   MAX_CRM_CONSENT_SPACES,
+  requestOrigin,
   resolveResourceKind,
   verifyCrmSpaces,
 } from '@/lib/mcp/oauth/consent'
@@ -76,7 +77,11 @@ export async function POST(request: NextRequest) {
   }
 
   // 接続の口は、いま来ているリクエストのオリジンで出し直す（画面が出した種別は信じない）
-  const resolved = resolveResourceKind({ resource, scope, origin: request.nextUrl.origin })
+  const resolved = resolveResourceKind({
+    resource,
+    scope,
+    origin: requestOrigin(request.headers, request.nextUrl.origin),
+  })
   if (!resolved.ok) {
     return NextResponse.json({ error: '接続先（resource）の指定が正しくありません' }, { status: 400 })
   }

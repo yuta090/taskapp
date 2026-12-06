@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { verifyPkceS256 } from '@/lib/mcp/oauth/validation'
-import { resolveResourceKind, scopeForGrant } from '@/lib/mcp/oauth/consent'
+import { requestOrigin, resolveResourceKind, scopeForGrant } from '@/lib/mcp/oauth/consent'
 import {
   consumeAuthorizationCode,
   createOAuthApiKey,
@@ -74,7 +74,10 @@ export async function POST(request: NextRequest) {
 
     // resource の指定があれば、同意した口と突き合わせる（知らない resource・別の口は鍵を作らない）
     if (params.resource) {
-      const target = resolveResourceKind({ resource: params.resource, origin: request.nextUrl.origin })
+      const target = resolveResourceKind({
+        resource: params.resource,
+        origin: requestOrigin(request.headers, request.nextUrl.origin),
+      })
       if (!target.ok || target.kind !== consumed.resourceKind) {
         return oauthError('invalid_target', 'resource が許可した接続先と合いません')
       }

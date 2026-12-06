@@ -1483,6 +1483,11 @@ export declare const allTools: ({
         cursor?: string | undefined;
     }>;
     handler: typeof import("./crm.js").crmQuery;
+} | {
+    name: string;
+    description: string;
+    inputSchema: import("zod").ZodObject<{}, "strip", import("zod").ZodTypeAny, {}, {}>;
+    handler: typeof import("./crm.js").crmListSpaces;
 })[];
 /** MCP の tools/list が返す1件分の形 */
 export interface ToolListEntry {

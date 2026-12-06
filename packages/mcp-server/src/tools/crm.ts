@@ -1,9 +1,12 @@
 import { z } from 'zod'
 import { getSupabaseClient } from '../supabase/client.js'
+import { getAuthContext } from '../config.js'
+import { logUsage } from '../auth/authorize.js'
 import { checkAuth } from '../auth/helpers.js'
 import { assertCrmAccess } from '../auth/crmAccess.js'
 import { ToolUserError } from '../errors.js'
 import { hideDbError } from '../lib/dbErrors.js'
+import { actionNotAllowedReason } from '../lib/authReasonLabels.js'
 import {
   CRM_OBJECTS,
   CRM_OBJECT_NAMES,
@@ -189,6 +192,80 @@ export async function crmQuery(input: z.infer<typeof crmQuerySchema>): Promise<C
   }
 }
 
+// ---------------------------------------------------------------------------
+// crm_list_spaces
+// ---------------------------------------------------------------------------
+
+export const crmListSpacesSchema = z.object({})
+
+/** 範囲の指定が無い鍵（CLI の鍵など）で、持ち主の CRM のチェックから候補を拾う上限 */
+const CRM_LIST_SPACES_CANDIDATE_LIMIT = 100
+
+/**
+ * この鍵で営業データを読める space の id と名前。外の AI が spaceId を知る入口。
+ * 候補は鍵の範囲（space の鍵ならその space・allowedSpaceIds があればその一覧・無ければ持ち主の CRM のチェック）。
+ * 候補ごとに crm_authorize(read) を通し、通ったものだけを返す。鍵の範囲の外は DB に聞かない。
+ */
+export async function crmListSpaces(_input: z.infer<typeof crmListSpacesSchema>) {
+  const ctx = getAuthContext()
+  if (!ctx.allowedActions.includes('read')) {
+    throw new ToolUserError(actionNotAllowedReason('read'), 403)
+  }
+  if (!ctx.userId) {
+    throw new ToolUserError('この鍵には持ち主が設定されていないため、営業データを扱えません。鍵を作り直してください', 403)
+  }
+
+  const supabase = getSupabaseClient()
+
+  let candidates: string[]
+  if (ctx.scope === 'space') {
+    candidates = ctx.spaceId ? [ctx.spaceId] : []
+  } else if (ctx.allowedSpaceIds) {
+    candidates = ctx.allowedSpaceIds
+  } else {
+    const { data, error } = await supabase
+      .from('crm_space_access')
+      .select('space_id')
+      .eq('user_id', ctx.userId)
+      .eq('org_id', ctx.orgId)
+      .limit(CRM_LIST_SPACES_CANDIDATE_LIMIT)
+    if (error) throw hideDbError(error, 'crm_list_spaces', 'プロジェクトの一覧の取得に失敗しました')
+    candidates = ((data ?? []) as Array<{ space_id: string }>).map((r) => r.space_id)
+  }
+  candidates = [...new Set(candidates)]
+
+  // 断られた（403）ものは外し、確認そのものの失敗は空にせずエラーで返す
+  const checked = await Promise.all(
+    candidates.map(async (spaceId) => {
+      try {
+        await assertCrmAccess(ctx, spaceId, 'read')
+        return spaceId
+      } catch (e) {
+        if (e instanceof ToolUserError && e.status === 403) return null
+        throw e
+      }
+    })
+  )
+  const readable = checked.filter((id): id is string => id !== null)
+
+  let spaces: Array<{ id: string; name: string }> = []
+  if (readable.length > 0) {
+    const { data, error } = await supabase
+      .from('spaces')
+      .select('id, name')
+      .in('id', readable)
+      .eq('org_id', ctx.orgId)
+    if (error) throw hideDbError(error, 'crm_list_spaces', 'プロジェクトの一覧の取得に失敗しました')
+    spaces = ((data ?? []) as Array<{ id: string; name: string | null }>).map((s) => ({
+      id: s.id,
+      name: s.name || '（名称未設定）',
+    }))
+  }
+
+  void logUsage({ ctx, spaceId: '', action: 'read', toolName: 'crm_list_spaces', success: true })
+  return { spaces }
+}
+
 // Tool definitions for MCP
 export const crmTools = [
   {
@@ -203,5 +280,11 @@ export const crmTools = [
       '営業データ（取引先 Account・責任者 Contact・商談 Opportunity・リード Lead・ToDo Task）を SF 形式で読む。SOQL は使えず、fields・conditions・order・limit・cursor で指定する（読むだけ）',
     inputSchema: crmQuerySchema,
     handler: crmQuery,
+  },  {
+    name: 'crm_list_spaces',
+    description:
+      '営業データ（CRM）を読めるプロジェクトの id と名前の一覧。crm_describe・crm_query に渡す spaceId を知るために最初に呼ぶ（読むだけ）',
+    inputSchema: crmListSpacesSchema,
+    handler: crmListSpaces,
   },
 ]

@@ -110,8 +110,8 @@ describe('isRemoteToolAllowedFor — 接続ごとの権限で絞る', () => {
 })
 
 describe('CRM_REMOTE_TOOLS — 営業データ用の口に出す道具', () => {
-  it('PR10 は読む 2 本だけ（crm_describe・crm_query）', () => {
-    expect([...CRM_REMOTE_TOOLS].sort()).toEqual(['crm_describe', 'crm_query'])
+  it('PR10 は読む 3 本だけ（crm_describe・crm_query・crm_list_spaces）', () => {
+    expect([...CRM_REMOTE_TOOLS].sort()).toEqual(['crm_describe', 'crm_list_spaces', 'crm_query'])
   })
 
   it('タスク用の許可リストとは混ぜない（営業データの道具はタスク用に出ず、逆も出ない）', () => {
