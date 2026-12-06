@@ -26,6 +26,15 @@ const TABS = [
 ] as const
 const VISIBLE_TABS = TABS.filter((tab) => tab.implemented)
 
+// 取り込みの入口が、今のタブの種類を引き継ぐための対応（取り込み画面の ?object= の値）
+const IMPORT_OBJECT_BY_TAB: Record<(typeof TABS)[number]['key'], string> = {
+  todos: 'Task',
+  opportunities: 'Opportunity',
+  leads: 'Lead',
+  accounts: 'Account',
+  contacts: 'Contact',
+}
+
 const NO_ACCESS_MESSAGE = '権限がありません（組織の管理者に依頼してください）'
 
 /**
@@ -42,7 +51,14 @@ export function CrmShell({ orgId, spaceId, children }: CrmShellProps) {
   const { rows, isPending, isLoadingError } = useCrmAccessMine(orgId, { enabled: enabledForOrg })
 
   const decided = !isPending && !isLoadingError
-  const denied = !enabledForOrg || (decided && !selectMyAccess(rows, spaceId).canRead)
+  const { canRead, canWrite } = selectMyAccess(rows, spaceId)
+  const denied = !enabledForOrg || (decided && !canRead)
+
+  // 取り込みの入口。編集のチェックがある人だけ。今のタブの種類を ?object= で引き継ぐ
+  const importPath = `${basePath}/crm/import`
+  const importActive = pathname.startsWith(importPath)
+  const currentTab = VISIBLE_TABS.find((tab) => pathname.startsWith(`${basePath}/crm/${tab.key}`))
+  const importHref = currentTab ? `${importPath}?object=${IMPORT_OBJECT_BY_TAB[currentTab.key]}` : importPath
 
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-surface">
@@ -78,6 +94,19 @@ export function CrmShell({ orgId, spaceId, children }: CrmShellProps) {
               </Link>
             )
           })}
+          {canWrite && (
+            <Link
+              href={importActive ? importPath : importHref}
+              aria-current={importActive ? 'page' : undefined}
+              className={`ml-auto px-3 py-2 text-xs font-medium rounded-t transition-colors ${
+                importActive
+                  ? 'text-gray-900 bg-gray-50 border border-gray-200 border-b-transparent -mb-px'
+                  : 'text-gray-500 hover:text-gray-700 hover:bg-gray-50'
+              }`}
+            >
+              取り込み
+            </Link>
+          )}
         </nav>
       )}
 

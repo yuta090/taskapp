@@ -8,6 +8,7 @@ import {
   formatDueMonthDay,
   groupTodosByDue,
   sortedStatuses,
+  sortDoneActivities,
   sortOpenTodos,
   withDerivedActivity,
   type TodoGroupRow,
@@ -92,6 +93,69 @@ describe('その他', () => {
   it('未完了の ToDo を並べる: 期日の近い順・期日なしは後ろ', () => {
     const sorted = sortOpenTodos([row('c', null), row('b', '2026-12-09'), row('a', '2026-12-01')])
     expect(sorted.map((r) => r.id)).toEqual(['a', 'b', 'c'])
+  })
+})
+
+describe('sortDoneActivities（完了した活動の並び）', () => {
+  type D = { id: string; activity_date: string | null; completed_at: string | null; created_at: string }
+  const d = (id: string, over: Partial<D> = {}): D => ({
+    id,
+    activity_date: null,
+    completed_at: null,
+    created_at: '2026-12-01T00:00:00+09:00',
+    ...over,
+  })
+
+  it('活動日の新しい順。取り込んだ過去の活動が、取り込んだ時刻で先頭に来ない', () => {
+    const sorted = sortDoneActivities([
+      d('imported-old', { activity_date: '2025-03-01', created_at: '2026-12-06T10:00:00+09:00' }),
+      d('recent', { activity_date: '2026-11-20', created_at: '2026-11-20T09:00:00+09:00' }),
+      d('mid', { activity_date: '2026-05-10', created_at: '2026-12-06T10:00:00+09:00' }),
+    ])
+    expect(sorted.map((r) => r.id)).toEqual(['recent', 'mid', 'imported-old'])
+  })
+
+  it('活動日が無ければ完了日時の日本の日付、それも無ければ作った日時の日本の日付で並べる', () => {
+    const sorted = sortDoneActivities([
+      d('created-only', { created_at: '2026-10-01T00:00:00+09:00' }),
+      // UTC では 11/29 の 16:00。日本では 11/30 の 01:00
+      d('completed', { completed_at: '2026-11-29T16:00:00Z', created_at: '2026-01-01T00:00:00+09:00' }),
+      d('dated', { activity_date: '2026-11-15', created_at: '2026-01-01T00:00:00+09:00' }),
+    ])
+    expect(sorted.map((r) => r.id)).toEqual(['completed', 'dated', 'created-only'])
+  })
+
+  it('日本の日付の境目: UTC の 15:00 は日本では翌日', () => {
+    const sorted = sortDoneActivities([
+      d('a', { completed_at: '2026-12-01T14:59:00Z' }), // 日本の 12/01
+      d('b', { completed_at: '2026-12-01T15:00:00Z' }), // 日本の 12/02
+    ])
+    expect(sorted.map((r) => r.id)).toEqual(['b', 'a'])
+  })
+
+  it('同じ日は作った新しい順', () => {
+    const sorted = sortDoneActivities([
+      d('old', { activity_date: '2026-11-20', created_at: '2026-11-01T00:00:00+09:00' }),
+      d('new', { activity_date: '2026-11-20', created_at: '2026-11-19T00:00:00+09:00' }),
+    ])
+    expect(sorted.map((r) => r.id)).toEqual(['new', 'old'])
+  })
+
+  it('元の配列は変えない', () => {
+    const rows = [d('a', { activity_date: '2026-01-01' }), d('b', { activity_date: '2026-02-01' })]
+    sortDoneActivities(rows)
+    expect(rows.map((r) => r.id)).toEqual(['a', 'b'])
+  })
+
+  it('groupTodosByDue の完了済み（done）も同じ並び', () => {
+    const g = groupTodosByDue(
+      [
+        { id: 'old', activity_date: '2025-03-01', is_closed: true, completed_at: null, created_at: '2026-12-06T10:00:00+09:00' },
+        { id: 'new', activity_date: '2026-11-20', is_closed: true, completed_at: null, created_at: '2026-11-20T10:00:00+09:00' },
+      ],
+      new Date('2026-12-06T03:00:00Z')
+    )
+    expect(g.done.map((r) => r.id)).toEqual(['new', 'old'])
   })
 })
 

@@ -1,0 +1,489 @@
+'use client'
+
+import { useCallback, useMemo, useRef, useState } from 'react'
+import Link from 'next/link'
+import { useSearchParams } from 'next/navigation'
+import { replaceQuery } from '@/components/crm/replaceQuery'
+import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
+import { useCrmImport } from '@/lib/hooks/useCrmImport'
+import { decodeCsvBytes, parseCsv } from '@/lib/crm/csv'
+import {
+  SF_OBJECT_NAMES,
+  SF_SCHEMAS,
+  isSfObjectName,
+  type SfObjectName,
+} from '@/lib/crm/sf/schema'
+import {
+  autoMapHeaders,
+  convertRow,
+  CUSTOM_TARGET,
+  fieldTarget,
+  SKIP_TARGET,
+  type ImportRow,
+  type MappingTarget,
+} from '@/lib/crm/sf/fromSf'
+import { IMPORT_MAX_ROWS, describeImportError, type ImportResult } from '@/lib/crm/sf/importResult'
+
+interface ImportClientProps {
+  orgId: string
+  spaceId: string
+}
+
+/** 照合の方法。id = Id 列（なければ新規）／key = 種類ごとの項目で照合／none = 照合しない（すべて新規） */
+type MatchMode = 'id' | 'key' | 'none'
+
+interface LoadedFile {
+  name: string
+  encoding: 'utf-8' | 'shift_jis'
+  headers: string[]
+  /** 見出しを除いた行（空の行も含む。行番号を元のファイルのままにするため） */
+  rows: string[][]
+  /** 大きすぎて途中で読むのをやめた（このときは取り込ませない） */
+  truncated: boolean
+}
+
+/**
+ * 読む行数の上限（見出しを除く）。取り込める行数の 2 倍まで読み、空の行が混じっていても数え違えないようにする。
+ * これに達したファイルは途中までしか読まないので、取り込みには進ませない（大きいファイルで画面を止めない）
+ */
+const READ_MAX_ROWS = IMPORT_MAX_ROWS * 2
+
+/** 取り込んだあとに戻る一覧のタブ */
+const TAB_BY_OBJECT: Record<SfObjectName, string> = {
+  Account: 'accounts',
+  Contact: 'contacts',
+  Opportunity: 'opportunities',
+  Lead: 'leads',
+  Task: 'todos',
+}
+
+const ENCODING_LABEL = { 'utf-8': 'UTF-8', shift_jis: 'Shift_JIS' } as const
+
+/** 200 件は DB が返す失敗の上限。これに達したら、実際はもっと多い */
+const ERROR_LIST_LIMIT = 200
+
+const SECTION_TITLE = 'text-xs font-semibold text-gray-700'
+const SELECT_CLASS = 'h-7 px-2 text-xs text-gray-700 bg-surface border border-gray-200 rounded-md max-w-full'
+const PRIMARY_BUTTON =
+  'h-8 rounded-md px-3 text-xs font-medium bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50 disabled:hover:bg-indigo-600 transition-colors'
+const SECONDARY_BUTTON =
+  'h-8 rounded-md px-3 text-xs font-medium bg-surface text-gray-700 border border-gray-200 hover:bg-gray-50 disabled:opacity-50 transition-colors'
+
+function readFileBytes(file: File): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer))
+    reader.onerror = () => reject(reader.error ?? new Error('ファイルを読めませんでした'))
+    reader.readAsArrayBuffer(file)
+  })
+}
+
+function targetValue(target: MappingTarget): string {
+  return target.kind === 'field' ? `field:${target.sf}` : target.kind
+}
+
+function targetFromValue(value: string): MappingTarget {
+  if (value === 'custom') return CUSTOM_TARGET
+  if (value.startsWith('field:')) return fieldTarget(value.slice('field:'.length))
+  return SKIP_TARGET
+}
+
+function errorText(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message ? err.message : fallback
+}
+
+export function ImportClient({ orgId, spaceId }: ImportClientProps) {
+  const searchParams = useSearchParams()
+  const { rows: mineRows, isPending, isLoadingError } = useCrmAccessMine(orgId)
+  const { canWrite } = selectMyAccess(mineRows, spaceId)
+  const { run } = useCrmImport(spaceId)
+
+  const initialObject = searchParams.get('object')
+  const [sobject, setSobject] = useState<SfObjectName>(isSfObjectName(initialObject) ? initialObject : 'Account')
+  const [file, setFile] = useState<LoadedFile | null>(null)
+  const [fileError, setFileError] = useState<string | null>(null)
+  const [targets, setTargets] = useState<MappingTarget[]>([])
+  const [matchOverride, setMatchOverride] = useState<MatchMode | null>(null)
+  const [result, setResult] = useState<ImportResult | null>(null)
+  const [done, setDone] = useState<ImportResult | null>(null)
+  const [failure, setFailure] = useState<string | null>(null)
+  const [running, setRunning] = useState(false)
+  const readSeq = useRef(0)
+
+  const schema = SF_SCHEMAS[sobject]
+
+  const clearOutcome = useCallback(() => {
+    setResult(null)
+    setFailure(null)
+  }, [])
+
+  const changeObject = useCallback(
+    (next: SfObjectName) => {
+      setSobject(next)
+      replaceQuery('object', next)
+      setMatchOverride(null)
+      clearOutcome()
+      setFile((current) => {
+        if (current) setTargets(autoMapHeaders(next, current.headers))
+        return current
+      })
+    },
+    [clearOutcome]
+  )
+
+  const loadFile = useCallback(
+    async (picked: File) => {
+      const seq = (readSeq.current += 1)
+      clearOutcome()
+      setMatchOverride(null)
+      try {
+        const { text, encoding } = decodeCsvBytes(await readFileBytes(picked))
+        if (seq !== readSeq.current) return
+        const [headers, ...rows] = parseCsv(text, { maxRows: READ_MAX_ROWS + 2 })
+        const truncated = rows.length > READ_MAX_ROWS
+        if (truncated) rows.length = READ_MAX_ROWS
+        if (!headers) {
+          setFile(null)
+          setFileError('ファイルが空です')
+          return
+        }
+        setFileError(null)
+        setFile({ name: picked.name, encoding, headers, rows, truncated })
+        setTargets(autoMapHeaders(sobject, headers))
+      } catch (err) {
+        if (seq !== readSeq.current) return
+        setFile(null)
+        setFileError(errorText(err, 'ファイルを読めませんでした'))
+      }
+    },
+    [clearOutcome, sobject]
+  )
+
+  const changeTarget = useCallback(
+    (index: number, value: string) => {
+      setTargets((current) => current.map((t, i) => (i === index ? targetFromValue(value) : t)))
+      clearOutcome()
+    },
+    [clearOutcome]
+  )
+
+  // 照合の方法: Id 列が割り当てられていれば Id。無ければ種類ごとの既定。その項目も無ければ照合しない
+  const isMapped = useCallback(
+    (sf: string) => targets.some((t) => t.kind === 'field' && t.sf === sf),
+    [targets]
+  )
+  const idAvailable = isMapped('Id')
+  const keyAvailable = schema.match.requires.every(isMapped)
+  const defaultMode: MatchMode = idAvailable ? 'id' : keyAvailable ? 'key' : 'none'
+  const mode: MatchMode =
+    matchOverride === 'none' || (matchOverride === 'id' && idAvailable) || (matchOverride === 'key' && keyAvailable)
+      ? matchOverride
+      : defaultMode
+
+  // RPC に送る行。空の行・取り込む値が 1 つも無い行は送らず、元の行番号を控える（失敗の行番号を元のファイルに合わせる）
+  const prepared = useMemo(() => {
+    const rows: ImportRow[] = []
+    const rowNumbers: number[] = []
+    if (!file) return { rows, rowNumbers }
+    file.rows.forEach((cells, index) => {
+      const row = convertRow(sobject, file.headers, cells, targets)
+      // 「Id で照合」以外では Id を送らない（sf_id があると、DB は名前・メールでの照合に進まない）
+      if (mode !== 'id') {
+        delete row.id
+        delete row.sf_id
+      }
+      if (Object.keys(row).length === 0) return
+      rows.push(row)
+      rowNumbers.push(index + 1)
+    })
+    return { rows, rowNumbers }
+  }, [file, sobject, targets, mode])
+
+  const tooMany = !!file?.truncated || prepared.rows.length > IMPORT_MAX_ROWS
+  const canRun = !!file && prepared.rows.length > 0 && !tooMany && !running
+
+  const runImport = useCallback(
+    async (commit: boolean) => {
+      if (running) return
+      setRunning(true)
+      setFailure(null)
+      try {
+        const res = await run({
+          sobject,
+          rows: prepared.rows,
+          match: mode === 'key' ? schema.match.value : null,
+          commit,
+        })
+        if (commit && res.committed) {
+          setResult(null)
+          setDone(res)
+        } else {
+          setResult(res)
+        }
+      } catch (err) {
+        setFailure(errorText(err, '取り込みに失敗しました'))
+      } finally {
+        setRunning(false)
+      }
+    },
+    [running, run, sobject, prepared.rows, mode, schema.match.value]
+  )
+
+  const reset = useCallback(() => {
+    readSeq.current += 1
+    setFile(null)
+    setFileError(null)
+    setTargets([])
+    setMatchOverride(null)
+    setResult(null)
+    setDone(null)
+    setFailure(null)
+  }, [])
+
+  // チェックの確認が済んで、編集のチェックが無いときだけ止める（確認中は断定しない。本体の判定は DB）
+  if (!isPending && !isLoadingError && !canWrite) {
+    return (
+      <div className="flex-1 flex items-center justify-center px-6">
+        <p className="text-sm text-gray-500">編集の権限がありません</p>
+      </div>
+    )
+  }
+
+  const toggleClass = (active: boolean) =>
+    `h-7 px-2.5 text-xs font-medium rounded-md border transition-colors disabled:opacity-50 ${
+      active ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-surface text-gray-600 border-gray-200 hover:bg-gray-50'
+    }`
+
+  const listHref = `/${orgId}/project/${spaceId}/crm/${TAB_BY_OBJECT[sobject]}`
+  const firstValues = file?.rows.find((cells) => cells.some((c) => c.trim() !== '')) ?? []
+
+  if (done) {
+    return (
+      <div className="flex-1 min-h-0 overflow-y-auto bg-surface">
+        <div className="max-w-4xl mx-auto px-4 py-6 space-y-3">
+          <div data-testid="crm-import-done" role="status" className="rounded-md border border-gray-200 bg-gray-50 px-4 py-3 space-y-1">
+            <p className="text-sm font-medium text-gray-900">取り込みました</p>
+            <p className="text-xs text-gray-600 tabular-nums">
+              新規 {done.inserted} 件・上書き {done.updated} 件
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            <Link href={listHref} className="text-xs text-indigo-ink hover:underline underline-offset-2">
+              {`${schema.label}の一覧へ戻る`}
+            </Link>
+            <button type="button" onClick={reset} className={SECONDARY_BUTTON}>
+              続けて別のファイルを取り込む
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="flex-1 min-h-0 overflow-y-auto bg-surface">
+      <div className="max-w-4xl mx-auto px-4 py-4 space-y-5">
+        <div className="space-y-1">
+          <h2 className="text-sm font-semibold text-gray-900">CSV の取り込み</h2>
+          <p className="text-xs text-gray-500">
+            Salesforce から書き出した CSV などを取り込みます。1 回に取り込めるのは {IMPORT_MAX_ROWS.toLocaleString('ja-JP')} 行までです。
+            1 行でも取り込めない行があると、何も取り込みません。
+          </p>
+        </div>
+
+        <section aria-label="取り込む対象" className="space-y-2">
+          <h3 className={SECTION_TITLE}>1. 取り込む対象</h3>
+          <div className="flex flex-wrap items-center gap-2">
+            {SF_OBJECT_NAMES.map((name) => (
+              <button
+                key={name}
+                type="button"
+                aria-pressed={sobject === name}
+                disabled={running}
+                onClick={() => changeObject(name)}
+                className={toggleClass(sobject === name)}
+              >
+                {SF_SCHEMAS[name].label}
+              </button>
+            ))}
+          </div>
+        </section>
+
+        <section aria-label="ファイル" className="space-y-2">
+          <h3 className={SECTION_TITLE}>2. ファイル</h3>
+          <input
+            type="file"
+            accept=".csv,text/csv"
+            aria-label="CSV ファイルを選ぶ"
+            disabled={running}
+            onChange={(e) => {
+              const picked = e.target.files?.[0]
+              e.target.value = ''
+              if (picked) void loadFile(picked)
+            }}
+            className="block text-xs text-gray-600 file:mr-3 file:h-7 file:rounded-md file:border file:border-gray-200 file:bg-surface file:px-2.5 file:text-xs file:font-medium file:text-gray-700 hover:file:bg-gray-50"
+          />
+          {fileError && (
+            <p role="alert" className="text-xs text-red-600">
+              {fileError}
+            </p>
+          )}
+          {file && (
+            <p className="text-xs text-gray-500 tabular-nums">
+              {file.name}（{file.rows.length.toLocaleString('ja-JP')} 行・{ENCODING_LABEL[file.encoding]} として読みました）
+            </p>
+          )}
+          {file && file.rows.length === 0 && <p className="text-xs text-red-600">データの行がありません</p>}
+        </section>
+
+        {file && file.rows.length > 0 && (
+          <>
+            <section aria-label="列の対応" className="space-y-2">
+              <h3 className={SECTION_TITLE}>3. 列の対応</h3>
+              <p className="text-xs text-gray-500">見出しから自動で選びました。違う列は選び直してください。</p>
+              <div data-testid="crm-import-mapping" className="overflow-x-auto border border-gray-100 rounded-md">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="bg-gray-50 text-[11px] font-medium text-gray-500 text-left">
+                      <th className="px-3 py-1.5 font-medium">見出し</th>
+                      <th className="px-3 py-1.5 font-medium">先頭行の値</th>
+                      <th className="px-3 py-1.5 font-medium">取り込み先</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {file.headers.map((header, index) => (
+                      <tr key={index} className="border-t border-gray-100">
+                        <td className="px-3 py-1.5 text-gray-900 font-medium whitespace-nowrap">{header === '' ? '（見出しなし）' : header}</td>
+                        <td className="px-3 py-1.5 text-gray-500">
+                          <span className="block max-w-[16rem] truncate">{firstValues[index] ?? ''}</span>
+                        </td>
+                        <td className="px-3 py-1.5">
+                          <select
+                            aria-label={`「${header}」の取り込み先`}
+                            value={targetValue(targets[index] ?? SKIP_TARGET)}
+                            onChange={(e) => changeTarget(index, e.target.value)}
+                            className={SELECT_CLASS}
+                          >
+                            <option value="skip">取り込まない</option>
+                            <option value="custom">カスタム項目として保存</option>
+                            <optgroup label={`${schema.label}の項目`}>
+                              {schema.fields.map((f) => (
+                                <option key={f.sf} value={`field:${f.sf}`}>
+                                  {`${f.label}（${f.sf}）`}
+                                </option>
+                              ))}
+                            </optgroup>
+                          </select>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <section aria-label="照合の設定" className="space-y-2">
+              <h3 className={SECTION_TITLE}>4. 照合の方法</h3>
+              <p className="text-xs text-gray-500">
+                すでにある行と同じものを見つけたら、新しく作らずに上書きします。Id 列で照合するとき以外は、Id 列を使いません。
+              </p>
+              <select
+                aria-label="照合の方法"
+                value={mode}
+                onChange={(e) => {
+                  setMatchOverride(e.target.value as MatchMode)
+                  clearOutcome()
+                }}
+                className={SELECT_CLASS}
+              >
+                <option value="id" disabled={!idAvailable}>
+                  Id 列で照合（Id が無い行は新規）
+                </option>
+                <option value="key" disabled={!keyAvailable}>
+                  {`${schema.match.label}で照合`}
+                </option>
+                <option value="none">照合しない（すべて新規）</option>
+              </select>
+            </section>
+
+            <section aria-label="予行" className="space-y-3">
+              <h3 className={SECTION_TITLE}>5. 予行</h3>
+              <p className="text-xs text-gray-500">予行では、何も取り込まずに、新規・上書きの件数と取り込めない行だけを調べます。</p>
+              {tooMany && (
+                <p data-testid="crm-import-too-many" role="alert" className="text-xs text-red-600">
+                  {`${file?.truncated ? `${READ_MAX_ROWS.toLocaleString('ja-JP')} 行を超えています` : `${prepared.rows.length.toLocaleString('ja-JP')} 行あります`}。1 回に取り込めるのは ${IMPORT_MAX_ROWS.toLocaleString('ja-JP')} 行までです。ファイルを分けて、1 つずつ取り込んでください。`}
+                </p>
+              )}
+              {!tooMany && prepared.rows.length === 0 && (
+                <p className="text-xs text-gray-500">取り込む値がありません。取り込み先を選ぶと、予行を出せます。</p>
+              )}
+              <div className="flex items-center gap-3">
+                <button type="button" disabled={!canRun} onClick={() => void runImport(false)} className={SECONDARY_BUTTON}>
+                  予行
+                </button>
+                {running && <span className="text-xs text-gray-500">確認しています</span>}
+              </div>
+              {failure && (
+                <p role="alert" className="text-xs text-red-600">
+                  {failure}
+                </p>
+              )}
+
+              {result && (
+                <div data-testid="crm-import-result" className="rounded-md border border-gray-200 px-4 py-3 space-y-3">
+                  <div className="flex flex-wrap items-center gap-4 text-xs tabular-nums">
+                    <span data-testid="crm-import-inserted" className="text-gray-900">
+                      {`新規 ${result.inserted} 件`}
+                    </span>
+                    <span
+                      data-testid="crm-import-updated"
+                      className={result.updated > 0 ? 'font-semibold text-gray-900 bg-gray-100 rounded px-1.5 py-0.5' : 'text-gray-600'}
+                    >
+                      {`上書き ${result.updated} 件`}
+                    </span>
+                    {result.errors.length > 0 && (
+                      <span data-testid="crm-import-failed" className="font-semibold text-red-600">
+                        {`取り込めない ${result.errors.length}${result.errors.length >= ERROR_LIST_LIMIT ? ' 件以上' : ' 件'}`}
+                      </span>
+                    )}
+                  </div>
+
+                  {result.errors.length > 0 ? (
+                    <>
+                      <p className="text-xs text-gray-600">
+                        1 行でも取り込めないと、何も取り込まれません。ファイルを直して、もう一度選んでください。
+                        行番号は、見出しの次の行を 1 行目として数えています。
+                      </p>
+                      <ul data-testid="crm-import-errors" className="max-h-64 overflow-y-auto divide-y divide-gray-100 border border-gray-100 rounded-md">
+                        {result.errors.map((e, i) => (
+                          <li key={i} className="flex items-baseline gap-3 px-3 py-1.5 text-xs">
+                            <span className="w-16 flex-shrink-0 text-gray-500 tabular-nums">{`${prepared.rowNumbers[e.row - 1] ?? e.row} 行目`}</span>
+                            <span className="text-gray-900">{describeImportError(e.code, e.message)}</span>
+                          </li>
+                        ))}
+                      </ul>
+                      {result.errors.length >= ERROR_LIST_LIMIT && (
+                        <p className="text-xs text-gray-500">先頭の {ERROR_LIST_LIMIT} 件だけを出しています。</p>
+                      )}
+                    </>
+                  ) : (
+                    <div className="space-y-2">
+                      {result.updated > 0 && (
+                        <p className="text-xs text-gray-600">
+                          すでにある {result.updated} 件を書き換えます。もとに戻せないので、内容を確かめてから取り込んでください。
+                        </p>
+                      )}
+                      <button type="button" disabled={running} onClick={() => void runImport(true)} className={PRIMARY_BUTTON}>
+                        取り込む
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
