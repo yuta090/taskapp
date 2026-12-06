@@ -170,6 +170,15 @@ describe('別のプロジェクトから移す', () => {
     expect(screen.getByLabelText('「SfId__c」の取り込み先')).toHaveValue('field:Id')
   })
 
+  it('説明に、同じ SfId__c の行は更新すると書く（行は新規に作る、とは書かない）', async () => {
+    setup()
+    await choose(csvFile(FILE))
+    expect(screen.queryByText(/同じ SfId__c/)).toBeNull()
+    fireEvent.click(screen.getByLabelText(MOVE))
+    expect(screen.getByText(/同じ SfId__c の行があれば、その行を更新し/)).toBeInTheDocument()
+    expect(screen.queryByText(/行は新規に作ります/)).toBeNull()
+  })
+
   it('オフに戻すと自動の対応に戻る', async () => {
     setup()
     await choose(csvFile(FILE))

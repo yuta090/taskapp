@@ -449,6 +449,8 @@ describe('全項目: 出力の鍵が DB の許可リストに入る', () => {
   it.each(SF_OBJECT_NAMES.map((n) => [n]))('%s', (name) => {
     const allowed = new Set([...allowList()[name].cols, ...allowList()[name].refs, 'id', 'sf_id', 'custom_fields'])
     for (const field of SF_SCHEMAS[name].fields) {
+      // 種類の列は WhatId / WhoId の行き先を決めるだけで、行には何も載せない
+      if (field.column === 'what_type' || field.column === 'who_type') continue
       const value = field.sf === 'Id' || field.sf === 'OwnerId' ? UUID : sample[field.type]
       const row = convertRow(name, [field.sf], [value], [fieldTarget(field.sf)])
       expect(Object.keys(row).length, `${name}.${field.sf}`).toBeGreaterThan(0)
@@ -496,6 +498,57 @@ describe('CSV インジェクション対策の取り込み側（書き出しで
 
   it('先頭の空白を取ったあとで判定する', () => {
     expect(convertAuto('Account', ['Name'], ["  '=x  "])).toEqual({ name: '=x' })
+  })
+})
+
+describe('Task の関連先・相手の種類（What.Type / Who.Type）', () => {
+  const OPP = '1b7a2c1e-5d34-4a52-9f0e-3c6a1d8e4b21'
+  const LEAD = '2b7a2c1e-5d34-4a52-9f0e-3c6a1d8e4b21'
+  it('WhatId の uuid は What.Type で商談か取引先かを決める（列が右にあっても効く）', () => {
+    expect(convertAuto('Task', ['WhatId', 'What.Type'], [OPP, 'Opportunity'])).toEqual({ what_opportunity_ref: OPP })
+    expect(convertAuto('Task', ['WhatId', 'What.Type'], [OPP, 'Account'])).toEqual({ what_account_ref: OPP })
+    expect(convertAuto('Task', ['What.Type', 'WhatId'], ['opportunity', OPP])).toEqual({ what_opportunity_ref: OPP })
+  })
+
+  it('WhoId の uuid は Who.Type でリードか責任者かを決める', () => {
+    expect(convertAuto('Task', ['WhoId', 'Who.Type'], [LEAD, 'Lead'])).toEqual({ who_lead_ref: LEAD })
+    expect(convertAuto('Task', ['WhoId', 'Who.Type'], [LEAD, 'Contact'])).toEqual({ who_contact_ref: LEAD })
+  })
+
+  it('Who.Type がリードなら、Who.Email のメールはリードを探す', () => {
+    expect(convertAuto('Task', ['Who.Type', 'Who.Email'], ['Lead', 'l@example.com'])).toEqual({ who_lead_ref: 'l@example.com' })
+    expect(convertAuto('Task', ['Who.Type', 'Who.Email'], ['Contact', 'c@example.com'])).toEqual({ who_contact_ref: 'c@example.com' })
+    expect(convertAuto('Task', ['Who.Email'], ['c@example.com'])).toEqual({ who_contact_ref: 'c@example.com' })
+  })
+
+  it('種類の列が無いときは、これまでどおり SF の Id の先頭の文字で分ける', () => {
+    expect(convertAuto('Task', ['WhatId', 'WhoId'], ['0065g00000OppAAAZ', '00Q5g00000LeadAAA'])).toEqual({
+      what_opportunity_ref: '0065g00000OppAAAZ',
+      who_lead_ref: '00Q5g00000LeadAAA',
+    })
+  })
+
+  it('種類の列だけでは行に何も載らない', () => {
+    expect(convertAuto('Task', ['What.Type', 'Who.Type'], ['Account', 'Lead'])).toEqual({})
+  })
+})
+
+describe('見出しの先頭の \' を外す（書き出しが見出しにも付ける）', () => {
+  it('定義の無い __c の鍵が元に戻る', () => {
+    const headers = ["'=x__c"]
+    expect(convertRow('Account', headers, ['v'], autoMapHeaders('Account', headers))).toEqual({ custom_fields: { '=x__c': 'v' } })
+  })
+})
+
+describe('全角の記号・先頭の改行の取り込み側', () => {
+  it.each([
+    ["'＝1", '＝1'],
+    ["'＋81", '＋81'],
+    ["'－5", '－5'],
+    ["'＠a", '＠a'],
+    ["'\nx", '\nx'],
+  ])('%j → %j', (input, expected) => {
+    expect(unescapeCsvInjection(input)).toBe(expected)
   })
 })
 

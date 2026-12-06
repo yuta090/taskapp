@@ -381,7 +381,7 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
               </label>
               {moveMode && (
                 <p className="text-xs text-gray-500">
-                  Id と、取引先・責任者などを指す uuid の列は取り込みません。名前の列（Parent.Name など）で結び、行は新規に作ります。
+                  Id と、取引先・責任者などを指す uuid の列は取り込みません。名前・メールの列（Parent.Name・Who.Email など）で結びます。移す先に同じ SfId__c の行があれば、その行を更新し、無ければ新しく作ります。
                 </p>
               )}
               <div data-testid="crm-import-mapping" className="overflow-x-auto border border-gray-100 rounded-md">

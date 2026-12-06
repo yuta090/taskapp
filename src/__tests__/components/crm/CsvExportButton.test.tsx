@@ -4,6 +4,7 @@ import { render, screen, fireEvent } from '@testing-library/react'
 import { toast } from 'sonner'
 import { CsvExportButton } from '@/components/crm/CsvExportButton'
 import { parseCsv } from '@/lib/crm/csv'
+import { IMPORT_MAX_ROWS } from '@/lib/crm/sf/importResult'
 
 /**
  * 一覧の「CSV で書き出す」。いま出ている行（渡された行の全件）を書き出す。0 件なら押せない。
@@ -19,7 +20,7 @@ vi.mock('@/lib/crm/download', () => ({
     saved.push({ fileName, text })
   },
 }))
-vi.mock('sonner', () => ({ toast: { error: vi.fn() } }))
+vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 
 const ACC = '00000000-0000-4000-8000-000000000001'
 
@@ -47,6 +48,18 @@ describe('CsvExportButton', () => {
     expect(body).toHaveLength(2)
     expect(body[0][headers.indexOf('Account.Name')]).toBe('株式会社A')
     expect(body[1][headers.indexOf('LastName')]).toBe('佐藤')
+  })
+
+  it('取り込みの上限を超えるときは、上限ごとのファイルに分けて保存する', () => {
+    const many = Array.from({ length: IMPORT_MAX_ROWS + 3 }, (_, i) => ({ id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`, last_name: `姓${i}`, name: `姓${i}` }))
+    render(<CsvExportButton spaceId="s1" sobject="Contact" rows={many} />)
+    const button = screen.getByRole('button', { name: 'CSV で書き出す' })
+    expect(button).toHaveAttribute('title', expect.stringContaining('分けて'))
+    fireEvent.click(button)
+    expect(saved.map((f) => f.fileName.replace(/\d{8}-\d{4}/, 'DATE'))).toEqual(['crm-contact-DATE-part1.csv', 'crm-contact-DATE-part2.csv'])
+    expect(parseCsv(saved[0].text)).toHaveLength(IMPORT_MAX_ROWS + 1)
+    expect(parseCsv(saved[1].text)).toHaveLength(3 + 1)
+    expect(toast.success).toHaveBeenCalled()
   })
 
   it('0 件のときは押せない', () => {

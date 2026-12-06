@@ -617,11 +617,15 @@ describe('LeadsClient — CSV で書き出す', () => {
     expect(cell(suzuki, 'Company')).toBe('株式会社アルファ')
   })
 
-  it('「取引開始済みも」を付けると、その行も書き出す', () => {
+  it('「取引開始済みも」を付けても、取引開始済みの行は書き出さない（注記を出す）', () => {
     setup()
+    expect(screen.queryByText('取引開始済みのリードは書き出しません')).toBeNull()
     fireEvent.click(screen.getByLabelText(/取引開始済みも/))
+    expect(screen.getByText('取引開始済みのリードは書き出しません')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'CSV で書き出す' }))
-    expect(exportedCsv().rows).toHaveLength(4)
+    const { rows, cell } = exportedCsv()
+    expect(rows).toHaveLength(3)
+    expect(rows.map((_, i) => cell(i, 'Id'))).not.toContain('l9')
   })
 
   it('0 件のときは押せない', () => {

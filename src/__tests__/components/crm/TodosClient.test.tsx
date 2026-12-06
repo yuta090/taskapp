@@ -62,9 +62,11 @@ vi.mock('@/lib/hooks/useCrmOpportunityContactRoles', () => ({
 }))
 vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({ useCrmOpportunityStages: (...a: unknown[]) => mockStages(...a) }))
 // リード（Inspector がリードのパネルを出すときだけ使う。この画面の対象ではないので空で足りる）
+// 手元のキャッシュにあるリード（書き出しの Who.Email に使う）
+let cachedLeads: Array<{ id: string; email: string | null }> = []
 vi.mock('@/lib/hooks/useCrmLeads', () => ({
   useCrmLeads: () => ({
-    leads: [],
+    leads: cachedLeads,
     convertedLeads: [],
     isPending: false,
     isLoadingError: false,
@@ -198,6 +200,7 @@ const headings = () => screen.getAllByRole('heading', { level: 2 }).map((h) => h
 
 beforeEach(() => {
   vi.clearAllMocks()
+  cachedLeads = []
   vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-04T03:00:00Z') })
   searchParamsRef.current = new URLSearchParams()
   updateActivity.mockResolvedValue(undefined)
@@ -422,12 +425,36 @@ describe('TodosClient — CSV で書き出す', () => {
     expect(cell(today, 'WhatId')).toBe('a1')
     expect(cell(today, 'Account.Name')).toBe('株式会社アルファ')
 
-    // 商談に付いた ToDo は、WhatId を出さず Opportunity.Name だけ（取り込みで取引先として探されて失敗するため）
+    expect(cell(today, 'What.Type')).toBe('Account')
+
+    // 商談に付いた ToDo は、WhatId に商談の uuid・What.Type=Opportunity・Opportunity.Name に名前
     const over = rows.findIndex((_, i) => cell(i, 'Id') === 'over')
-    expect(cell(over, 'WhatId')).toBe('')
+    expect(cell(over, 'WhatId')).toBe('p1')
+    expect(cell(over, 'What.Type')).toBe('Opportunity')
     expect(cell(over, 'Opportunity.Name')).toBe('基幹刷新')
     expect(cell(over, 'WhoId')).toBe('c1')
+    expect(cell(over, 'Who.Type')).toBe('Contact')
     expect(headers.indexOf('WhoId')).toBeLessThan(headers.indexOf('Who.Email'))
+  })
+
+  it('相手がリードの ToDo は、WhoId にリードの uuid・Who.Type=Lead・Who.Email に手元にあるリードのメール', () => {
+    cachedLeads = [{ id: 'l1', email: 'lead@example.com' }]
+    setup({ activities: [todo({ id: 'lead-todo', subject: 'リードへ連絡', owner_id: ME, who_lead_id: 'l1', who_contact_id: null })] })
+    fireEvent.click(screen.getByRole('button', { name: 'CSV で書き出す' }))
+    const { rows, cell } = exportedCsv()
+    expect(cell(0, 'WhoId')).toBe('l1')
+    expect(cell(0, 'Who.Type')).toBe('Lead')
+    expect(cell(0, 'Who.Email')).toBe('lead@example.com')
+    expect(rows).toHaveLength(1)
+  })
+
+  it('リードが手元に無ければ Who.Email は空（uuid・種類の列は出る。ここでは読みに行かない）', () => {
+    cachedLeads = []
+    setup({ activities: [todo({ id: 'lead-todo', subject: 'リードへ連絡', owner_id: ME, who_lead_id: 'l1', who_contact_id: null })] })
+    fireEvent.click(screen.getByRole('button', { name: 'CSV で書き出す' }))
+    const { cell } = exportedCsv()
+    expect(cell(0, 'WhoId')).toBe('l1')
+    expect(cell(0, 'Who.Email')).toBe('')
   })
 
   it('「完了」の見方では、完了した ToDo だけを書き出す', () => {

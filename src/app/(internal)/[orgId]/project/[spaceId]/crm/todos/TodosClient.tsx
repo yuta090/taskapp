@@ -14,6 +14,7 @@ import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
 import { useCrmActivities, CRM_ACTIVITIES_MAX_ROWS, CRM_OPEN_ACTIVITIES_MAX_ROWS } from '@/lib/hooks/useCrmActivities'
 import { useCrmContacts } from '@/lib/hooks/useCrmContacts'
 import { useCrmOpportunities } from '@/lib/hooks/useCrmOpportunities'
+import { useCrmLeads } from '@/lib/hooks/useCrmLeads'
 import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
 import { useCrmTaskStatuses } from '@/lib/hooks/useCrmTaskStatuses'
 import type { OwnerFilter } from '@/lib/crm/accountSearch'
@@ -151,6 +152,8 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
   const { contacts } = useCrmContacts({ spaceId, orgId, meId })
   const { opportunities } = useCrmOpportunities({ spaceId, orgId, meId })
   const { owners, ownerNameById } = useCrmOwners({ spaceId, orgId, meId })
+  // リードのメールは書き出しだけに使う。手元のキャッシュ（リードのパネルや一覧で読んだ分）を読むだけで、ここでは取りに行かない
+  const { leads } = useCrmLeads({ spaceId, orgId, meId, enabled: false })
 
   const accountNameById = useMemo(() => new Map(accounts.map((a) => [a.id, a.name])), [accounts])
   const contactNameById = useMemo(() => new Map(contacts.map((c) => [c.id, c.name])), [contacts])
@@ -307,6 +310,7 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
               accountNameById,
               opportunityNameById,
               contactEmailById: new Map(contacts.flatMap((c) => (c.email ? [[c.id, c.email] as const] : []))),
+              leadEmailById: new Map(leads.flatMap((l) => (l.email ? [[l.id, l.email] as const] : []))),
             })}
           />
         </div>

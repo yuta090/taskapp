@@ -16,6 +16,7 @@
  *   （`'` の直後が `=` `+` `-` `@` タブ・CR のときだけ）
  */
 import { validateCustomFieldValue, type CustomFieldDefShape } from '@/lib/crm/customFields'
+import { unescapeCsvInjection } from '@/lib/crm/sf/csvInjection'
 import { findFieldByLabel, findFieldBySfName, findReadOnlyByName, type SfField, type SfObjectName } from '@/lib/crm/sf/schema'
 
 /** 列ごとの取り込み先 */
@@ -53,9 +54,9 @@ function defIndex(defs: CustomDefs): Map<string, CustomFieldDefShape> {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-/** 見出しの前後の空白と BOM を外す */
+/** 見出しの前後の空白と BOM を外し、書き出しが付けた先頭の ' も外す（見出しにも CSV インジェクション対策を付けるため） */
 function cleanHeader(header: string): string {
-  return header.replace(/^﻿/, '').trim()
+  return unescapeCsvInjection(header.replace(/^﻿/, '').trim())
 }
 
 /** 全角の数字・記号を半角にし、ハイフンの仲間を - にそろえ、前後の空白を取る */
@@ -123,14 +124,16 @@ export function normalizeNumber(value: string): number | string {
 
 /**
  * 数にすると桁が落ちるセルか（落ちるなら、取り込まずに行のエラーにする）。
- * 整数は Number.isSafeInteger で確かめる。小数は有効桁（先頭の 0 と、小数の末尾の 0 を除いた桁）が 15 桁までなら落ちない。
+ * 整数は Number.isSafeInteger で確かめる（安全でなくても、末尾の 0 を除いた有効桁が 15 桁までなら落ちない）。
+ * 小数は有効桁（先頭の 0 と、小数の末尾の 0 を除いた桁）が 15 桁までなら落ちない。
  */
 export function losesNumberPrecision(value: string): boolean {
   const cleaned = fold(value).replace(/[,¥円%\s]/g, '')
   const m = /^[+-]?(\d*)(?:\.(\d+))?$/.exec(cleaned)
   if (!m || (m[1] === '' && m[2] === undefined)) return false
   const frac = (m[2] ?? '').replace(/0+$/, '')
-  if (frac === '') return !Number.isSafeInteger(Number(cleaned))
+  // 整数: 安全な整数ならそのまま。そうでなくても、末尾の 0 を除いた有効桁が 15 桁までなら書き出しの表記（1e21 → 1000000000000000000000）が戻る
+  if (frac === '') return !Number.isSafeInteger(Number(cleaned)) && m[1].replace(/^0+/, '').replace(/0+$/, '').length > 15
   const significant = `${m[1]}${frac}`.replace(/^0+/, '')
   return significant.length > 15
 }
@@ -188,15 +191,7 @@ function convertCustomCell(def: CustomFieldDefShape, raw: string): { value: unkn
   return { value, error: validateCustomFieldValue(def, value) }
 }
 
-const INJECTION_TRIGGERS = /^'+[=+\-@\t\r]/
-
-/**
- * 書き出し（toCsv.ts の escapeCsvInjection）が付けた先頭の `'` を 1 つ外す。
- * `'` を挟んで（何個でも）`=` `+` `-` `@` タブ・CR が続くときだけ（`'abc` のような値は変えない）。
- */
-export function unescapeCsvInjection(value: string): string {
-  return INJECTION_TRIGGERS.test(value) ? value.slice(1) : value
-}
+export { unescapeCsvInjection }
 
 /** 別の space に移すとき、取り込まない列（Id と、space 固有の行を指す uuid の参照列。OwnerId は人の uuid なので含めない）。見出しは小文字で比べる */
 const UUID_COLUMN_HEADERS = new Set(['id', 'parentid', 'accountid', 'whatid', 'whoid', 'contactid', 'opportunityid'])
@@ -260,6 +255,19 @@ export function convertRowChecked(
     if (!(key in bag)) bag[key] = value
   }
 
+  // 関連先・相手の種類の列（What.Type / Who.Type）。WhatId / WhoId より右にあっても効かせるため、先に読む
+  const typeOf = (sf: string): string => {
+    for (let i = 0; i < headers.length; i += 1) {
+      const target = targets[i]
+      if (target?.kind !== 'field' || target.sf !== sf) continue
+      const text = unescapeCsvInjection((cells[i] ?? '').trim()).toLowerCase()
+      if (text !== '') return text
+    }
+    return ''
+  }
+  const whatType = sobject === 'Task' ? typeOf('What.Type') : ''
+  const whoType = sobject === 'Task' ? typeOf('Who.Type') : ''
+
   for (let i = 0; i < headers.length; i += 1) {
     const raw = unescapeCsvInjection((cells[i] ?? '').trim())
     if (raw === '') continue
@@ -287,11 +295,20 @@ export function convertRowChecked(
     } else if (field.column === 'owner_id') {
       if (UUID_RE.test(raw)) setOnce(out, 'owner_id', raw.toLowerCase())
       else setOnce(custom, 'OwnerId__orig', raw)
+    } else if (field.column === 'what_type' || field.column === 'who_type') {
+      // 関連先・相手の種類。WhatId / WhoId の行き先を決めるだけで、行には載せない
+      continue
     } else if (field.column === 'what_ref') {
-      // 先頭 006 は商談（uuid は先頭が偶然 006 でも取引先として送る）
-      setOnce(out, !UUID_RE.test(raw) && raw.startsWith('006') ? 'what_opportunity_ref' : 'what_account_ref', raw)
+      // 種類（What.Type）があればそれに従う。無ければ、先頭 006 は商談（uuid は先頭が偶然 006 でも取引先として送る）
+      const opportunity =
+        whatType === 'opportunity' ? true : whatType === 'account' ? false : !UUID_RE.test(raw) && raw.startsWith('006')
+      setOnce(out, opportunity ? 'what_opportunity_ref' : 'what_account_ref', raw)
     } else if (field.column === 'who_ref') {
-      setOnce(out, !UUID_RE.test(raw) && raw.startsWith('00Q') ? 'who_lead_ref' : 'who_contact_ref', raw)
+      const lead = whoType === 'lead' ? true : whoType === 'contact' ? false : !UUID_RE.test(raw) && raw.startsWith('00Q')
+      setOnce(out, lead ? 'who_lead_ref' : 'who_contact_ref', raw)
+    } else if (field.column === 'who_contact_ref' && whoType === 'lead') {
+      // 相手がリードなら、メールでリードを探す
+      setOnce(out, 'who_lead_ref', raw)
     } else {
       setOnce(out, field.column, normalizeByType(field, raw))
     }

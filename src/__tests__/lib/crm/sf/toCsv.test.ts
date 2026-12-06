@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest'
 import { parseCsv } from '@/lib/crm/csv'
-import { toCsv, escapeCsvInjection, crmExportFileName } from '@/lib/crm/sf/toCsv'
-import { autoMapHeaders, convertRows } from '@/lib/crm/sf/fromSf'
+import { toCsv, escapeCsvInjection, crmExportFileName, exportCsvFiles } from '@/lib/crm/sf/toCsv'
+import { autoMapHeaders, convertRows, skipUuidColumns } from '@/lib/crm/sf/fromSf'
+import { IMPORT_MAX_ROWS } from '@/lib/crm/sf/importResult'
 import type { CustomFieldDefShape } from '@/lib/crm/customFields'
 import type { SfObjectName } from '@/lib/crm/sf/schema'
 
@@ -276,6 +277,10 @@ describe('往復（書き出し → 取り込み側の変換）', () => {
     expect(cells[0][headers.indexOf('Account.Name')]).toBe('株式会社A')
     expect(cells[0][headers.indexOf('Opportunity.Name')]).toBe('')
     expect(cells[0][headers.indexOf('Who.Email')]).toBe('y@example.com')
+    expect(cells[0][headers.indexOf('WhatId')]).toBe(ACC1)
+    expect(cells[0][headers.indexOf('What.Type')]).toBe('Account')
+    expect(cells[0][headers.indexOf('WhoId')]).toBe(CON1)
+    expect(cells[0][headers.indexOf('Who.Type')]).toBe('Contact')
     expect(imported[0]).toEqual({
       id: U(41),
       subject: '電話する',
@@ -290,21 +295,44 @@ describe('往復（書き出し → 取り込み側の変換）', () => {
     })
   })
 
-  it('Task: 関連先が商談なら Opportunity.Name だけを出す（WhatId の uuid は取引先として読まれて失敗するため出さない）', () => {
+  it('Task: 関連先が商談なら WhatId に商談の uuid・What.Type=Opportunity を出し、同じ space では uuid で結ばれる', () => {
     const rows = [{ id: U(42), sobject: 'Task', subject: '提案', what_opportunity_id: OPP1, account_id: ACC1 }]
     const { headers, cells, imported } = roundTrip('Task', rows, { lookups: { opportunityNameById: new Map([[OPP1, '商談A']]) } })
-    expect(cells[0][headers.indexOf('WhatId')]).toBe('')
+    expect(cells[0][headers.indexOf('WhatId')]).toBe(OPP1)
+    expect(cells[0][headers.indexOf('What.Type')]).toBe('Opportunity')
     expect(cells[0][headers.indexOf('Account.Name')]).toBe('')
     expect(cells[0][headers.indexOf('Opportunity.Name')]).toBe('商談A')
-    expect(imported[0]).toEqual({ id: U(42), subject: '提案', what_opportunity_ref: '商談A' })
+    expect(imported[0]).toEqual({ id: U(42), subject: '提案', what_opportunity_ref: OPP1 })
   })
 
-  it('Task: 相手がリードのときは WhoId を出さない（取り込みは責任者として探して失敗するため）', () => {
+  it('Task: 相手がリードなら WhoId にリードの uuid・Who.Type=Lead・Who.Email にリードのメールを出す。uuid は who_lead_ref へ', () => {
     const rows = [{ id: U(43), sobject: 'Task', subject: 'リードに連絡', who_lead_id: LEAD1 }]
-    const { headers, cells, imported } = roundTrip('Task', rows)
-    expect(cells[0][headers.indexOf('WhoId')]).toBe('')
-    expect(cells[0][headers.indexOf('Who.Email')]).toBe('')
-    expect(imported[0]).toEqual({ id: U(43), subject: 'リードに連絡' })
+    const { headers, cells, imported } = roundTrip('Task', rows, { lookups: { leadEmailById: new Map([[LEAD1, 'lead@example.com']]) } })
+    expect(cells[0][headers.indexOf('WhoId')]).toBe(LEAD1)
+    expect(cells[0][headers.indexOf('Who.Type')]).toBe('Lead')
+    expect(cells[0][headers.indexOf('Who.Email')]).toBe('lead@example.com')
+    expect(imported[0]).toEqual({ id: U(43), subject: 'リードに連絡', who_lead_ref: LEAD1 })
+  })
+
+  it('Task: 別のプロジェクトへ移す（uuid の列を外す）と、商談は名前、リードはメールで結ぶ', () => {
+    const rows = [
+      { id: U(42), sobject: 'Task', subject: '提案', what_opportunity_id: OPP1 },
+      { id: U(43), sobject: 'Task', subject: 'リードに連絡', who_lead_id: LEAD1 },
+      { id: U(44), sobject: 'Task', subject: '責任者に連絡', who_contact_id: CON1 },
+    ]
+    const text = toCsv('Task', rows, {
+      lookups: {
+        opportunityNameById: new Map([[OPP1, '商談A']]),
+        leadEmailById: new Map([[LEAD1, 'lead@example.com']]),
+        contactEmailById: new Map([[CON1, 'con@example.com']]),
+      },
+    })
+    const [headers, ...cells] = parseCsv(text)
+    const targets = skipUuidColumns(headers, autoMapHeaders('Task', headers))
+    const imported = convertRows('Task', headers, cells, targets)
+    expect(imported[0]).toEqual({ subject: '提案', what_opportunity_ref: '商談A' })
+    expect(imported[1]).toEqual({ subject: 'リードに連絡', who_lead_ref: 'lead@example.com' })
+    expect(imported[2]).toEqual({ subject: '責任者に連絡', who_contact_ref: 'con@example.com' })
   })
 
   it('参照先の名前が引けなければ、名前の列は空（uuid の列は出る）', () => {
@@ -341,5 +369,114 @@ describe('ファイル名', () => {
     expect(crmExportFileName('Account', at)).toBe('crm-account-20261206-0905.csv')
     expect(crmExportFileName('Opportunity', at)).toBe('crm-opportunity-20261206-0905.csv')
     expect(crmExportFileName('Task', at)).toBe('crm-task-20261206-0905.csv')
+  })
+})
+
+describe('取引先は親が子より前', () => {
+  const names = (text: string) => {
+    const [headers, ...rows] = parseCsv(text)
+    return rows.map((r) => r[headers.indexOf('Name')])
+  }
+  const acc = (n: number, name: string, parent: string | null = null): { id: string; name: string; parent_id: string | null } => ({ id: U(n), name, parent_id: parent })
+
+  it('子が先に並んでいても、親を先に書き出す（ほかの順は元のまま）', () => {
+    const rows = [acc(3, '孫', U(2)), acc(2, '子', U(1)), acc(9, '無関係'), acc(1, '親')]
+    expect(names(toCsv('Account', rows))).toEqual(['親', '子', '孫', '無関係'])
+  })
+
+  it('親が一覧に無い行（別のページ・アーカイブ）は、そのままの位置', () => {
+    expect(names(toCsv('Account', [acc(5, 'A', U(99)), acc(6, 'B')]))).toEqual(['A', 'B'])
+  })
+
+  it('循環していても止まらず、元の順のまま出す', () => {
+    const rows = [acc(1, 'X', U(2)), acc(2, 'Y', U(1)), acc(3, 'Z')]
+    expect(names(toCsv('Account', rows))).toEqual(['X', 'Y', 'Z'])
+  })
+
+  it('書き出した順に取り込むと、親が先に入る（取り込み側の変換では parent_ref の指す id が前の行にある）', () => {
+    const rows = [acc(2, '子', U(1)), acc(1, '親')]
+    const { imported } = roundTrip('Account', rows)
+    expect(imported.map((r) => r.id)).toEqual([U(1), U(2)])
+  })
+})
+
+describe('取り込み上限ごとに分けて書き出す', () => {
+  const at = new Date(2026, 11, 6, 9, 5)
+  const accounts = (n: number) => Array.from({ length: n }, (_, i): { id: string; name: string; parent_id: string | null } => ({ id: U(i + 1), name: `会社${i + 1}`, parent_id: null }))
+
+  it('上限以内なら 1 ファイル（part の印なし）', () => {
+    const files = exportCsvFiles('Account', accounts(IMPORT_MAX_ROWS), {}, at)
+    expect(files.map((f) => f.fileName)).toEqual(['crm-account-20261206-0905.csv'])
+    expect(parseCsv(files[0].text)).toHaveLength(IMPORT_MAX_ROWS + 1)
+  })
+
+  it('上限を超えたら、上限ずつ -part1 -part2 … に分け、どのファイルにも見出しが付く', () => {
+    const files = exportCsvFiles('Account', accounts(IMPORT_MAX_ROWS * 2 + 5), {}, at)
+    expect(files.map((f) => f.fileName)).toEqual([
+      'crm-account-20261206-0905-part1.csv',
+      'crm-account-20261206-0905-part2.csv',
+      'crm-account-20261206-0905-part3.csv',
+    ])
+    const sizes = files.map((f) => parseCsv(f.text).length - 1)
+    expect(sizes).toEqual([IMPORT_MAX_ROWS, IMPORT_MAX_ROWS, 5])
+    expect(parseCsv(files[2].text)[0][0]).toBe('Id')
+  })
+
+  it('取引先は、親を先に並べ替えてから分ける（親は同じか前のファイルに入る）', () => {
+    const total = IMPORT_MAX_ROWS + 2
+    const rows = accounts(total)
+    // 先頭の行（子）の親が、いちばん最後の行
+    rows[0] = { ...rows[0], parent_id: rows[total - 1].id }
+    const files = exportCsvFiles('Account', rows, {}, at)
+    const firstFileIds = parseCsv(files[0].text).slice(1).map((r) => r[0])
+    expect(firstFileIds.indexOf(rows[total - 1].id)).toBeLessThan(firstFileIds.indexOf(rows[0].id))
+  })
+
+  it('0 件でも見出しだけの 1 ファイル', () => {
+    expect(exportCsvFiles('Lead', [], {}, at)).toHaveLength(1)
+  })
+})
+
+describe('数値は指数表記にしない', () => {
+  it.each([
+    [1e-7, '0.0000001'],
+    [1.5e-9, '0.0000000015'],
+    [-2.5e-7, '-0.00000025'],
+    [1e21, '1000000000000000000000'],
+    [-1.2345e25, '-12345000000000000000000000'],
+    [123456, '123456'],
+    [0.5, '0.5'],
+  ])('%s は %s と出し、取り込むと同じ数に戻る', (value, text) => {
+    const defs = [def('Score__c', 'number')]
+    const { cells, headers, imported } = roundTrip('Account', [{ id: ACC1, name: 'A', custom_fields: { Score__c: value } }], { defs }, defs)
+    expect(cells[0][headers.indexOf('Score__c')]).toBe(text)
+    expect(imported[0].custom_fields).toEqual({ Score__c: value })
+  })
+
+  it('標準の数値の項目（Amount）も同じ', () => {
+    const { cells, headers, imported } = roundTrip('Opportunity', [{ id: OPP1, name: '商談', amount: 1e-7 }])
+    expect(cells[0][headers.indexOf('Amount')]).toBe('0.0000001')
+    expect(imported[0].amount).toBe(1e-7)
+  })
+})
+
+describe('CSV インジェクション（見出し・先頭の改行・全角の記号）', () => {
+  it.each(['\nx', '＝1+1', '＋81', '－5', '＠SUM'])('%j で始まる文字列にも付ける', (value) => {
+    expect(escapeCsvInjection(value)).toBe(`'${value}`)
+  })
+
+  it('見出しにも付け、取り込み側の見出しの読み取りで外れる（定義の無い __c の鍵が元に戻る）', () => {
+    const key = '=cmd|calc__c'
+    const text = toCsv('Account', [{ id: ACC1, name: 'A', custom_fields: { [key]: 'v' } }])
+    const [headers, row] = parseCsv(text)
+    expect(headers[headers.length - 1]).toBe(`'${key}`)
+    const imported = convertRows('Account', headers, [row], autoMapHeaders('Account', headers))
+    expect(imported[0].custom_fields).toEqual({ [key]: 'v' })
+  })
+
+  it('値の先頭が改行・全角の記号でも、取り込むと元に戻る', () => {
+    const rows = [{ id: ACC1, name: '＝全角', description: '\n改行始まり', phone: '＋81' }]
+    const { imported } = roundTrip('Account', rows)
+    expect(imported[0]).toMatchObject({ name: '＝全角', description: '\n改行始まり', phone: '＋81' })
   })
 })

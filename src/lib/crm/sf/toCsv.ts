@@ -10,14 +10,21 @@
  *   値の形は toSf.ts と同じ（日付 YYYY-MM-DD・日時は ISO の UTC・真偽は true / false）
  * - 参照は uuid の列（ParentId / AccountId / WhatId / WhoId）と、名前の列（Parent.Name / Account.Name / Opportunity.Name / Who.Email）の
  *   両方を出す。uuid の列を左に置く（取り込みは先の列を使うので、同じ space には uuid で正確に結ばれる）
- * - ToDo の関連先が商談のときは WhatId を出さず Opportunity.Name だけを出す（取り込みは WhatId の uuid を取引先として探すため）。
- *   相手がリードのときも WhoId を出さない（責任者として探すため）。この 2 つは、取り込むと名前・メールでだけ結ばれる
+ * - ToDo の WhatId / WhoId は、取引先・商談 / 責任者・リード のどちらか入っているほうの uuid。何を指すかは
+ *   What.Type（Account / Opportunity）・Who.Type（Contact / Lead）の列に出す（取り込みはこの列で行き先を決める）。
+ *   別の space へ移すときは uuid が使えないので、Opportunity.Name・Who.Email（責任者もリードもメール）で結ぶ
+ * - 取引先は、親を子より先に並べる（取り込みは上から順に入れるので、親が後だと結べない）。循環していれば元の順のまま
+ * - 取り込みの 1 回の上限（IMPORT_MAX_ROWS）を超える行数は、exportCsvFiles で上限ごとのファイルに分ける
  * - RFC 4180（カンマ・改行・引用符を含むセルは引用符で囲み、" は ""）・改行は CRLF・先頭に UTF-8 の BOM（Excel の文字化け対策）
- * - CSV インジェクション対策: 文字列のセルが `=` `+` `-` `@` タブ・CR で始まるときは、先頭に `'` を付ける
- *   （数値はそのまま。取り込み側 fromSf.ts の unescapeCsvInjection が外す）
+ * - CSV インジェクション対策: 見出しと文字列のセルが `=` `+` `-` `@`・タブ・CR・LF・全角の `＝＋－＠` で始まるときは、
+ *   先頭に `'` を付ける（数値はそのまま。取り込み側 fromSf.ts の unescapeCsvInjection が外す。規則は csvInjection.ts）
+ * - 数値は指数表記（1e-7・1e+21）にしない（取り込みは `-?\d+(\.\d+)?` の形だけ読むため。numberText.ts）
  */
 import type { CustomFieldDefShape } from '@/lib/crm/customFields'
 import { sortCustomFieldDefs } from '@/lib/crm/customFields'
+import { escapeCsvInjection } from '@/lib/crm/sf/csvInjection'
+import { IMPORT_MAX_ROWS } from '@/lib/crm/sf/importResult'
+import { plainNumberText } from '@/lib/crm/sf/numberText'
 import type { SfObjectName } from '@/lib/crm/sf/schema'
 import { sfColumnSpecs, toSfRecord } from '@/lib/crm/sf/toSf'
 
@@ -27,6 +34,8 @@ export interface CsvLookups {
   opportunityNameById?: ReadonlyMap<string, string>
   /** 責任者 id → メール */
   contactEmailById?: ReadonlyMap<string, string>
+  /** リード id → メール */
+  leadEmailById?: ReadonlyMap<string, string>
 }
 
 export interface ToCsvOptions {
@@ -38,15 +47,7 @@ export interface ToCsvOptions {
 const BOM = '﻿'
 const CRLF = '\r\n'
 
-const INJECTION_NEEDS_QUOTE = /^'*[=+\-@\t\r]/
-
-/**
- * 先頭が数式として読まれる文字（その前に ' が何個あってもよい）の文字列に、先頭の ' を付ける。
- * ' が前にある値にも付けるのは、取り込み側が外す 1 つで元の値に戻るようにするため
- */
-export function escapeCsvInjection(value: string): string {
-  return INJECTION_NEEDS_QUOTE.test(value) ? `'${value}` : value
-}
+export { escapeCsvInjection }
 
 function quoteCell(text: string): string {
   return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
@@ -56,7 +57,8 @@ function quoteCell(text: string): string {
 function cellText(value: unknown): string {
   if (value === null || value === undefined) return ''
   if (typeof value === 'string') return quoteCell(escapeCsvInjection(value))
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  if (typeof value === 'number') return plainNumberText(value)
+  if (typeof value === 'boolean') return String(value)
   return quoteCell(escapeCsvInjection(JSON.stringify(value)))
 }
 
@@ -85,6 +87,10 @@ const NAME_COLUMNS: Readonly<Record<SfObjectName, readonly NameColumn[]>> = {
   Lead: [],
   Task: [
     {
+      header: 'What.Type',
+      get: (row) => (idOf(row, 'what_opportunity_id') ? 'Opportunity' : idOf(row, 'what_account_id') ? 'Account' : undefined),
+    },
+    {
       header: 'Account.Name',
       // 関連先が取引先のときだけ（商談のときは Opportunity.Name で結ぶ）
       get: (row, lookups) => (idOf(row, 'what_opportunity_id') ? undefined : accountName('what_account_id')(row, lookups)),
@@ -97,19 +103,20 @@ const NAME_COLUMNS: Readonly<Record<SfObjectName, readonly NameColumn[]>> = {
       },
     },
     {
+      header: 'Who.Type',
+      get: (row) => (idOf(row, 'who_contact_id') ? 'Contact' : idOf(row, 'who_lead_id') ? 'Lead' : undefined),
+    },
+    {
+      // 責任者のメール。相手がリードならリードのメール（取り込みは Who.Type で責任者かリードかを決める）
       header: 'Who.Email',
       get: (row, lookups) => {
-        const id = idOf(row, 'who_contact_id')
-        return id ? lookups.contactEmailById?.get(id) : undefined
+        const contactId = idOf(row, 'who_contact_id')
+        if (contactId) return lookups.contactEmailById?.get(contactId)
+        const leadId = idOf(row, 'who_lead_id')
+        return leadId ? lookups.leadEmailById?.get(leadId) : undefined
       },
     },
   ],
-}
-
-/** ToDo の WhatId / WhoId は、取り込みで正しく結ばれるほうだけ出す（取引先・責任者） */
-function importableTaskRef(sf: string, row: Row): unknown {
-  if (sf === 'WhatId') return idOf(row, 'what_opportunity_id') ? null : (row.what_account_id ?? null)
-  return row.who_contact_id ?? null
 }
 
 /** 行のカスタム項目を、鍵の小文字で引く表にする（綴りの大文字小文字が違う鍵も拾う。完全に一致する鍵を先に採る） */
@@ -125,9 +132,58 @@ function customValues(row: Row): Map<string, unknown> {
   return out
 }
 
+/**
+ * 取引先を、親が子より先になるように並べ替える（親が一覧に無い行は元の位置。ほかの順は元のまま）。
+ * 親をたどって循環に着く行は、並べ替えずに元の順のまま出す
+ */
+function parentsFirst(rows: readonly Row[]): readonly Row[] {
+  const byId = new Map<string, number>()
+  rows.forEach((row, i) => {
+    const id = idOf(row, 'id')
+    if (id && !byId.has(id)) byId.set(id, i)
+  })
+  const parentIndex = (i: number): number | undefined => {
+    const parent = idOf(rows[i], 'parent_id')
+    const at = parent ? byId.get(parent) : undefined
+    return at === i ? undefined : at
+  }
+  // 親をたどって循環に着く行
+  const cyclic = new Set<number>()
+  rows.forEach((_, start) => {
+    const chain: number[] = []
+    const seen = new Set<number>()
+    let at: number | undefined = start
+    while (at !== undefined && !seen.has(at) && !cyclic.has(at)) {
+      seen.add(at)
+      chain.push(at)
+      at = parentIndex(at)
+    }
+    if (at !== undefined && (seen.has(at) || cyclic.has(at))) for (const i of chain) cyclic.add(i)
+  })
+
+  const done = new Set<number>()
+  const out: Row[] = []
+  rows.forEach((_, start) => {
+    if (done.has(start)) return
+    // 先に出していない親をさかのぼり、いちばん上から出す
+    const stack: number[] = []
+    let at: number | undefined = start
+    while (at !== undefined && !done.has(at)) {
+      stack.push(at)
+      at = cyclic.has(at) ? undefined : parentIndex(at)
+    }
+    while (stack.length > 0) {
+      const i = stack.pop() as number
+      done.add(i)
+      out.push(rows[i])
+    }
+  })
+  return out
+}
+
 export function toCsv(sobject: SfObjectName, rows: readonly object[], options: ToCsvOptions = {}): string {
   const lookups = options.lookups ?? {}
-  const typedRows = rows as readonly Row[]
+  const typedRows = sobject === 'Account' ? parentsFirst(rows as readonly Row[]) : (rows as readonly Row[])
   const specs = sfColumnSpecs(sobject).filter((s) => !s.readOnly)
   const nameColumns = NAME_COLUMNS[sobject]
 
@@ -155,14 +211,13 @@ export function toCsv(sobject: SfObjectName, rows: readonly object[], options: T
   }
   const perRowCustom = typedRows.map(customValues)
 
-  const lines: string[] = [[...headers, ...customHeaders].map(quoteCell).join(',')]
+  const lines: string[] = [[...headers, ...customHeaders].map((h) => quoteCell(escapeCsvInjection(h))).join(',')]
 
   typedRows.forEach((row, index) => {
     const record = toSfRecord(sobject, row)
     const cells: string[] = []
     for (const spec of specs) {
-      const value = sobject === 'Task' && (spec.sf === 'WhatId' || spec.sf === 'WhoId') ? importableTaskRef(spec.sf, row) : record[spec.sf]
-      cells.push(cellText(value))
+      cells.push(cellText(record[spec.sf]))
     }
     for (const column of nameColumns) cells.push(cellText(column.get(row, lookups)))
     cells.push(cellText(record.SfId__c))
@@ -176,9 +231,31 @@ export function toCsv(sobject: SfObjectName, rows: readonly object[], options: T
 
 const pad2 = (n: number) => String(n).padStart(2, '0')
 
-/** `crm-<種類の英名の小文字>-<YYYYMMDD-HHmm>.csv`（ローカル時刻） */
-export function crmExportFileName(sobject: SfObjectName, at: Date): string {
+/** `crm-<種類の英名の小文字>-<YYYYMMDD-HHmm>.csv`（ローカル時刻）。分けるときは、拡張子の前に `-part<番号>` */
+export function crmExportFileName(sobject: SfObjectName, at: Date, part?: number): string {
   const date = `${at.getFullYear()}${pad2(at.getMonth() + 1)}${pad2(at.getDate())}`
   const time = `${pad2(at.getHours())}${pad2(at.getMinutes())}`
-  return `crm-${sobject.toLowerCase()}-${date}-${time}.csv`
+  return `crm-${sobject.toLowerCase()}-${date}-${time}${part === undefined ? '' : `-part${part}`}.csv`
+}
+
+export interface CsvFile {
+  fileName: string
+  text: string
+}
+
+/**
+ * 書き出すファイルを作る。取り込みは 1 回 IMPORT_MAX_ROWS 行までなので、それを超えるときは上限ごとに分ける
+ * （`-part1` `-part2` …。取引先は、親を先に並べ替えてから分ける）。0 件でも見出しだけの 1 ファイル
+ */
+export function exportCsvFiles(sobject: SfObjectName, rows: readonly object[], options: ToCsvOptions, at: Date): CsvFile[] {
+  const ordered = sobject === 'Account' ? parentsFirst(rows as readonly Row[]) : rows
+  if (ordered.length <= IMPORT_MAX_ROWS) return [{ fileName: crmExportFileName(sobject, at), text: toCsv(sobject, ordered, options) }]
+  const files: CsvFile[] = []
+  for (let from = 0; from < ordered.length; from += IMPORT_MAX_ROWS) {
+    files.push({
+      fileName: crmExportFileName(sobject, at, files.length + 1),
+      text: toCsv(sobject, ordered.slice(from, from + IMPORT_MAX_ROWS), options),
+    })
+  }
+  return files
 }

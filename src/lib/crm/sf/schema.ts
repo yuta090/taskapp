@@ -5,7 +5,8 @@
  * スマホアプリからも共有されうる `src/lib` に置くので、React・Next.js・ブラウザに依存しない。
  *
  * - column は DB の取り込み（rpc_crm_import）が受ける行の鍵。参照は `*_ref`（uuid・sf_id・名前・メールのどれでも引ける）
- * - Task の WhatId / WhoId は、先頭の文字で何を指すかが変わるので、fromSf.ts が分けて送る（column は仮の `what_ref` / `who_ref`）
+ * - Task の WhatId / WhoId は、What.Type / Who.Type の列か、先頭の文字で何を指すかが変わるので、fromSf.ts が分けて送る
+ *   （column は仮の `what_ref` / `who_ref`。`what_type` / `who_type` は送らない印だけの仮の名前）
  * - 日本語ラベルは、右の Inspector の表示名に合わせる
  * - 読み取り専用（DB が決める値・SF が決める値）は readOnly に持ち、取り込まない
  */
@@ -206,8 +207,10 @@ const TASK: SfObjectSchema = {
     f('WhatId', 'what_ref', '関連先（Id）', 'ref'),
     f('Account.Name', 'what_account_ref', '関連先の取引先名', 'ref'),
     f('Opportunity.Name', 'what_opportunity_ref', '関連先の商談名', 'ref'),
+    f('What.Type', 'what_type', '関連先の種類（Account / Opportunity）'),
     f('WhoId', 'who_ref', '責任者・リード（Id）', 'ref'),
-    f('Who.Email', 'who_contact_ref', '責任者のメール', 'ref'),
+    f('Who.Type', 'who_type', '相手の種類（Contact / Lead）'),
+    f('Who.Email', 'who_contact_ref', '責任者・リードのメール', 'ref'),
     f('Contact.Email', 'who_contact_ref', '責任者のメール（Contact）', 'ref'),
     f('Description', 'description', '説明'),
     f('TaskSubtype', 'task_subtype', '種類'),

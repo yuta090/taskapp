@@ -3,7 +3,8 @@
 import { toast } from 'sonner'
 import { useCrmCustomFieldDefs } from '@/lib/hooks/useCrmCustomFieldDefs'
 import { downloadTextFile } from '@/lib/crm/download'
-import { crmExportFileName, toCsv, type CsvLookups } from '@/lib/crm/sf/toCsv'
+import { exportCsvFiles, type CsvLookups } from '@/lib/crm/sf/toCsv'
+import { IMPORT_MAX_ROWS } from '@/lib/crm/sf/importResult'
 import type { SfObjectName } from '@/lib/crm/sf/schema'
 
 interface CsvExportButtonProps {
@@ -23,8 +24,10 @@ export function CsvExportButton({ spaceId, sobject, rows, getLookups }: CsvExpor
   const exportCsv = () => {
     if (empty) return
     try {
-      const text = toCsv(sobject, rows, { defs: defsOf(sobject), lookups: getLookups?.() })
-      downloadTextFile(crmExportFileName(sobject, new Date()), text)
+      // 取り込みは 1 回 IMPORT_MAX_ROWS 行までなので、超えるときは分けて保存する
+      const files = exportCsvFiles(sobject, rows, { defs: defsOf(sobject), lookups: getLookups?.() }, new Date())
+      for (const file of files) downloadTextFile(file.fileName, file.text)
+      if (files.length > 1) toast.success(`${IMPORT_MAX_ROWS.toLocaleString('ja-JP')} 件ずつ ${files.length} 個のファイルに分けて書き出しました`)
     } catch {
       toast.error('CSV を書き出せませんでした')
     }
@@ -35,7 +38,13 @@ export function CsvExportButton({ spaceId, sobject, rows, getLookups }: CsvExpor
       type="button"
       data-testid="crm-csv-export"
       disabled={empty}
-      title={empty ? '書き出す行がありません' : `いま出ている ${rows.length.toLocaleString('ja-JP')} 件を CSV で書き出します`}
+      title={
+        empty
+          ? '書き出す行がありません'
+          : rows.length > IMPORT_MAX_ROWS
+            ? `いま出ている ${rows.length.toLocaleString('ja-JP')} 件を、${IMPORT_MAX_ROWS.toLocaleString('ja-JP')} 件ずつ分けて CSV で書き出します`
+            : `いま出ている ${rows.length.toLocaleString('ja-JP')} 件を CSV で書き出します`
+      }
       onClick={exportCsv}
       className="h-7 px-2.5 text-xs font-medium rounded-md border bg-surface text-gray-600 border-gray-200 hover:bg-gray-50 transition-colors disabled:opacity-50 disabled:hover:bg-surface"
     >
