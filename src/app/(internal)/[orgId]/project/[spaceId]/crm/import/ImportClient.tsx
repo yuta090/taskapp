@@ -172,6 +172,12 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
     [clearOutcome, file, mapHeaders, sobject]
   )
 
+  // 読み込みが終わった時点の対象と移すモードで列を割り当てる（読み込み中に変わっても、古い設定で作らない）
+  const latestSettings = useRef({ sobject, moveMode })
+  useEffect(() => {
+    latestSettings.current = { sobject, moveMode }
+  }, [sobject, moveMode])
+
   const loadFile = useCallback(
     async (picked: File) => {
       const seq = (readSeq.current += 1)
@@ -191,7 +197,7 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
         }
         setFileError(null)
         setFile({ name: picked.name, encoding, headers, rows, truncated })
-        setTargets(mapHeaders(sobject, headers, moveMode))
+        setTargets(mapHeaders(latestSettings.current.sobject, headers, latestSettings.current.moveMode))
       } catch (err) {
         if (seq !== readSeq.current) return
         setFile(null)
@@ -200,7 +206,7 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
         if (seq === readSeq.current) setLoading(false)
       }
     },
-    [clearOutcome, mapHeaders, moveMode, sobject]
+    [clearOutcome, mapHeaders]
   )
 
   const changeTarget = useCallback(
@@ -295,7 +301,11 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
         }
       } catch (err) {
         const message = errorText(err, '取り込みに失敗しました')
-        if (commit) setCommitFailure({ fileName, kind: 'network', message })
+        if (commit) {
+          // 保存されたか分からないので、予行の結果を捨てる（同じ「取り込む」をもう一度押させない。再開は予行から）
+          setPreview(null)
+          setCommitFailure({ fileName, kind: 'network', message })
+        }
         else if (isCurrent()) setFailure(message)
       } finally {
         setRunning(false)
@@ -376,7 +386,7 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
                 key={name}
                 type="button"
                 aria-pressed={sobject === name}
-                disabled={running}
+                disabled={running || loading}
                 onClick={() => changeObject(name)}
                 className={toggleClass(sobject === name)}
               >
@@ -422,6 +432,7 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
                 <input
                   type="checkbox"
                   checked={moveMode}
+                  disabled={loading}
                   onChange={(e) => changeMoveMode(e.target.checked)}
                   className="h-3.5 w-3.5 rounded border-gray-300 accent-indigo-600"
                 />

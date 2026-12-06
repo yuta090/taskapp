@@ -1,6 +1,6 @@
 import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react'
 import { toast } from 'sonner'
 import { CsvExportButton } from '@/components/crm/CsvExportButton'
 import { parseCsv } from '@/lib/crm/csv'
@@ -104,6 +104,20 @@ describe('CsvExportButton', () => {
     expect(mockLoad).toHaveBeenCalledTimes(1)
     expect(parseCsv(saved[0].text)[0]).toContain('Rank__c')
     await waitFor(() => expect(button).toBeEnabled())
+  })
+
+  it('定義の取得を待っている間に一覧を離れたら、保存しない（移動先でダウンロードが始まらない）', async () => {
+    let release: (v: unknown) => void = () => {}
+    mockLoad.mockReturnValue(new Promise((resolve) => (release = resolve)))
+    const view = render(<CsvExportButton spaceId="s1" sobject="Contact" rows={rows} />)
+    fireEvent.click(screen.getByRole('button', { name: 'CSV で書き出す' }))
+    view.unmount()
+    await act(async () => {
+      release([])
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+    expect(saved).toHaveLength(0)
+    expect(toast.error).not.toHaveBeenCalled()
   })
 
   it('定義を取れなかったら、書き出さずにエラーを出す', async () => {

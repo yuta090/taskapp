@@ -527,6 +527,25 @@ describe('ファイルの読み込み中', () => {
     hold.restore()
   })
 
+  it('読み込み中は、対象と「別のプロジェクトから移す」を切り替えられない。読み込みが終わったときの設定で列を割り当てる', async () => {
+    setup()
+    await choose(csvFile('Id,Name\n0015g00000AbCdEAAV,A社\n'))
+    fireEvent.click(screen.getByLabelText('別のプロジェクトから移す'))
+    expect(screen.getByLabelText('「Id」の取り込み先')).toHaveValue('skip')
+    const hold = holdNextRead()
+    fireEvent.change(screen.getByLabelText('CSV ファイルを選ぶ'), { target: { files: [csvFile('Id,Name\n0015g00000AbCdEAAW,B社\n', 'b.csv')] } })
+    expect(screen.getByLabelText('別のプロジェクトから移す')).toBeDisabled()
+    expect(screen.getByRole('button', { name: '責任者' })).toBeDisabled()
+    hold.finish()
+    await waitFor(() => expect(screen.getByLabelText('別のプロジェクトから移す')).toBeEnabled())
+    expect(screen.getByLabelText('「Id」の取り込み先')).toHaveValue('skip')
+    expect(screen.getByRole('button', { name: '責任者' })).toBeEnabled()
+    // オフに戻せば、Id は自動の対応に戻る（外れたままにならない）
+    fireEvent.click(screen.getByLabelText('別のプロジェクトから移す'))
+    expect(screen.getByLabelText('「Id」の取り込み先')).toHaveValue('field:Id')
+    hold.restore()
+  })
+
   it('予行のあとに、行の組み立てが変わったら（定義が読み込み直された）、確定は止めて予行からやり直させる', async () => {
     const view = setup()
     await choose(csvFile('Name\nA\n'))
@@ -543,7 +562,7 @@ describe('ファイルの読み込み中', () => {
 })
 
 describe('確定が取り込めなかったとき', () => {
-  async function previewThenHoldCommit() {
+  async function previewThenHoldCommit(changeSettings = true) {
     setup()
     await choose(csvFile('Name,Phone\nA,03\n', 'customers.csv'))
     fireEvent.click(screen.getByRole('button', { name: '予行' }))
@@ -554,7 +573,7 @@ describe('確定が取り込めなかったとき', () => {
     fireEvent.click(commit)
     await waitFor(() => expect(mockRun).toHaveBeenCalledTimes(2))
     // 待っている間に設定を変える
-    fireEvent.change(screen.getByLabelText('「Phone」の取り込み先'), { target: { value: 'skip' } })
+    if (changeSettings) fireEvent.change(screen.getByLabelText('「Phone」の取り込み先'), { target: { value: 'skip' } })
     return { settle, fail }
   }
 
@@ -577,6 +596,16 @@ describe('確定が取り込めなかったとき', () => {
     expect(box).toHaveTextContent('一覧')
     expect(box).not.toHaveTextContent('何も保存されていません')
     expect(box).toHaveTextContent('Failed to fetch')
+  })
+
+  it('通信エラーのあとは、予行の結果を捨てて「取り込む」を出さない。もう一度は予行から', async () => {
+    const { fail } = await previewThenHoldCommit(false)
+    fail(new Error('Failed to fetch'))
+    await screen.findByTestId('crm-import-commit-failure')
+    expect(screen.queryByRole('button', { name: '取り込む' })).toBeNull()
+    expect(screen.queryByTestId('crm-import-result')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    expect(await screen.findByRole('button', { name: '取り込む' })).toBeInTheDocument()
   })
 })
 

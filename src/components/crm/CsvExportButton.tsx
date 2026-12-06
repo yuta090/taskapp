@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { useCrmCustomFieldDefsLoader } from '@/lib/hooks/useCrmCustomFieldDefs'
 import { downloadTextFile } from '@/lib/crm/download'
@@ -22,6 +22,14 @@ interface CsvExportButtonProps {
 export function CsvExportButton({ spaceId, sobject, rows, getLookups }: CsvExportButtonProps) {
   const loadDefs = useCrmCustomFieldDefsLoader(spaceId)
   const [busy, setBusy] = useState(false)
+  // 待っている間に一覧を離れたら、保存しない（移動先でダウンロードが始まらないように）
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
   const empty = rows.length === 0
 
   const exportCsv = async () => {
@@ -33,18 +41,20 @@ export function CsvExportButton({ spaceId, sobject, rows, getLookups }: CsvExpor
       try {
         all = await loadDefs()
       } catch {
-        toast.error('カスタム項目の定義を読めなかったため、書き出しませんでした。もう一度押してください')
+        if (mounted.current) toast.error('カスタム項目の定義を読めなかったため、書き出しませんでした。もう一度押してください')
         return
       }
+      if (!mounted.current) return
       // 書き出しの本体は、押したときに読み込む（一覧の表示を重くしない）
       const { exportCsvFiles } = await import('@/lib/crm/sf/toCsv')
+      if (!mounted.current) return
       // 取り込みは 1 回 IMPORT_MAX_ROWS 行までなので、超えるときは分けて保存する
       const defs = sortCustomFieldDefs(all.filter((d) => d.sobject === sobject))
       const files = exportCsvFiles(sobject, rows, { defs, lookups: getLookups?.() }, new Date())
       for (const file of files) downloadTextFile(file.fileName, file.text)
       if (files.length > 1) toast.success(`${IMPORT_MAX_ROWS.toLocaleString('ja-JP')} 件ずつ ${files.length} 個のファイルに分けて書き出しました`)
     } catch {
-      toast.error('CSV を書き出せませんでした')
+      if (mounted.current) toast.error('CSV を書き出せませんでした')
     } finally {
       setBusy(false)
     }

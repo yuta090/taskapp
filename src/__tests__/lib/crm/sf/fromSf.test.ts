@@ -168,6 +168,13 @@ describe('autoMapHeader（対応表の自動判定）', () => {
     expect(autoMapHeader('Opportunity', '完了予定日')).toEqual(fieldTarget('CloseDate'))
     expect(autoMapHeader('Task', '件名')).toEqual(fieldTarget('Subject'))
   })
+  it('ToDo の相手のメールは、いまの見出しも、以前の見出し「責任者のメール」も Who.Email に割り当てる', () => {
+    expect(autoMapHeader('Task', '責任者・リードのメール')).toEqual(fieldTarget('Who.Email'))
+    expect(autoMapHeader('Task', '責任者のメール')).toEqual(fieldTarget('Who.Email'))
+    expect(autoMapHeaders('Task', ['件名', '責任者のメール'])).toEqual([fieldTarget('Subject'), fieldTarget('Who.Email')])
+    // 責任者の取り込みの「責任者のメール」は、これまでどおり Email
+    expect(autoMapHeader('Contact', 'メール')).not.toEqual(SKIP_TARGET)
+  })
   it('前後の空白と BOM は無視する', () => {
     expect(autoMapHeader('Account', ' Name ')).toEqual(fieldTarget('Name'))
     expect(autoMapHeader('Account', '﻿Id')).toEqual(fieldTarget('Id'))

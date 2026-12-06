@@ -276,10 +276,19 @@ export function findFieldBySfName(sobject: SfObjectName, name: string): SfField 
   return SF_SCHEMAS[sobject].fields.find((x) => norm(x.sf) === key)
 }
 
-/** 日本語ラベル（前後の空白は無視）から項目を引く */
+/** 以前の日本語ラベル（ラベルを変えても、前の見出しの CSV が自動で割り当たるように残す。ラベルを変えたらここへ足す） */
+const LEGACY_LABELS: Partial<Record<SfObjectName, Record<string, string>>> = {
+  Task: { 責任者のメール: 'Who.Email' },
+}
+
+/** 日本語ラベル（前後の空白は無視。以前のラベルも）から項目を引く */
 export function findFieldByLabel(sobject: SfObjectName, label: string): SfField | undefined {
   const key = label.trim()
-  return SF_SCHEMAS[sobject].fields.find((x) => x.label === key)
+  const fields = SF_SCHEMAS[sobject].fields
+  const found = fields.find((x) => x.label === key)
+  if (found) return found
+  const legacy = LEGACY_LABELS[sobject]?.[key]
+  return legacy ? fields.find((x) => x.sf === legacy) : undefined
 }
 
 /** 読み取り専用の項目を SF 名・日本語ラベルから引く（取り込まない一覧） */
