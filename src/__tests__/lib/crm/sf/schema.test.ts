@@ -1,7 +1,8 @@
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  OPPORTUNITY_CONTACT_ROLE_SCHEMA,
   SF_OBJECT_NAMES,
   SF_SCHEMAS,
   findFieldBySfName,
@@ -169,5 +170,43 @@ describe('SF_SCHEMAS', () => {
     expect(SF_SCHEMAS.Opportunity.label).toBe('商談')
     expect(SF_SCHEMAS.Lead.label).toBe('リード')
     expect(SF_SCHEMAS.Task.label).toBe('ToDo')
+  })
+})
+
+describe('OPPORTUNITY_CONTACT_ROLE_SCHEMA（商談の責任者。取り込みには含めない）', () => {
+  it('SF の OpportunityId / ContactId / Role / IsPrimary が表の列に対応する', () => {
+    const s = OPPORTUNITY_CONTACT_ROLE_SCHEMA
+    expect(s.sobject).toBe('OpportunityContactRole')
+    expect(s.table).toBe('crm_opportunity_contact_roles')
+    expect(s.fields.filter((f) => f.sf !== 'Id').map((f) => [f.sf, f.column, f.type])).toEqual([
+      ['OpportunityId', 'opportunity_id', 'ref'],
+      ['ContactId', 'contact_id', 'ref'],
+      ['Role', 'role', 'text'],
+      ['IsPrimary', 'is_primary', 'boolean'],
+    ])
+  })
+
+  it('取り込みの種類（SF_OBJECT_NAMES・SF_SCHEMAS）には入っていない', () => {
+    expect(isSfObjectName('OpportunityContactRole')).toBe(false)
+    expect(Object.keys(SF_SCHEMAS)).not.toContain('OpportunityContactRole')
+  })
+
+  it('列は migration の表に実在する', () => {
+    const dir = path.resolve(process.cwd(), 'supabase/migrations')
+    const file = readdirSync(dir).find((n) => n.endsWith('_crm_opportunity_contact_roles.sql') && !n.startsWith('._'))
+    expect(file).toBeDefined()
+    const sql = readFileSync(path.join(dir, file as string), 'utf8')
+    const body = sql.replace(/--[^\n]*/g, '')
+    for (const f of OPPORTUNITY_CONTACT_ROLE_SCHEMA.fields) {
+      expect(new RegExp(`\\b${f.column}\\b`).test(body), f.column).toBe(true)
+    }
+  })
+
+  it('SF 名・ラベルは重ならない', () => {
+    const s = OPPORTUNITY_CONTACT_ROLE_SCHEMA
+    const names = [...s.fields.map((f) => f.sf), ...s.readOnly.map((f) => f.sf)].map((x) => x.toLowerCase())
+    expect(new Set(names).size).toBe(names.length)
+    const labels = [...s.fields.map((f) => f.label), ...s.readOnly.map((f) => f.label)]
+    expect(new Set(labels).size).toBe(labels.length)
   })
 })

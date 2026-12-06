@@ -232,6 +232,35 @@ export const SF_SCHEMAS: Readonly<Record<SfObjectName, SfObjectSchema>> = {
   Task: TASK,
 }
 
+/**
+ * 商談の責任者（SF の OpportunityContactRole）の対応。
+ *
+ * CSV の取り込み（SF_OBJECT_NAMES・rpc_crm_import）には含めない。取り込みは後の PR。
+ * そのため SfObjectName には足さず、別の定数で持つ。column は表の列名そのもの
+ * （OpportunityId / ContactId は同じ space の uuid）。
+ */
+export interface SfRelatedObjectSchema {
+  sobject: 'OpportunityContactRole'
+  label: string
+  table: string
+  fields: readonly SfField[]
+  readOnly: readonly SfReadOnlyField[]
+}
+
+export const OPPORTUNITY_CONTACT_ROLE_SCHEMA: SfRelatedObjectSchema = {
+  sobject: 'OpportunityContactRole',
+  label: '商談の責任者',
+  table: 'crm_opportunity_contact_roles',
+  fields: [
+    ID,
+    f('OpportunityId', 'opportunity_id', '商談', 'ref'),
+    f('ContactId', 'contact_id', '責任者', 'ref'),
+    f('Role', 'role', '役割'),
+    f('IsPrimary', 'is_primary', '主', 'boolean'),
+  ],
+  readOnly: COMMON_READ_ONLY.filter((x) => x.sf !== 'LastActivityDate'),
+}
+
 export function isSfObjectName(value: unknown): value is SfObjectName {
   return typeof value === 'string' && (SF_OBJECT_NAMES as readonly string[]).includes(value)
 }
