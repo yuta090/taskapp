@@ -8,7 +8,6 @@ import {
   validateProbability,
   picklistErrorMessage,
   moveId,
-  renameColumn,
   sortPicklistRows,
 } from '@/lib/crm/picklistSettings'
 
@@ -67,6 +66,15 @@ describe('picklistErrorMessage', () => {
     expect(picklistErrorMessage({ code: '23505', message: 'duplicate key' }, 'x')).toBe('同じ API 名が既にあります')
   })
 
+  it('40001（並びが変わっている）は picklist: の接頭辞を外して出す。接頭辞が無ければ読み込み直しの案内', () => {
+    expect(
+      picklistErrorMessage({ code: '40001', message: 'picklist: ほかの操作で並びが変わっています。読み込み直してからもう一度並べ替えてください' }, 'x')
+    ).toBe('ほかの操作で並びが変わっています。読み込み直してからもう一度並べ替えてください')
+    expect(picklistErrorMessage({ code: '40001', message: 'could not serialize' }, 'x')).toBe(
+      'ほかの操作で並びが変わっています。読み込み直してからもう一度並べ替えてください'
+    )
+  })
+
   it('42501 は権限、55P03（ロック待ちの時間切れ）は再試行の案内', () => {
     expect(picklistErrorMessage({ code: '42501', message: 'forbidden' }, 'x')).toBe('この操作の権限がありません')
     expect(picklistErrorMessage({ code: '55P03', message: 'lock timeout' }, 'x')).toBe('ほかの操作と重なりました。少し待ってからもう一度お試しください')
@@ -95,31 +103,6 @@ describe('moveId', () => {
     const ids = ['a', 'b']
     moveId(ids, 'b', 'up')
     expect(ids).toEqual(['a', 'b'])
-  })
-})
-
-describe('renameColumn', () => {
-  it('列の値が from の行だけ to に書き換える（確度・予測分類など、ほかの列は触らない）', () => {
-    const rows = [
-      { id: '1', stage_name: '提案', probability: 77, forecast_category: 'Commit' },
-      { id: '2', stage_name: '商談', probability: 20, forecast_category: 'Pipeline' },
-    ]
-    const next = renameColumn(rows, 'stage_name', '提案', '見積提示')
-    expect(next).toEqual([
-      { id: '1', stage_name: '見積提示', probability: 77, forecast_category: 'Commit' },
-      { id: '2', stage_name: '商談', probability: 20, forecast_category: 'Pipeline' },
-    ])
-    expect(next[1]).toBe(rows[1])
-  })
-
-  it('当てはまる行が無ければ同じ配列を返す', () => {
-    const rows = [{ id: '1', status: 'a' }]
-    expect(renameColumn(rows, 'status', 'zzz', 'b')).toBe(rows)
-  })
-
-  it('status が null の行は触らない', () => {
-    const rows = [{ id: '1', status: null as string | null }]
-    expect(renameColumn(rows, 'status', 'a', 'b')).toBe(rows)
   })
 })
 

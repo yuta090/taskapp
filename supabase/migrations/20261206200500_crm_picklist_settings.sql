@@ -27,10 +27,23 @@
 --   crm_opportunities_sync_stage が 22023 で断る。すでに付いている商談は、そのまま読める・ほかの列を直せる。
 --   無効にできるのはフェーズだけ（リード状況・ToDo の状況には is_active の列が無い）。
 --
+-- ロックの順（12 の書く関数すべて同じ。入れ替えるとデッドロックになる）:
+--   1 つ目 設定の鍵（crm_picklist_serialize: 同じ space・同じ表の設定どうしを 1 つずつにする）
+--   2 つ目 参照する表（商談・リード・活動）の share row exclusive（書き込みだけ止める）
+--   3 つ目 値の行の FOR UPDATE
+--   付ける側（商談・リード・活動のトリガー）は、その表の行を書いてから、値の行を FOR SHARE で押さえる。
+--   だから関数も「参照する表 → 値の行」の順に取る。
+--
+-- 並べ替えの古さ: *_reorder は、画面が見ていた並び（p_prev_ids）も受け取り、今の並びと違えば 40001 で断る
+--   （省くと確かめない）。ほかの人が先に並べ替えた・足した・消した並びを、黙って上書きしない。
+--
+-- 使い始めるボタン（rpc_crm_enable_space）: 初期値は、その space のその表が空のときだけ入れる（節 2b）。
+--
 -- 節:
 --   0) ロック（トリガーを触る 3 つの表を先に押さえる）
 --   1) 内部の関数（権限の確認・不変条件・使用中の確認・名前の整え）
---   2) crm_opportunities_sync_stage: 無効なフェーズを新しく付けるのを断る
+--   2) crm_opportunities_sync_stage: 無効なフェーズを新しく付けるのを断る（付けるあいだフェーズの行を FOR SHARE で押さえる）
+--   2b) リード・活動のトリガー・リードの変換・使い始めるボタン: 値の行を押さえる／初期値を戻さない
 --   3) 改名の追従で updated_at / updated_by を動かさないトリガー（商談・リード・活動）
 --   4) 書く関数 12 個（フェーズ・リード状況・ToDo の状況 × 作る・直す・消す・並べ替える）
 --   5) 表の説明の更新・カタログの確認
@@ -255,20 +268,26 @@ revoke all on function public.crm_picklist_check_stage_attrs(boolean, boolean, b
 
 
 -- =============================================================================
--- 節 2: 無効なフェーズを商談に新しく付けない（PR3 への宿題）
---   20261205033000_crm_opp_explicit_probability.sql の本体に、無効の確認を 1 か所だけ足した（ほかは同じ）。
---   「新しく付ける」= 作るとき、または元のフェーズがまだ在るまま別のフェーズへ付け替えるとき（v_changed と同じ条件）。
---   名前の変更への追従（元の名前のフェーズがもう無い）は、無効なフェーズでも通す。
+-- 節 2: 無効なフェーズを商談に新しく付けない（PR3 への宿題）／付けるあいだフェーズの行を押さえる
+--   20261205033000_crm_opp_explicit_probability.sql の本体に、次の 2 つを足した（ほかは同じ）。
+--   「新しく付ける」= 作るとき、または元のフェーズがまだ在るまま別のフェーズへ付け替えるとき（確度の入れ直しと同じ条件）。
+--   名前の変更への追従（元の名前のフェーズがもう無い）は、新しく付けるのではないので、何も押さえず・何も断らない。
+--   1) 無効なフェーズは 22023、無いフェーズは 23503 で断る（外部キーの確認は、この関数のあとなので間に合わない）
+--   2) 新しく付けるときは、読んだフェーズの行を FOR SHARE で押さえる。無効化・名前の変更・削除の関数はその行を
+--      FOR UPDATE で取るので、「無効でないと読んだあとに無効にされる」「読んだあとに消される・名前が変わる」が起きない
+--      （外部キーの確認の FOR KEY SHARE は、行を直したあとに取られるので、これだけでは防げない）
+--   definer: FOR SHARE は値の表への UPDATE 権限が要るので、呼んだ人の権限によらず、表の持ち主で動かす。実行権は誰にも付けない。
 -- =============================================================================
 
 create or replace function public.crm_opportunities_sync_stage()
   returns trigger
   language plpgsql
+  security definer
   set search_path = pg_catalog, public
 as $$
 declare
   v_stage        public.crm_opportunity_stages%rowtype;
-  v_changed      boolean;
+  v_assigning    boolean;
   v_set_prob     boolean := false;
   v_set_forecast boolean := false;
 begin
@@ -284,40 +303,51 @@ begin
     end if;
   end if;
 
+  if tg_op = 'INSERT' then
+    v_assigning := true;
+  else
+    v_assigning := new.stage_name is distinct from old.stage_name
+      and exists (select 1 from public.crm_opportunity_stages s
+                   where s.space_id = new.space_id and s.api_name = old.stage_name);
+  end if;
+
   if tg_op = 'INSERT' and new.stage_name is null then
     select s.api_name into new.stage_name
       from public.crm_opportunity_stages s
      where s.space_id = new.space_id and s.is_default
-     limit 1;
+     limit 1
+       for share;
   end if;
 
   if new.stage_name is null then
     return new;
   end if;
 
-  select * into v_stage
-    from public.crm_opportunity_stages s
-   where s.space_id = new.space_id and s.api_name = new.stage_name;
+  if v_assigning then
+    select * into v_stage
+      from public.crm_opportunity_stages s
+     where s.space_id = new.space_id and s.api_name = new.stage_name
+       for share;
+  else
+    select * into v_stage
+      from public.crm_opportunity_stages s
+     where s.space_id = new.space_id and s.api_name = new.stage_name;
+  end if;
   if not found then
+    if v_assigning then
+      raise exception 'crm_opportunities: stage % not found', new.stage_name using errcode = '23503';
+    end if;
     return new;
   end if;
 
   new.is_closed := v_stage.is_closed;
   new.is_won := v_stage.is_won;
 
-  if tg_op = 'INSERT' then
-    v_changed := true;
-  else
-    v_changed := new.stage_name is distinct from old.stage_name
-      and exists (select 1 from public.crm_opportunity_stages s
-                   where s.space_id = new.space_id and s.api_name = old.stage_name);
-  end if;
+  if v_assigning then
+    if not v_stage.is_active then
+      raise exception 'crm_opportunities: stage % is not active', new.stage_name using errcode = '22023';
+    end if;
 
-  if v_changed and not v_stage.is_active then
-    raise exception 'crm_opportunities: stage % is not active', new.stage_name using errcode = '22023';
-  end if;
-
-  if v_changed then
     if tg_op = 'INSERT' then
       new.probability := coalesce(new.probability, v_stage.default_probability);
       new.forecast_category := coalesce(new.forecast_category, v_stage.forecast_category);
@@ -336,11 +366,333 @@ end;
 $$;
 
 comment on function public.crm_opportunities_sync_stage() is
-  'トリガー（crm_opportunities・before insert or update）: フェーズの is_closed / is_won を写し、作る・付け替えるときに確度と売上予測分類の既定値を入れる（付け替えで列を SET に書いたら、その値を残す）。無効なフェーズを新しく付けるのは 22023 で断る。名前の変更への追従では何も動かさない';
+  'トリガー（crm_opportunities・before insert or update）: フェーズの is_closed / is_won を写し、作る・付け替えるときに確度と売上予測分類の既定値を入れる（付け替えで列を SET に書いたら、その値を残す）。新しく付けるときはフェーズの行を FOR SHARE で押さえ、無効なら 22023、無ければ 23503 で断る。名前の変更への追従では何も動かさない';
 
 revoke all on function public.crm_opportunities_sync_stage() from public, anon, authenticated, service_role;
 
 -- ロールバック（節 2）: 20261205033000_crm_opp_explicit_probability.sql の節 2 の create or replace function をもう一度流す
+
+
+-- =============================================================================
+-- 節 2b: リード・活動・リードの変換・使い始めるボタンの書き直し（参照する値の行を押さえる／初期値を戻さない）
+--   元の本体（20261205011000_crm_leads.sql・20261204125500_crm_activities.sql）に足したのは次の点だけ。
+--   - crm_leads_sync_status / crm_activities_derive: 状況を新しく付けるとき（作る・元の状況がまだ在るまま付け替える）に、
+--     値の行を FOR SHARE で押さえる。名前の変更への追従は押さえない。無い状況は、これまでどおり外部キーが 23503 で断る
+--   - _crm_lead_convert_impl: 変換先の状況（取引開始済み）を読むときに FOR SHARE で押さえる
+--     （読んだあとに消される・名前が変わる、で外部キーのエラーになるのを防ぐ）
+--   - rpc_crm_enable_space: 初期値は「その space のその表に 1 行も無いとき」だけ入れる（表ごと）。
+--     直した・消した初期値が、もう一度押されたときに戻ってこない。確認と投入は、設定の関数と同じ鍵（crm_picklist_serialize）の中で行う
+-- =============================================================================
+
+create or replace function public.crm_leads_sync_status()
+  returns trigger
+  language plpgsql
+  security definer
+  set search_path = public
+as $$
+declare
+  v_converted boolean;
+  v_assigning boolean;
+begin
+  if tg_op = 'INSERT' then
+    v_assigning := true;
+  else
+    v_assigning := new.status is distinct from old.status
+      and exists (select 1 from public.crm_lead_statuses s
+                   where s.space_id = new.space_id and s.api_name = old.status);
+  end if;
+
+  if tg_op = 'INSERT' and new.status is null then
+    select s.api_name into new.status
+      from public.crm_lead_statuses s
+     where s.space_id = new.space_id and s.is_default
+     limit 1
+       for share;
+  end if;
+
+  if new.status is not null then
+    if v_assigning then
+      select s.is_converted into v_converted
+        from public.crm_lead_statuses s
+       where s.space_id = new.space_id and s.api_name = new.status
+         for share;
+    else
+      select s.is_converted into v_converted
+        from public.crm_lead_statuses s
+       where s.space_id = new.space_id and s.api_name = new.status;
+    end if;
+    if found and v_converted is distinct from new.is_converted then
+      raise exception 'crm_leads: status % does not match is_converted (%)', new.status, new.is_converted
+        using errcode = '22023';
+    end if;
+  end if;
+
+  return new;
+end;
+$$;
+
+comment on function public.crm_leads_sync_status() is
+  'トリガー（crm_leads・before insert or update of status, is_converted）: 既定の状況を入れ、状況と is_converted の食い違いを 22023 で断る。新しく付けるときは状況の行を FOR SHARE で押さえる';
+
+revoke all on function public.crm_leads_sync_status() from public, anon, authenticated, service_role;
+
+-- ロールバック（節 2b・リード）: 20261205011000_crm_leads.sql の節 3 の create or replace function public.crm_leads_sync_status をもう一度流す
+
+create or replace function public.crm_activities_derive()
+  returns trigger
+  language plpgsql
+  security definer
+  set search_path = public
+as $$
+declare
+  v_account   uuid;
+  v_closed    boolean := false;
+  v_assigning boolean;
+begin
+  v_account := public.crm_activity_account(new.space_id, new.what_account_id, new.what_opportunity_id, new.who_contact_id);
+  if v_account is null and tg_op = 'UPDATE'
+     and old.who_contact_id is not null and new.who_contact_id is null
+     and new.what_account_id is null and new.what_opportunity_id is null then
+    v_account := old.account_id;
+  end if;
+  new.account_id := v_account;
+
+  if new.sobject = 'Task' then
+    if tg_op = 'INSERT' then
+      v_assigning := true;
+    else
+      v_assigning := new.status is distinct from old.status
+        and exists (select 1 from public.crm_task_statuses s
+                     where s.space_id = new.space_id and s.api_name = old.status);
+    end if;
+
+    if tg_op = 'INSERT' and new.status is null then
+      select s.api_name into new.status
+        from public.crm_task_statuses s
+       where s.space_id = new.space_id and s.is_default
+       limit 1
+         for share;
+    end if;
+    if new.status is not null then
+      if v_assigning then
+        select s.is_closed into v_closed
+          from public.crm_task_statuses s
+         where s.space_id = new.space_id and s.api_name = new.status
+           for share;
+      else
+        select s.is_closed into v_closed
+          from public.crm_task_statuses s
+         where s.space_id = new.space_id and s.api_name = new.status;
+      end if;
+      v_closed := coalesce(v_closed, false);
+    end if;
+  end if;
+
+  new.is_closed := v_closed;
+  if v_closed then
+    new.completed_at := coalesce(new.completed_at, now());
+  else
+    new.completed_at := null;
+  end if;
+
+  return new;
+end;
+$$;
+
+comment on function public.crm_activities_derive() is
+  'トリガー（crm_activities・before insert or update）: account_id を関連先から、is_closed・completed_at を状況の表から入れる。Task の既定の状況も入れる。状況を新しく付けるときは状況の行を FOR SHARE で押さえる';
+
+revoke all on function public.crm_activities_derive() from public, anon, authenticated, service_role;
+
+-- ロールバック（節 2b・活動）: 20261204125500_crm_activities.sql の節 3 の create or replace function public.crm_activities_derive をもう一度流す
+
+create or replace function public._crm_lead_convert_impl(
+  p_actor uuid,
+  p_lead uuid,
+  p_account_id uuid,
+  p_account_name text,
+  p_create_opportunity boolean,
+  p_opportunity_name text,
+  p_owner_id uuid
+)
+  returns jsonb
+  language plpgsql
+  security definer
+  set search_path = public
+as $$
+declare
+  v_lead        public.crm_leads%rowtype;
+  v_owner       uuid;
+  v_account     uuid;
+  v_account_nm  text;
+  v_created     boolean := false;
+  v_contact     uuid;
+  v_opportunity uuid;
+  v_status      text;
+begin
+  -- 「変換してよいか」は呼び出し元（rpc_crm_lead_convert / rpc_crm_lead_convert_as）が確かめ済み
+  select * into v_lead from public.crm_leads l where l.id = p_lead for update;
+  if not found then
+    raise exception 'lead not found' using errcode = 'P0002';
+  end if;
+
+  if v_lead.is_converted then
+    raise exception 'lead already converted' using errcode = '22023';
+  end if;
+
+  select s.api_name into v_status
+    from public.crm_lead_statuses s
+   where s.space_id = v_lead.space_id and s.is_converted
+   order by s.sort_order, s.api_name
+   limit 1
+     for share;
+  if v_status is null then
+    raise exception 'no converted lead status in this space' using errcode = '22023';
+  end if;
+
+  if p_owner_id is not null
+     and not exists (select 1 from public.crm_space_access a
+                      where a.space_id = v_lead.space_id and a.org_id = v_lead.org_id and a.user_id = p_owner_id
+                        and public._actor_is_space_internal(p_owner_id, v_lead.space_id, v_lead.org_id)) then
+    raise exception 'owner has no crm access in this space' using errcode = '22023';
+  end if;
+  v_owner := coalesce(p_owner_id, v_lead.owner_id, p_actor);
+
+  -- 取引先: 既存（同じ space だけ）か新規
+  if p_account_id is not null then
+    select a.id, a.name into v_account, v_account_nm
+      from public.crm_accounts a
+     where a.id = p_account_id and a.space_id = v_lead.space_id;
+    if v_account is null then
+      raise exception 'account not found in this space' using errcode = '23503';
+    end if;
+  else
+    v_account_nm := left(coalesce(nullif(btrim(p_account_name), ''), v_lead.company), 255);
+    insert into public.crm_accounts (
+      space_id, org_id, created_by, name, name_kana, industry, rating, phone, website, account_source,
+      annual_revenue, number_of_employees,
+      billing_postal_code, billing_state, billing_city, billing_street, billing_country, owner_id
+    ) values (
+      v_lead.space_id, v_lead.org_id, p_actor, v_account_nm,
+      case when nullif(btrim(p_account_name), '') is null then v_lead.company_kana end,
+      v_lead.industry, v_lead.rating, v_lead.phone, v_lead.website, v_lead.lead_source,
+      v_lead.annual_revenue, v_lead.number_of_employees,
+      v_lead.postal_code, v_lead.state, v_lead.city, v_lead.street, v_lead.country, v_owner
+    )
+    returning id into v_account;
+    v_created := true;
+  end if;
+
+  -- 責任者
+  insert into public.crm_contacts (
+    space_id, org_id, created_by, account_id, last_name, first_name, last_name_kana, first_name_kana,
+    title, email, phone, mobile_phone, lead_source, description, owner_id
+  ) values (
+    v_lead.space_id, v_lead.org_id, p_actor, v_account, v_lead.last_name, v_lead.first_name,
+    v_lead.last_name_kana, v_lead.first_name_kana, v_lead.title, v_lead.email, v_lead.phone, v_lead.mobile_phone,
+    v_lead.lead_source, v_lead.description, v_owner
+  )
+  returning id into v_contact;
+
+  -- 商談（任意）。stage_name・close_date・確度は PR3 の既定（既定のフェーズ・作成日 + 30 日）に任せる
+  if coalesce(p_create_opportunity, true) then
+    insert into public.crm_opportunities (space_id, org_id, created_by, account_id, name, lead_source, owner_id)
+    values (v_lead.space_id, v_lead.org_id, p_actor, v_account,
+            left(coalesce(nullif(btrim(p_opportunity_name), ''), v_account_nm), 120), v_lead.lead_source, v_owner)
+    returning id into v_opportunity;
+  end if;
+
+  -- リード
+  update public.crm_leads
+     set is_converted = true,
+         status = v_status,
+         converted_date = (now() at time zone 'Asia/Tokyo')::date,
+         converted_account_id = v_account,
+         converted_contact_id = v_contact,
+         converted_opportunity_id = v_opportunity,
+         updated_by = p_actor
+   where id = v_lead.id;
+
+  -- リードの活動を責任者へ（what が空なら取引先へ）
+  update public.crm_activities t
+     set who_lead_id = null,
+         who_contact_id = v_contact,
+         what_account_id = case when t.what_account_id is null and t.what_opportunity_id is null
+                                then v_account else t.what_account_id end,
+         updated_by = p_actor
+   where t.space_id = v_lead.space_id and t.who_lead_id = v_lead.id;
+
+  return jsonb_build_object(
+    'account_id', v_account,
+    'contact_id', v_contact,
+    'opportunity_id', v_opportunity,
+    'account_created', v_created
+  );
+end;
+$$;
+
+comment on function public._crm_lead_convert_impl(uuid, uuid, uuid, text, boolean, text, uuid) is
+  'rpc_crm_lead_convert / rpc_crm_lead_convert_as の本体（取引先・責任者・商談を作り、リードを取引開始済みにし、活動を付け替える）。変換先の状況は FOR SHARE で押さえて読む。判定は呼び出し元。外からは呼べない';
+
+revoke all on function public._crm_lead_convert_impl(uuid, uuid, uuid, text, boolean, text, uuid) from public, anon, authenticated, service_role;
+
+-- ロールバック（節 2b・変換）: 20261205011000_crm_leads.sql の節 6 の create or replace function public._crm_lead_convert_impl をもう一度流す
+
+create or replace function public.rpc_crm_enable_space(p_space uuid)
+  returns void
+  language plpgsql
+  security definer
+  set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_org uuid;
+begin
+  if v_uid is null then
+    raise exception 'not authenticated' using errcode = '42501';
+  end if;
+
+  select s.org_id into v_org from public.spaces s where s.id = p_space;
+
+  if v_org is null or public.app_can_manage_crm(p_space, v_org) is not true then
+    raise exception 'forbidden' using errcode = '42501';
+  end if;
+
+  if public.mfa_satisfied() is not true then
+    raise exception 'mfa required' using errcode = '42501';
+  end if;
+
+  insert into public.crm_space_access as a (space_id, org_id, user_id, can_write, granted_by)
+  values (p_space, v_org, v_uid, true, v_uid)
+  on conflict (space_id, user_id) do update
+    set can_write = true, granted_by = excluded.granted_by, granted_at = now()
+    where not a.can_write;
+
+  -- 選択肢の初期値（PR3: 商談のフェーズ、PR4: ToDo の状況、PR5: リード状況）。
+  -- その space のその表に 1 行も無いときだけ入れる（設定画面で直した・消した初期値を戻さない）。
+  -- 確認と投入は、設定の関数と同じ鍵の中で行う（表の種類は、いつも同じ順に取る）
+  perform public.crm_picklist_serialize('stage', p_space);
+  if not exists (select 1 from public.crm_opportunity_stages s where s.space_id = p_space) then
+    perform public.crm_seed_opportunity_stages(p_space, v_org);
+  end if;
+  perform public.crm_picklist_serialize('lead_status', p_space);
+  if not exists (select 1 from public.crm_lead_statuses s where s.space_id = p_space) then
+    perform public.crm_seed_lead_statuses(p_space, v_org);
+  end if;
+  perform public.crm_picklist_serialize('task_status', p_space);
+  if not exists (select 1 from public.crm_task_statuses s where s.space_id = p_space) then
+    perform public.crm_seed_task_statuses(p_space, v_org);
+  end if;
+end;
+$$;
+
+comment on function public.rpc_crm_enable_space(uuid) is
+  'CRM を使い始める（付けられる人・二要素認証済み）。呼んだ本人に編集のチェックを付け、選択肢の初期値（商談のフェーズ・ToDo の状況・リード状況）を、空の表にだけ入れる（直した・消した初期値は戻さない）。冪等';
+
+revoke all on function public.rpc_crm_enable_space(uuid) from public, anon, authenticated, service_role;
+grant execute on function public.rpc_crm_enable_space(uuid) to authenticated;
+
+-- ロールバック（節 2b・使い始める）: 20261205011000_crm_leads.sql の節 6 の create or replace function public.rpc_crm_enable_space をもう一度流す
 
 
 -- =============================================================================
@@ -444,6 +796,7 @@ begin
   perform public.crm_picklist_check_stage_attrs(v_closed, v_won, v_post, coalesce(p_default_probability, 50), v_forecast);
 
   perform public.crm_picklist_serialize('stage', p_space);
+  perform public.crm_picklist_lock_users('stage');
 
   if not exists (select 1 from public.crm_opportunity_stages s where s.space_id = p_space) then
     raise exception 'picklist: 営業機能を使い始めてから、フェーズを追加してください' using errcode = '22023';
@@ -514,6 +867,7 @@ begin
   perform public.crm_picklist_authorize(v_old.space_id);
 
   perform public.crm_picklist_serialize('stage', v_old.space_id);
+  perform public.crm_picklist_lock_users('stage');
   select * into v_old from public.crm_opportunity_stages s where s.id = p_id for update;
   if not found then
     raise exception 'forbidden' using errcode = '42501';
@@ -538,7 +892,6 @@ begin
   end if;
 
   if v_closed is distinct from v_old.is_closed or v_won is distinct from v_old.is_won then
-    perform public.crm_picklist_lock_users('stage');
     if public.crm_picklist_in_use('stage', v_old.space_id, v_old.api_name) then
       raise exception 'picklist: 「%」は商談で使われているので、完了・受注は変えられません', v_old.api_name using errcode = '22023';
     end if;
@@ -593,6 +946,7 @@ begin
   perform public.crm_picklist_authorize(v_row.space_id);
 
   perform public.crm_picklist_serialize('stage', v_row.space_id);
+  perform public.crm_picklist_lock_users('stage');
   select * into v_row from public.crm_opportunity_stages s where s.id = p_id for update;
   if not found then
     raise exception 'forbidden' using errcode = '42501';
@@ -620,7 +974,7 @@ revoke all on function public.rpc_crm_stage_delete(uuid) from public, anon, auth
 grant execute on function public.rpc_crm_stage_delete(uuid) to authenticated;
 
 
-create or replace function public.rpc_crm_stage_reorder(p_space uuid, p_ids uuid[])
+create or replace function public.rpc_crm_stage_reorder(p_space uuid, p_ids uuid[], p_prev_ids uuid[] default null)
   returns setof public.crm_opportunity_stages
   language plpgsql
   security definer
@@ -636,8 +990,15 @@ begin
   end if;
 
   perform public.crm_picklist_serialize('stage', p_space);
+  perform public.crm_picklist_lock_users('stage');
 
   -- その space のフェーズを 1 回ずつ全部渡したときだけ並べ替える（足りない・多い・重複・別の space の id は 22023）
+  -- 画面が見ていた並び（p_prev_ids）が今の並びと違えば、ほかの人が先に並べ替えている。上書きせず 40001 で断る
+  if p_prev_ids is not null
+     and p_prev_ids is distinct from (select array_agg(s.id order by s.sort_order, s.api_name) from public.crm_opportunity_stages s where s.space_id = p_space) then
+    raise exception 'picklist: ほかの操作で並びが変わっています。読み込み直してからもう一度並べ替えてください' using errcode = '40001';
+  end if;
+
   select array_agg(s.id order by s.id) into v_cur from public.crm_opportunity_stages s where s.space_id = p_space;
   select array_agg(x order by x) into v_given from unnest(p_ids) x;
   if v_cur is distinct from v_given then
@@ -656,11 +1017,11 @@ begin
 end;
 $$;
 
-comment on function public.rpc_crm_stage_reorder(uuid, uuid[]) is
-  'フェーズの並びを 1 回で入れ替える（付けられる人・二要素認証済み）。その space の id を 1 回ずつ全部、並べたい順に渡す。外れは 22023。新しい順で返す';
+comment on function public.rpc_crm_stage_reorder(uuid, uuid[], uuid[]) is
+  'フェーズの並びを 1 回で入れ替える（付けられる人・二要素認証済み）。その space の id を 1 回ずつ全部、並べたい順に渡す。外れは 22023。p_prev_ids（画面が見ていた並び）を渡すと、今の並びと違うときは 40001 で断る。新しい順で返す';
 
-revoke all on function public.rpc_crm_stage_reorder(uuid, uuid[]) from public, anon, authenticated, service_role;
-grant execute on function public.rpc_crm_stage_reorder(uuid, uuid[]) to authenticated;
+revoke all on function public.rpc_crm_stage_reorder(uuid, uuid[], uuid[]) from public, anon, authenticated, service_role;
+grant execute on function public.rpc_crm_stage_reorder(uuid, uuid[], uuid[]) to authenticated;
 
 
 -- ---- リード状況 ---------------------------------------------------------------
@@ -690,6 +1051,7 @@ begin
   v_label := public.crm_picklist_text(coalesce(p_label, v_api), '表示名');
 
   perform public.crm_picklist_serialize('lead_status', p_space);
+  perform public.crm_picklist_lock_users('lead_status');
 
   if not exists (select 1 from public.crm_lead_statuses s where s.space_id = p_space) then
     raise exception 'picklist: 営業機能を使い始めてから、リード状況を追加してください' using errcode = '22023';
@@ -747,6 +1109,7 @@ begin
   perform public.crm_picklist_authorize(v_old.space_id);
 
   perform public.crm_picklist_serialize('lead_status', v_old.space_id);
+  perform public.crm_picklist_lock_users('lead_status');
   select * into v_old from public.crm_lead_statuses s where s.id = p_id for update;
   if not found then
     raise exception 'forbidden' using errcode = '42501';
@@ -762,7 +1125,6 @@ begin
   end if;
 
   if v_converted is distinct from v_old.is_converted then
-    perform public.crm_picklist_lock_users('lead_status');
     if public.crm_picklist_in_use('lead_status', v_old.space_id, v_old.api_name) then
       raise exception 'picklist: 「%」はリードで使われているので、取引開始済みは変えられません', v_old.api_name using errcode = '22023';
     end if;
@@ -812,6 +1174,7 @@ begin
   perform public.crm_picklist_authorize(v_row.space_id);
 
   perform public.crm_picklist_serialize('lead_status', v_row.space_id);
+  perform public.crm_picklist_lock_users('lead_status');
   select * into v_row from public.crm_lead_statuses s where s.id = p_id for update;
   if not found then
     raise exception 'forbidden' using errcode = '42501';
@@ -840,7 +1203,7 @@ revoke all on function public.rpc_crm_lead_status_delete(uuid) from public, anon
 grant execute on function public.rpc_crm_lead_status_delete(uuid) to authenticated;
 
 
-create or replace function public.rpc_crm_lead_status_reorder(p_space uuid, p_ids uuid[])
+create or replace function public.rpc_crm_lead_status_reorder(p_space uuid, p_ids uuid[], p_prev_ids uuid[] default null)
   returns setof public.crm_lead_statuses
   language plpgsql
   security definer
@@ -856,6 +1219,13 @@ begin
   end if;
 
   perform public.crm_picklist_serialize('lead_status', p_space);
+  perform public.crm_picklist_lock_users('lead_status');
+
+  -- 画面が見ていた並び（p_prev_ids）が今の並びと違えば、ほかの人が先に並べ替えている。上書きせず 40001 で断る
+  if p_prev_ids is not null
+     and p_prev_ids is distinct from (select array_agg(s.id order by s.sort_order, s.api_name) from public.crm_lead_statuses s where s.space_id = p_space) then
+    raise exception 'picklist: ほかの操作で並びが変わっています。読み込み直してからもう一度並べ替えてください' using errcode = '40001';
+  end if;
 
   select array_agg(s.id order by s.id) into v_cur from public.crm_lead_statuses s where s.space_id = p_space;
   select array_agg(x order by x) into v_given from unnest(p_ids) x;
@@ -875,11 +1245,11 @@ begin
 end;
 $$;
 
-comment on function public.rpc_crm_lead_status_reorder(uuid, uuid[]) is
-  'リード状況の並びを 1 回で入れ替える（付けられる人・二要素認証済み）。その space の id を 1 回ずつ全部、並べたい順に渡す。外れは 22023。新しい順で返す';
+comment on function public.rpc_crm_lead_status_reorder(uuid, uuid[], uuid[]) is
+  'リード状況の並びを 1 回で入れ替える（付けられる人・二要素認証済み）。その space の id を 1 回ずつ全部、並べたい順に渡す。外れは 22023。p_prev_ids（画面が見ていた並び）を渡すと、今の並びと違うときは 40001 で断る。新しい順で返す';
 
-revoke all on function public.rpc_crm_lead_status_reorder(uuid, uuid[]) from public, anon, authenticated, service_role;
-grant execute on function public.rpc_crm_lead_status_reorder(uuid, uuid[]) to authenticated;
+revoke all on function public.rpc_crm_lead_status_reorder(uuid, uuid[], uuid[]) from public, anon, authenticated, service_role;
+grant execute on function public.rpc_crm_lead_status_reorder(uuid, uuid[], uuid[]) to authenticated;
 
 
 -- ---- ToDo の状況 --------------------------------------------------------------
@@ -909,6 +1279,7 @@ begin
   v_label := public.crm_picklist_text(coalesce(p_label, v_api), '表示名');
 
   perform public.crm_picklist_serialize('task_status', p_space);
+  perform public.crm_picklist_lock_users('task_status');
 
   if not exists (select 1 from public.crm_task_statuses s where s.space_id = p_space) then
     raise exception 'picklist: 営業機能を使い始めてから、ToDo の状況を追加してください' using errcode = '22023';
@@ -966,6 +1337,7 @@ begin
   perform public.crm_picklist_authorize(v_old.space_id);
 
   perform public.crm_picklist_serialize('task_status', v_old.space_id);
+  perform public.crm_picklist_lock_users('task_status');
   select * into v_old from public.crm_task_statuses s where s.id = p_id for update;
   if not found then
     raise exception 'forbidden' using errcode = '42501';
@@ -981,7 +1353,6 @@ begin
   end if;
 
   if v_closed is distinct from v_old.is_closed then
-    perform public.crm_picklist_lock_users('task_status');
     if public.crm_picklist_in_use('task_status', v_old.space_id, v_old.api_name) then
       raise exception 'picklist: 「%」は ToDo で使われているので、完了は変えられません', v_old.api_name using errcode = '22023';
     end if;
@@ -1031,6 +1402,7 @@ begin
   perform public.crm_picklist_authorize(v_row.space_id);
 
   perform public.crm_picklist_serialize('task_status', v_row.space_id);
+  perform public.crm_picklist_lock_users('task_status');
   select * into v_row from public.crm_task_statuses s where s.id = p_id for update;
   if not found then
     raise exception 'forbidden' using errcode = '42501';
@@ -1059,7 +1431,7 @@ revoke all on function public.rpc_crm_task_status_delete(uuid) from public, anon
 grant execute on function public.rpc_crm_task_status_delete(uuid) to authenticated;
 
 
-create or replace function public.rpc_crm_task_status_reorder(p_space uuid, p_ids uuid[])
+create or replace function public.rpc_crm_task_status_reorder(p_space uuid, p_ids uuid[], p_prev_ids uuid[] default null)
   returns setof public.crm_task_statuses
   language plpgsql
   security definer
@@ -1075,6 +1447,13 @@ begin
   end if;
 
   perform public.crm_picklist_serialize('task_status', p_space);
+  perform public.crm_picklist_lock_users('task_status');
+
+  -- 画面が見ていた並び（p_prev_ids）が今の並びと違えば、ほかの人が先に並べ替えている。上書きせず 40001 で断る
+  if p_prev_ids is not null
+     and p_prev_ids is distinct from (select array_agg(s.id order by s.sort_order, s.api_name) from public.crm_task_statuses s where s.space_id = p_space) then
+    raise exception 'picklist: ほかの操作で並びが変わっています。読み込み直してからもう一度並べ替えてください' using errcode = '40001';
+  end if;
 
   select array_agg(s.id order by s.id) into v_cur from public.crm_task_statuses s where s.space_id = p_space;
   select array_agg(x order by x) into v_given from unnest(p_ids) x;
@@ -1094,25 +1473,25 @@ begin
 end;
 $$;
 
-comment on function public.rpc_crm_task_status_reorder(uuid, uuid[]) is
-  'ToDo の状況の並びを 1 回で入れ替える（付けられる人・二要素認証済み）。その space の id を 1 回ずつ全部、並べたい順に渡す。外れは 22023。新しい順で返す';
+comment on function public.rpc_crm_task_status_reorder(uuid, uuid[], uuid[]) is
+  'ToDo の状況の並びを 1 回で入れ替える（付けられる人・二要素認証済み）。その space の id を 1 回ずつ全部、並べたい順に渡す。外れは 22023。p_prev_ids（画面が見ていた並び）を渡すと、今の並びと違うときは 40001 で断る。新しい順で返す';
 
-revoke all on function public.rpc_crm_task_status_reorder(uuid, uuid[]) from public, anon, authenticated, service_role;
-grant execute on function public.rpc_crm_task_status_reorder(uuid, uuid[]) to authenticated;
+revoke all on function public.rpc_crm_task_status_reorder(uuid, uuid[], uuid[]) from public, anon, authenticated, service_role;
+grant execute on function public.rpc_crm_task_status_reorder(uuid, uuid[], uuid[]) to authenticated;
 
 -- ロールバック（節 4）:
 --   drop function if exists public.rpc_crm_stage_create(uuid, text, text, int, boolean, boolean, boolean, text, boolean, boolean);
 --   drop function if exists public.rpc_crm_stage_update(uuid, text, text, boolean, boolean, boolean, boolean, boolean, int, text);
 --   drop function if exists public.rpc_crm_stage_delete(uuid);
---   drop function if exists public.rpc_crm_stage_reorder(uuid, uuid[]);
+--   drop function if exists public.rpc_crm_stage_reorder(uuid, uuid[], uuid[]);
 --   drop function if exists public.rpc_crm_lead_status_create(uuid, text, text, boolean, boolean);
 --   drop function if exists public.rpc_crm_lead_status_update(uuid, text, text, boolean, boolean);
 --   drop function if exists public.rpc_crm_lead_status_delete(uuid);
---   drop function if exists public.rpc_crm_lead_status_reorder(uuid, uuid[]);
+--   drop function if exists public.rpc_crm_lead_status_reorder(uuid, uuid[], uuid[]);
 --   drop function if exists public.rpc_crm_task_status_create(uuid, text, text, boolean, boolean);
 --   drop function if exists public.rpc_crm_task_status_update(uuid, text, text, boolean, boolean);
 --   drop function if exists public.rpc_crm_task_status_delete(uuid);
---   drop function if exists public.rpc_crm_task_status_reorder(uuid, uuid[]);
+--   drop function if exists public.rpc_crm_task_status_reorder(uuid, uuid[], uuid[]);
 --   節 1 の内部の関数（crm_picklist_*）も drop function if exists で消す。
 
 

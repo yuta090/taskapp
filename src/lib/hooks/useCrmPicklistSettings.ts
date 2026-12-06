@@ -1,11 +1,11 @@
 'use client'
 
-import { useCallback, useMemo, useRef } from 'react'
+import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
-import { moveId, renameColumn, sortPicklistRows, type PicklistKind } from '@/lib/crm/picklistSettings'
+import { moveId, PICKLIST_KINDS, sortPicklistRows, type PicklistKind } from '@/lib/crm/picklistSettings'
 import { localTimestamp } from '@/lib/crm/time'
 import type { CrmLeadStatus, CrmOpportunityStage, CrmTaskStatus } from '@/types/database'
 
@@ -42,6 +42,8 @@ export interface UseCrmPicklistSettingsOptions {
   kind: PicklistKind
   /** false の間は取りに行かない。既定 true */
   enabled?: boolean
+  /** true なら、ほかの 2 種類の一覧も先に取っておく（設定画面のタブを切り替えたとき、すぐ出すため）。既定 false */
+  prefetchOthers?: boolean
 }
 
 export interface UseCrmPicklistSettingsResult {
@@ -105,18 +107,15 @@ function argName(field: string): string {
   return `p_${PATCH_COLUMNS[field as keyof UpdatePicklistRowPatch]}`
 }
 
-/** 名前を変えたときに追従させる手元の一覧（キーの先頭。リードは未変換・取引開始済みの両方に当たる）と、行の中の列 */
-function renameTargets(kind: PicklistKind, spaceId: string): Array<{ queryKey: readonly unknown[]; column: string }> {
+/** 名前を変えたあとに取り直す、その名前を持つ手元の一覧（キーの先頭。リードは未変換・取引開始済みの両方に当たる） */
+function renameTargets(kind: PicklistKind, spaceId: string): ReadonlyArray<readonly unknown[]> {
   switch (kind) {
     case 'stage':
-      return [{ queryKey: crmQueryKeys.opportunities(spaceId), column: 'stage_name' }]
+      return [crmQueryKeys.opportunities(spaceId)]
     case 'lead_status':
-      return [{ queryKey: crmQueryKeys.leadsAll(spaceId), column: 'status' }]
+      return [crmQueryKeys.leadsAll(spaceId)]
     case 'task_status':
-      return [
-        { queryKey: crmQueryKeys.activities(spaceId), column: 'status' },
-        { queryKey: crmQueryKeys.openActivities(spaceId), column: 'status' },
-      ]
+      return [crmQueryKeys.activities(spaceId), crmQueryKeys.openActivities(spaceId)]
   }
 }
 
@@ -128,6 +127,59 @@ function queryKeyOf(kind: PicklistKind, spaceId: string): readonly unknown[] {
       return crmQueryKeys.leadStatuses(spaceId)
     case 'task_status':
       return crmQueryKeys.taskStatuses(spaceId)
+  }
+}
+
+/** 同じ space・同じ種類の保存の記録（保存が 1 つも残っていなくなったら捨てる） */
+interface SaveQueue {
+  /** 最後に出した保存の番号 */
+  seq: number
+  /** 出したが、まだ終わっていない保存の数 */
+  pending: number
+  /** 最後に出した保存の通信が終わると解ける（次の保存は、これを待ってから送る） */
+  tail: Promise<void>
+}
+const saveQueues = new Map<string, SaveQueue>()
+
+interface SaveSlot {
+  /** 前の保存の通信が終わると解ける */
+  previous: Promise<void>
+  /** もっと新しい保存が出ていないか（失敗したとき、画面を戻してよいのは一番新しい保存だけ） */
+  isNewest: () => boolean
+  /** 終わりを知らせる。この種類の保存が全部終わったら true */
+  finish: () => boolean
+}
+
+/** 保存に番号を付け、前の保存の終わりを待つ印を作る。await の前（呼ばれた順）に呼ぶ */
+function takeSlot(key: string): SaveSlot {
+  let queue = saveQueues.get(key)
+  if (!queue) {
+    queue = { seq: 0, pending: 0, tail: Promise.resolve() }
+    saveQueues.set(key, queue)
+  }
+  const q = queue
+  const mySeq = ++q.seq
+  q.pending += 1
+  const previous = q.tail
+  let release!: () => void
+  q.tail = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let finished = false
+  return {
+    previous,
+    isNewest: () => mySeq === q.seq,
+    finish: () => {
+      if (finished) return false
+      finished = true
+      release()
+      q.pending -= 1
+      if (q.pending === 0) {
+        if (saveQueues.get(key) === q) saveQueues.delete(key)
+        return true
+      }
+      return false
+    },
   }
 }
 
@@ -145,9 +197,17 @@ async function fetchRows(supabase: SupabaseClient, kind: PicklistKind, spaceId: 
  * space の選択肢（商談のフェーズ・リードの状況・ToDo の状況）を、設定画面のために読み・書く。
  * 読むキャッシュは、商談・リード・ToDo の画面が読むもの（useCrmOpportunityStages など）と同じなので、直した結果は画面にすぐ出る。
  * 書けるのは付けられる人だけ（DB の rpc_crm_*_create / update / delete / reorder が確かめる）。
- * 名前（API 名）を変えると、DB は使っている商談・リード・ToDo の値を外部キーの cascade で新しい名前にするので、手元の一覧も同じに直す。
+ * 同じ space・同じ種類の保存は、出した順に 1 つずつ送る（画面は待たずに先に反映する）。失敗して画面を戻すのは、一番新しい保存だけ。
+ * 保存が全部終わったら、成功でも失敗でも選択肢の一覧を取り直して DB に合わせる。
+ * 名前（API 名）を変えると、DB は使っている商談・リード・ToDo の値を外部キーの cascade で新しい名前にする。
+ * 手元の一覧は先に書き換えず、名前の変更が通ったあとに取り直す。
  */
-export function useCrmPicklistSettings({ spaceId, kind, enabled = true }: UseCrmPicklistSettingsOptions): UseCrmPicklistSettingsResult {
+export function useCrmPicklistSettings({
+  spaceId,
+  kind,
+  enabled = true,
+  prefetchOthers = false,
+}: UseCrmPicklistSettingsOptions): UseCrmPicklistSettingsResult {
   const queryClient = useQueryClient()
 
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null)
@@ -161,6 +221,16 @@ export function useCrmPicklistSettings({ spaceId, kind, enabled = true }: UseCrm
     queryFn: () => fetchRows(supabase, kind, spaceId),
     enabled: enabled && !!spaceId,
   })
+
+  // 開いたとき、ほかの 2 種類の一覧も先に取っておく（一覧の取得は通常の取得と同じ。失敗しても何も起きず、タブを開いたときに取り直す）
+  const shouldPrefetch = prefetchOthers && enabled && !!spaceId
+  useEffect(() => {
+    if (!shouldPrefetch) return
+    for (const other of PICKLIST_KINDS) {
+      if (other === kind) continue
+      void queryClient.prefetchQuery({ queryKey: queryKeyOf(other, spaceId), queryFn: () => fetchRows(supabase, other, spaceId) })
+    }
+  }, [shouldPrefetch, kind, spaceId, queryClient, supabase])
 
   const rows = useMemo(() => (data ? sortPicklistRows(data) : EMPTY_ROWS), [data])
 
@@ -179,124 +249,157 @@ export function useCrmPicklistSettings({ spaceId, kind, enabled = true }: UseCrm
     [queryClient, kind, spaceId]
   )
 
-  const followRename = useCallback(
-    (from: string, to: string) => {
-      for (const { queryKey: key, column } of renameTargets(kind, spaceId)) {
-        queryClient.setQueriesData<unknown>({ queryKey: key }, (old: unknown) =>
-          Array.isArray(old) ? renameColumn(old as Array<Record<string, unknown>>, column, from, to) : old
-        )
-      }
+  const queueKey = `${spaceId}:${kind}`
+
+  /** 保存が全部終わったとき、選択肢の一覧を DB に合わせ直す */
+  const settle = useCallback(
+    (slot: SaveSlot) => {
+      if (slot.finish()) void queryClient.invalidateQueries({ queryKey })
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [queryClient, kind, spaceId]
   )
 
   const createRow = useCallback(
     async (input: CreatePicklistRowInput): Promise<PicklistRow> => {
-      await cancelInFlightList()
-      const args: Record<string, unknown> = { p_space: spaceId }
-      for (const field of CREATE_FIELDS[kind]) args[argName(field)] = input[field] ?? null
-      const { data: row, error: rpcError } = await supabase.rpc(`${RPC_PREFIX[kind]}_create`, args)
-      if (rpcError) throw rpcError
-      const created = row as PicklistRow
-      patchList((list) => {
-        // 既定で足したときは、DB が今の既定を外している
-        const base = created.is_default ? list.map((r) => (r.is_default ? { ...r, is_default: false } : r)) : list
-        return base.some((r) => r.id === created.id) ? base : [...base, created]
-      })
-      return created
+      const slot = takeSlot(queueKey)
+      try {
+        await cancelInFlightList()
+        await slot.previous
+        const args: Record<string, unknown> = { p_space: spaceId }
+        for (const field of CREATE_FIELDS[kind]) args[argName(field)] = input[field] ?? null
+        const { data: row, error: rpcError } = await supabase.rpc(`${RPC_PREFIX[kind]}_create`, args)
+        if (rpcError) throw rpcError
+        const created = row as PicklistRow
+        patchList((list) => {
+          // 既定で足したときは、DB が今の既定を外している
+          const base = created.is_default ? list.map((r) => (r.is_default ? { ...r, is_default: false } : r)) : list
+          return base.some((r) => r.id === created.id) ? base : [...base, created]
+        })
+        return created
+      } finally {
+        settle(slot)
+      }
     },
-    [cancelInFlightList, kind, patchList, spaceId, supabase]
+    [cancelInFlightList, kind, patchList, queueKey, settle, spaceId, supabase]
   )
 
   const updateRow = useCallback(
     async (id: string, patch: UpdatePicklistRowPatch): Promise<void> => {
-      await cancelInFlightList()
-      const current = queryClient.getQueryData<PicklistRow[]>(queryKey) ?? EMPTY_ROWS
-      const before = current.find((r) => r.id === id)
-      if (!before) return
+      const slot = takeSlot(queueKey)
+      try {
+        await cancelInFlightList()
+        const current = queryClient.getQueryData<PicklistRow[]>(queryKey) ?? EMPTY_ROWS
+        const before = current.find((r) => r.id === id)
+        if (!before) return
 
-      // この更新で変える列だけ、前の値を控える（通信中に直した別の列を戻さないため）
-      const fields = UPDATE_FIELDS[kind].filter((f) => patch[f] !== undefined)
-      const optimistic: Record<string, unknown> = { updated_at: localTimestamp() }
-      const revert: Record<string, unknown> = { updated_at: before.updated_at }
-      for (const f of fields) {
-        const column = PATCH_COLUMNS[f]
-        optimistic[column] = patch[f]
-        revert[column] = (before as unknown as Record<string, unknown>)[column]
-      }
-      // 既定にすると、DB が今の既定を外す
-      const demotedIds = patch.isDefault === true ? current.filter((r) => r.id !== id && r.is_default).map((r) => r.id) : []
-      const renamed = patch.apiName !== undefined && patch.apiName !== before.api_name
-      patchList((list) =>
-        list.map((r) => {
-          if (r.id === id) return { ...r, ...optimistic } as PicklistRow
-          return demotedIds.includes(r.id) ? ({ ...r, is_default: false } as PicklistRow) : r
-        })
-      )
-      if (renamed) followRename(before.api_name, patch.apiName as string)
-
-      const args: Record<string, unknown> = { p_id: id }
-      for (const f of UPDATE_FIELDS[kind]) args[argName(f)] = patch[f] ?? null
-      const { data: row, error: rpcError } = await supabase.rpc(`${RPC_PREFIX[kind]}_update`, args)
-      if (rpcError) {
+        // この更新で変える列だけ、前の値を控える（通信中に直した別の列を戻さないため）
+        const fields = UPDATE_FIELDS[kind].filter((f) => patch[f] !== undefined)
+        const optimistic: Record<string, unknown> = { updated_at: localTimestamp() }
+        const revert: Record<string, unknown> = { updated_at: before.updated_at }
+        for (const f of fields) {
+          const column = PATCH_COLUMNS[f]
+          optimistic[column] = patch[f]
+          revert[column] = (before as unknown as Record<string, unknown>)[column]
+        }
+        // 既定にすると、DB が今の既定を外す
+        const demotedIds = patch.isDefault === true ? current.filter((r) => r.id !== id && r.is_default).map((r) => r.id) : []
+        const renamed = patch.apiName !== undefined && patch.apiName !== before.api_name
         patchList((list) =>
           list.map((r) => {
-            if (r.id === id) return { ...r, ...revert } as PicklistRow
-            return demotedIds.includes(r.id) ? ({ ...r, is_default: true } as PicklistRow) : r
+            if (r.id === id) return { ...r, ...optimistic } as PicklistRow
+            return demotedIds.includes(r.id) ? ({ ...r, is_default: false } as PicklistRow) : r
           })
         )
-        if (renamed) followRename(patch.apiName as string, before.api_name)
-        throw rpcError
+
+        await slot.previous
+        const args: Record<string, unknown> = { p_id: id }
+        for (const f of UPDATE_FIELDS[kind]) args[argName(f)] = patch[f] ?? null
+        const { data: row, error: rpcError } = await supabase.rpc(`${RPC_PREFIX[kind]}_update`, args)
+        if (rpcError) {
+          // もっと新しい保存が出ているときは戻さない（その保存の画面を壊さない。最後の取り直しで DB に合う）
+          if (slot.isNewest()) {
+            patchList((list) =>
+              list.map((r) => {
+                if (r.id === id) return { ...r, ...revert } as PicklistRow
+                return demotedIds.includes(r.id) ? ({ ...r, is_default: true } as PicklistRow) : r
+              })
+            )
+          }
+          throw rpcError
+        }
+        // もっと新しい保存が出ているときは、返ってきた行で上書きしない（その保存が先に反映した画面を、古い値で戻さないため）
+        const saved = row as PicklistRow | null
+        if (saved && slot.isNewest()) patchList((list) => list.map((r) => (r.id === id ? ({ ...r, ...saved } as PicklistRow) : r)))
+        // DB は使っている商談・リード・ToDo の値を新しい名前にしたので、その一覧を取り直す
+        if (renamed) {
+          for (const key of renameTargets(kind, spaceId)) void queryClient.invalidateQueries({ queryKey: key })
+        }
+      } finally {
+        settle(slot)
       }
-      const saved = row as PicklistRow | null
-      if (saved) patchList((list) => list.map((r) => (r.id === id ? ({ ...r, ...saved } as PicklistRow) : r)))
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [cancelInFlightList, followRename, kind, patchList, queryClient, spaceId, supabase]
+    [cancelInFlightList, kind, patchList, queryClient, queueKey, settle, spaceId, supabase]
   )
 
   const deleteRow = useCallback(
     async (id: string): Promise<void> => {
-      await cancelInFlightList()
-      const before = queryClient.getQueryData<PicklistRow[]>(queryKey)?.find((r) => r.id === id)
-      if (!before) return
-      patchList((list) => list.filter((r) => r.id !== id))
+      const slot = takeSlot(queueKey)
+      try {
+        await cancelInFlightList()
+        const before = queryClient.getQueryData<PicklistRow[]>(queryKey)?.find((r) => r.id === id)
+        if (!before) return
+        patchList((list) => list.filter((r) => r.id !== id))
 
-      const { error: rpcError } = await supabase.rpc(`${RPC_PREFIX[kind]}_delete`, { p_id: id })
-      if (rpcError) {
-        patchList((list) => (list.some((r) => r.id === id) ? list : [...list, before]))
-        throw rpcError
+        await slot.previous
+        const { error: rpcError } = await supabase.rpc(`${RPC_PREFIX[kind]}_delete`, { p_id: id })
+        if (rpcError) {
+          if (slot.isNewest()) patchList((list) => (list.some((r) => r.id === id) ? list : [...list, before]))
+          throw rpcError
+        }
+      } finally {
+        settle(slot)
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [cancelInFlightList, kind, patchList, queryClient, spaceId, supabase]
+    [cancelInFlightList, kind, patchList, queryClient, queueKey, settle, spaceId, supabase]
   )
 
   const moveRow = useCallback(
     async (id: string, direction: 'up' | 'down'): Promise<void> => {
-      await cancelInFlightList()
-      const sorted = sortPicklistRows(queryClient.getQueryData<PicklistRow[]>(queryKey) ?? EMPTY_ROWS)
-      const ids = moveId(
-        sorted.map((r) => r.id),
-        id,
-        direction
-      )
-      if (!ids) return
+      const slot = takeSlot(queueKey)
+      try {
+        await cancelInFlightList()
+        const sorted = sortPicklistRows(queryClient.getQueryData<PicklistRow[]>(queryKey) ?? EMPTY_ROWS)
+        const seenIds = sorted.map((r) => r.id)
+        const ids = moveId(seenIds, id, direction)
+        if (!ids) return
 
-      // 全件の id を新しい順に並べて、1 回の RPC で並べ替える（DB は 1 から振り直す。途中で止まって半端な並びにならない）
-      const before = new Map(sorted.map((r) => [r.id, r.sort_order]))
-      const orderOf = new Map(ids.map((rid, i) => [rid, i + 1]))
-      patchList((list) => list.map((r) => (orderOf.has(r.id) ? { ...r, sort_order: orderOf.get(r.id) as number } : r)))
+        // 全件の id を新しい順に並べて、1 回の RPC で並べ替える（DB は 1 から振り直す。途中で止まって半端な並びにならない）
+        // 画面が見ていた並び（p_prev_ids）も渡す。DB の今の並びと違えば 40001 で断られる（別の人が並べ替えた・追加した）
+        const before = new Map(sorted.map((r) => [r.id, r.sort_order]))
+        const orderOf = new Map(ids.map((rid, i) => [rid, i + 1]))
+        patchList((list) => list.map((r) => (orderOf.has(r.id) ? { ...r, sort_order: orderOf.get(r.id) as number } : r)))
 
-      const { error: rpcError } = await supabase.rpc(`${RPC_PREFIX[kind]}_reorder`, { p_space: spaceId, p_ids: ids })
-      if (rpcError) {
-        patchList((list) => list.map((r) => (before.has(r.id) ? { ...r, sort_order: before.get(r.id) as number } : r)))
-        void queryClient.invalidateQueries({ queryKey })
-        throw rpcError
+        await slot.previous
+        const { error: rpcError } = await supabase.rpc(`${RPC_PREFIX[kind]}_reorder`, {
+          p_space: spaceId,
+          p_ids: ids,
+          p_prev_ids: seenIds,
+        })
+        if (rpcError) {
+          if (slot.isNewest()) {
+            patchList((list) => list.map((r) => (before.has(r.id) ? { ...r, sort_order: before.get(r.id) as number } : r)))
+          }
+          throw rpcError
+        }
+      } finally {
+        settle(slot)
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [cancelInFlightList, kind, patchList, queryClient, spaceId, supabase]
+    [cancelInFlightList, kind, patchList, queryClient, queueKey, settle, spaceId, supabase]
   )
 
   return useMemo(

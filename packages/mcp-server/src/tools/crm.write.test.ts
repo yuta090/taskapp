@@ -560,6 +560,13 @@ describe('crm_upsert: DB の断りは日本語にする', () => {
     expect(err.message).not.toContain('does not match')
   })
 
+  it('無効なフェーズを指定した（22023・stage is not active）は 400。有効なフェーズを指定するよう案内し、DB の文は出さない', async () => {
+    const err = await run('22023', 'crm_opportunities: stage 提案 is not active')
+    expect(err).toMatchObject({ name: 'ToolUserError', status: 400 })
+    expect(err.message).toBe('このフェーズは無効です。有効なフェーズを指定してください')
+    expect(err.message).not.toContain('is not active')
+  })
+
   it('取引開始済みのリードに ToDo を付ける（22023・lead already converted）は 409。状況の案内は出さない', async () => {
     const err = await run('22023', 'lead already converted')
     expect(err).toMatchObject({ name: 'ToolUserError', status: 409 })

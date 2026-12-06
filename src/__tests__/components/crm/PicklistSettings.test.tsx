@@ -111,6 +111,11 @@ describe('PicklistSettings — 権限・タブ', () => {
     expect(mockHook).toHaveBeenCalledWith(expect.objectContaining({ enabled: false }))
   })
 
+  it('開いたとき、ほかの 2 種類も先に取っておく（タブを切り替えてすぐ出す）', () => {
+    setup({ stage: [stage()] })
+    expect(mockHook).toHaveBeenCalledWith(expect.objectContaining({ prefetchOthers: true }))
+  })
+
   it('3 つのタブを出し、選んだ種類の行だけを並べる', () => {
     setup({ stage: [stage()], lead_status: [lead()], task_status: [task()] })
     for (const name of ['商談のフェーズ', 'リードの状況', 'ToDo の状況']) {
@@ -206,6 +211,15 @@ describe('PicklistSettings — 既定・並び', () => {
     expect(moveRow).toHaveBeenCalledWith('st2', 'up')
     fireEvent.click(screen.getByRole('button', { name: '一番目を下へ' }))
     expect(moveRow).toHaveBeenCalledWith('st1', 'down')
+  })
+
+  it('並びが変わっていて断られたら（40001）、DB の理由を toast で出す', async () => {
+    moveRow.mockRejectedValue({ code: '40001', message: 'picklist: ほかの操作で並びが変わっています。読み込み直してからもう一度並べ替えてください' })
+    setup({ stage: [stage(), stage({ id: 'st2', api_name: 'B', label: '二番目', sort_order: 2 })] })
+    fireEvent.click(screen.getByRole('button', { name: '二番目を上へ' }))
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith('ほかの操作で並びが変わっています。読み込み直してからもう一度並べ替えてください')
+    )
   })
 
   it('並べ替えに失敗したら toast で出す', async () => {

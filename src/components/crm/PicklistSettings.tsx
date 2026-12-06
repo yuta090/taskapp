@@ -348,6 +348,7 @@ export function PicklistSettings({ spaceId, canRead }: { spaceId: string; canRea
     spaceId,
     kind,
     enabled: canRead,
+    prefetchOthers: true,
   })
 
   const [label, setLabel] = useState('')

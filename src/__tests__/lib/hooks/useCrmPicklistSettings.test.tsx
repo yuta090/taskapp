@@ -1,6 +1,6 @@
 import React from 'react'
 import { describe, it, expect, vi } from 'vitest'
-import { renderHook, act } from '@testing-library/react'
+import { renderHook, act, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { makeSupabaseMock, type MockResult } from './crmSupabaseMock'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
@@ -62,7 +62,7 @@ describe('useCrmPicklistSettings.moveRow', () => {
     await act(async () => {
       await result.current.moveRow('b', 'up')
     })
-    expect(mock.rpcCalls).toEqual([{ name: 'rpc_crm_stage_reorder', args: { p_space: SPACE, p_ids: ['b', 'a', 'c'] } }])
+    expect(mock.rpcCalls).toEqual([{ name: 'rpc_crm_stage_reorder', args: { p_space: SPACE, p_ids: ['b', 'a', 'c'], p_prev_ids: ['a', 'b', 'c'] } }])
     expect(order()).toEqual(['b', 'a', 'c'])
   })
 
@@ -71,12 +71,12 @@ describe('useCrmPicklistSettings.moveRow', () => {
     await act(async () => {
       await lead.result.current.moveRow('b', 'down')
     })
-    expect(lead.mock.rpcCalls[0]).toEqual({ name: 'rpc_crm_lead_status_reorder', args: { p_space: SPACE, p_ids: ['a', 'c', 'b'] } })
+    expect(lead.mock.rpcCalls[0]).toEqual({ name: 'rpc_crm_lead_status_reorder', args: { p_space: SPACE, p_ids: ['a', 'c', 'b'], p_prev_ids: ['a', 'b', 'c'] } })
     const task = setup('task_status', stages())
     await act(async () => {
       await task.result.current.moveRow('a', 'down')
     })
-    expect(task.mock.rpcCalls[0]).toEqual({ name: 'rpc_crm_task_status_reorder', args: { p_space: SPACE, p_ids: ['b', 'a', 'c'] } })
+    expect(task.mock.rpcCalls[0]).toEqual({ name: 'rpc_crm_task_status_reorder', args: { p_space: SPACE, p_ids: ['b', 'a', 'c'], p_prev_ids: ['a', 'b', 'c'] } })
   })
 
   it('端では何も呼ばない', async () => {
@@ -106,6 +106,46 @@ describe('useCrmPicklistSettings.moveRow', () => {
     })
     expect(await caught).toMatchObject({ code: '42501' })
     expect(order()).toEqual(['a', 'b', 'c'])
+  })
+  it('今の並びが画面の見ていた並びと違えば（40001）、元の並びへ戻し、一覧を取り直し、例外を投げる', async () => {
+    const { mock, qc, result, order } = setup('stage', stages())
+    const invalidate = vi.spyOn(qc, 'invalidateQueries')
+    mock.setRpc(() => ({ data: null, error: { code: '40001', message: 'picklist: ほかの操作で並びが変わっています。読み込み直してからもう一度並べ替えてください' } }))
+    let caught: unknown
+    await act(async () => {
+      await result.current.moveRow('c', 'up').catch((e) => (caught = e))
+    })
+    expect(caught).toMatchObject({ code: '40001' })
+    expect(order()).toEqual(['a', 'b', 'c'])
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunityStages(SPACE) })
+  })
+
+  it('続けて 2 回並べ替えると、2 回目は 1 回目の結果の並びを「見ていた並び」として渡す（1 つずつ送る）', async () => {
+    const { mock, result, order } = setup('stage', stages())
+    const settles: Array<(r: MockResult) => void> = []
+    mock.setRpc(() => new Promise<MockResult>((resolve) => settles.push(resolve)))
+    let first!: Promise<void>
+    let second!: Promise<void>
+    await act(async () => {
+      first = result.current.moveRow('c', 'up')
+      second = result.current.moveRow('c', 'up')
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(mock.rpcCalls).toHaveLength(1)
+    expect(order()).toEqual(['c', 'a', 'b'])
+    await act(async () => {
+      settles[0]({ data: [], error: null })
+      await first
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(mock.rpcCalls).toHaveLength(2)
+    expect(mock.rpcCalls[1].args).toEqual({ p_space: SPACE, p_ids: ['c', 'a', 'b'], p_prev_ids: ['a', 'c', 'b'] })
+    await act(async () => {
+      settles[1]({ data: [], error: null })
+      await second
+    })
   })
 })
 
@@ -186,62 +226,149 @@ describe('useCrmPicklistSettings.updateRow', () => {
 describe('useCrmPicklistSettings.updateRow（名前の変更）', () => {
   const opp = (id: string, stageName: string, probability: number) => ({ id, stage_name: stageName, probability, forecast_category: 'Commit' })
 
-  it('商談の stage_name だけ新しい名前に追従し、確度・売上予測分類は触らない', async () => {
-    const { result, qc } = setup('stage', stages(), (client) => {
+  it('名前の変更の途中も、商談・リード・ToDo の手元の一覧は書き換えない。通ったあとに取り直す（商談）', async () => {
+    const { mock, result, qc } = setup('stage', stages(), (client) => {
       client.setQueryData(crmQueryKeys.opportunities(SPACE), [opp('o1', 'b', 77), opp('o2', 'c', 20)])
     })
+    const invalidate = vi.spyOn(qc, 'invalidateQueries')
+    let settle!: (r: MockResult) => void
+    mock.setRpc(() => new Promise<MockResult>((resolve) => (settle = resolve)))
+    let promise!: Promise<void>
     await act(async () => {
-      await result.current.updateRow('b', { apiName: '見積提示' })
+      promise = result.current.updateRow('b', { apiName: '見積提示' })
+      await Promise.resolve()
+      await Promise.resolve()
     })
-    expect(qc.getQueryData(crmQueryKeys.opportunities(SPACE))).toEqual([opp('o1', '見積提示', 77), opp('o2', 'c', 20)])
+    expect(qc.getQueryData(crmQueryKeys.opportunities(SPACE))).toEqual([opp('o1', 'b', 77), opp('o2', 'c', 20)])
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunities(SPACE) })
+    await act(async () => {
+      settle({ data: { ...stage('b', 2), api_name: '見積提示' }, error: null })
+      await promise
+    })
+    expect(qc.getQueryData(crmQueryKeys.opportunities(SPACE))).toEqual([opp('o1', 'b', 77), opp('o2', 'c', 20)])
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunities(SPACE) })
   })
 
-  it('リード状況の名前の変更は、未変換・取引開始済みの両方のリードの status に追従する', async () => {
+  it('リード状況の名前の変更が通ったら、リード（未変換・取引開始済み）の一覧を取り直す', async () => {
     const { result, qc } = setup('lead_status', stages(), (client) => {
-      client.setQueryData(crmQueryKeys.leads(SPACE), [{ id: 'l1', status: 'b' }, { id: 'l2', status: 'a' }])
-      client.setQueryData(crmQueryKeys.convertedLeads(SPACE), [{ id: 'l3', status: 'b' }])
+      client.setQueryData(crmQueryKeys.leads(SPACE), [{ id: 'l1', status: 'b' }])
     })
+    const invalidate = vi.spyOn(qc, 'invalidateQueries')
     await act(async () => {
       await result.current.updateRow('b', { apiName: '対応中' })
     })
-    expect(qc.getQueryData(crmQueryKeys.leads(SPACE))).toEqual([{ id: 'l1', status: '対応中' }, { id: 'l2', status: 'a' }])
-    expect(qc.getQueryData(crmQueryKeys.convertedLeads(SPACE))).toEqual([{ id: 'l3', status: '対応中' }])
+    expect(qc.getQueryData(crmQueryKeys.leads(SPACE))).toEqual([{ id: 'l1', status: 'b' }])
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.leadsAll(SPACE) })
   })
 
-  it('ToDo の状況の名前の変更は、全件と未完了の ToDo の status に追従する', async () => {
-    const { result, qc } = setup('task_status', stages(), (client) => {
-      client.setQueryData(crmQueryKeys.activities(SPACE), [{ id: 't1', status: 'b' }])
-      client.setQueryData(crmQueryKeys.openActivities(SPACE), [{ id: 't1', status: 'b' }])
-    })
+  it('ToDo の状況の名前の変更が通ったら、全件と未完了の ToDo の一覧を取り直す', async () => {
+    const { result, qc } = setup('task_status', stages())
+    const invalidate = vi.spyOn(qc, 'invalidateQueries')
     await act(async () => {
       await result.current.updateRow('b', { apiName: '進行中' })
     })
-    expect(qc.getQueryData(crmQueryKeys.activities(SPACE))).toEqual([{ id: 't1', status: '進行中' }])
-    expect(qc.getQueryData(crmQueryKeys.openActivities(SPACE))).toEqual([{ id: 't1', status: '進行中' }])
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.activities(SPACE) })
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.openActivities(SPACE) })
   })
 
-  it('失敗したら、商談側の名前も元に戻す', async () => {
-    const { mock, result, qc } = setup('stage', stages(), (client) => {
+  it('名前の変更が重複で失敗しても、一覧の名前は元に戻り、商談の一覧は触らず取り直さない', async () => {
+    const { mock, result, qc, cached } = setup('stage', stages(), (client) => {
       client.setQueryData(crmQueryKeys.opportunities(SPACE), [opp('o1', 'b', 77)])
     })
-    mock.setRpc(() => ({ data: null, error: { code: '23505', message: 'picklist: 「見積提示」は既にあります' } }))
+    const invalidate = vi.spyOn(qc, 'invalidateQueries')
+    mock.setRpc(() => ({ data: null, error: { code: '23505', message: 'picklist: 「c」は既にあります' } }))
     let caught: unknown
     await act(async () => {
-      await result.current.updateRow('b', { apiName: '見積提示' }).catch((e) => (caught = e))
+      await result.current.updateRow('b', { apiName: 'c' }).catch((e) => (caught = e))
     })
     expect(caught).toMatchObject({ code: '23505' })
+    expect(cached().find((r) => r.id === 'b')?.api_name).toBe('b')
     expect(qc.getQueryData(crmQueryKeys.opportunities(SPACE))).toEqual([opp('o1', 'b', 77)])
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunities(SPACE) })
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunityStages(SPACE) })
   })
 
-  it('名前が同じなら商談には触らない', async () => {
-    const { result, qc } = setup('stage', stages(), (client) => {
-      client.setQueryData(crmQueryKeys.opportunities(SPACE), [opp('o1', 'b', 77)])
-    })
-    const before = qc.getQueryData(crmQueryKeys.opportunities(SPACE))
+  it('名前が同じなら商談の一覧は取り直さない', async () => {
+    const { result, qc } = setup('stage', stages())
+    const invalidate = vi.spyOn(qc, 'invalidateQueries')
     await act(async () => {
       await result.current.updateRow('b', { apiName: 'b', label: '提案' })
     })
-    expect(qc.getQueryData(crmQueryKeys.opportunities(SPACE))).toBe(before)
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunities(SPACE) })
+  })
+})
+
+describe('useCrmPicklistSettings（続けて保存する）', () => {
+  it('Bを既定にし、すぐ続けてCを既定にすると、通信は 1 つずつ B → C の順で、最後の画面は C だけが既定', async () => {
+    const { mock, result, cached } = setup('stage', stages())
+    const settles: Array<(r: MockResult) => void> = []
+    mock.setRpc(() => new Promise<MockResult>((resolve) => settles.push(resolve)))
+    let first!: Promise<void>
+    let second!: Promise<void>
+    await act(async () => {
+      first = result.current.updateRow('b', { isDefault: true })
+      second = result.current.updateRow('c', { isDefault: true })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    // 画面は先に C が既定。通信はまだ B の 1 つだけ
+    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['c'])
+    expect(mock.rpcCalls.map((c) => (c.args as { p_id: string }).p_id)).toEqual(['b'])
+    await act(async () => {
+      settles[0]({ data: { ...stage('b', 2), is_default: true }, error: null })
+      await first
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(mock.rpcCalls.map((c) => (c.args as { p_id: string }).p_id)).toEqual(['b', 'c'])
+    await act(async () => {
+      settles[1]({ data: { ...stage('c', 3), is_default: true }, error: null })
+      await second
+    })
+    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['c'])
+  })
+
+  it('Bの保存が失敗しても、あとから出したCの画面は戻さない（Cが通れば C だけが既定）', async () => {
+    const { mock, result, cached } = setup('stage', stages())
+    const settles: Array<(r: MockResult) => void> = []
+    mock.setRpc(() => new Promise<MockResult>((resolve) => settles.push(resolve)))
+    let first!: Promise<void>
+    let second!: Promise<void>
+    await act(async () => {
+      first = result.current.updateRow('b', { isDefault: true }).catch(() => undefined)
+      second = result.current.updateRow('c', { isDefault: true })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      settles[0]({ data: null, error: { code: '22023', message: 'picklist: 失敗' } })
+      await first
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['c'])
+    await act(async () => {
+      settles[1]({ data: { ...stage('c', 3), is_default: true }, error: null })
+      await second
+    })
+    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['c'])
+  })
+
+  it('保存が 1 つ済むたびに（成功でも失敗でも）、選択肢の一覧を取り直して DB に合わせる', async () => {
+    const { mock, result, qc } = setup('stage', stages())
+    const invalidate = vi.spyOn(qc, 'invalidateQueries')
+    await act(async () => {
+      await result.current.updateRow('b', { label: '提案' })
+    })
+    expect(invalidate).toHaveBeenCalledTimes(1)
+    expect(invalidate).toHaveBeenLastCalledWith({ queryKey: crmQueryKeys.opportunityStages(SPACE) })
+    mock.setRpc(() => ({ data: null, error: { code: '22023', message: 'picklist: 失敗' } }))
+    await act(async () => {
+      await result.current.updateRow('b', { label: '別' }).catch(() => undefined)
+      await result.current.deleteRow('c').catch(() => undefined)
+      await result.current.createRow({ apiName: 'x', label: 'x' }).catch(() => undefined)
+    })
+    expect(invalidate).toHaveBeenCalledTimes(4)
   })
 })
 
@@ -315,5 +442,31 @@ describe('useCrmPicklistSettings.createRow', () => {
     })
     expect(caught).toMatchObject({ code: '23505' })
     expect(order()).toEqual(['a', 'b', 'c'])
+  })
+})
+
+describe('useCrmPicklistSettings（ほかの種類の先読み）', () => {
+  const render = (options: { enabled?: boolean; prefetchOthers?: boolean }) => {
+    const mock = makeSupabaseMock(() => ({ data: stages(), error: null }))
+    mocks.client = mock.client
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    renderHook(() => useCrmPicklistSettings({ spaceId: SPACE, kind: 'stage', ...options }), { wrapper })
+    return { qc }
+  }
+
+  it('prefetchOthers なら、開いている種類のほかの 2 種類も先に取っておく', async () => {
+    const { qc } = render({ prefetchOthers: true })
+    await waitFor(() => expect(qc.getQueryData(crmQueryKeys.leadStatuses(SPACE))).toBeDefined())
+    await waitFor(() => expect(qc.getQueryData(crmQueryKeys.taskStatuses(SPACE))).toBeDefined())
+    expect(qc.getQueryData(crmQueryKeys.opportunityStages(SPACE))).toBeDefined()
+  })
+
+  it('既定では先読みしない。取りに行かない（enabled が false）ときも先読みしない', async () => {
+    const plain = render({})
+    const disabled = render({ enabled: false, prefetchOthers: true })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(plain.qc.getQueryData(crmQueryKeys.leadStatuses(SPACE))).toBeUndefined()
+    expect(disabled.qc.getQueryData(crmQueryKeys.leadStatuses(SPACE))).toBeUndefined()
   })
 })

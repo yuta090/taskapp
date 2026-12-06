@@ -2193,6 +2193,8 @@ export interface Database {
         Args: {
           p_space: string
           p_ids: string[]
+          /** 画面が見ていた並び。今の並びと違えば 40001 */
+          p_prev_ids?: string[] | null
         }
         /** space のフェーズの id を全部、新しい順で渡す。1 回で並べ替える */
         Returns: Tables['crm_opportunity_stages']['Row'][]
@@ -2227,6 +2229,8 @@ export interface Database {
         Args: {
           p_space: string
           p_ids: string[]
+          /** 画面が見ていた並び。今の並びと違えば 40001 */
+          p_prev_ids?: string[] | null
         }
         Returns: Tables['crm_lead_statuses']['Row'][]
       }
@@ -2260,6 +2264,8 @@ export interface Database {
         Args: {
           p_space: string
           p_ids: string[]
+          /** 画面が見ていた並び。今の並びと違えば 40001 */
+          p_prev_ids?: string[] | null
         }
         Returns: Tables['crm_task_statuses']['Row'][]
       }

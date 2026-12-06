@@ -49,6 +49,9 @@ export function picklistErrorMessage(error: unknown, fallback: string): string {
   const text = typeof message === 'string' ? message : ''
   if (code === '42501') return 'この操作の権限がありません'
   if (code === '55P03') return 'ほかの操作と重なりました。少し待ってからもう一度お試しください'
+  if (code === '40001') {
+    return text.startsWith(PICKLIST_PREFIX) ? text.slice(PICKLIST_PREFIX.length) : 'ほかの操作で並びが変わっています。読み込み直してからもう一度並べ替えてください'
+  }
   if (code === '22023' || code === '23505') {
     if (text.startsWith(PICKLIST_PREFIX)) return text.slice(PICKLIST_PREFIX.length)
     if (code === '23505') return '同じ API 名が既にあります'
@@ -70,13 +73,4 @@ export function moveId(ids: readonly string[], id: string, direction: 'up' | 'do
   const next = [...ids]
   ;[next[index], next[target]] = [next[target], next[index]]
   return next
-}
-
-/**
- * 名前の変更に手元の行を追従させる（DB は外部キーの on update cascade で、使っている行の値を新しい名前に変える）。
- * 列の値が from の行だけ to に変え、確度・売上予測分類などほかの列は触らない（DB も触らない）。当てはまる行が無ければ同じ配列を返す。
- */
-export function renameColumn<T extends object, K extends keyof T>(rows: readonly T[], column: K, from: string, to: string): T[] {
-  if (!rows.some((r) => r[column] === from)) return rows as T[]
-  return rows.map((r) => (r[column] === from ? { ...r, [column]: to } : r))
 }

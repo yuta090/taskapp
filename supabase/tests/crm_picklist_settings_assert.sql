@@ -15,6 +15,7 @@
 --   6) ToDo の状況（同上）
 --   7) 追従と他のトリガー（custom_fields・change_log・活動の派生）
 --   8) 実行権・表の権限・カタログ・最後の 1 件
+--   9) codex 1 周目の是正（再有効化・無効なフェーズの入口・並べ替えの古さ・参照する行のロック）
 -- =============================================================================
 set client_min_messages = notice;
 
@@ -615,26 +616,26 @@ select test.check('fp_rpc_authenticated', (
   select string_agg(test.fn_priv('authenticated', f), ',' order by f) from unnest(array[
     'public.rpc_crm_stage_create(uuid,text,text,integer,boolean,boolean,boolean,text,boolean,boolean)',
     'public.rpc_crm_stage_update(uuid,text,text,boolean,boolean,boolean,boolean,boolean,integer,text)',
-    'public.rpc_crm_stage_delete(uuid)', 'public.rpc_crm_stage_reorder(uuid,uuid[])',
+    'public.rpc_crm_stage_delete(uuid)', 'public.rpc_crm_stage_reorder(uuid,uuid[],uuid[])',
     'public.rpc_crm_lead_status_create(uuid,text,text,boolean,boolean)', 'public.rpc_crm_lead_status_update(uuid,text,text,boolean,boolean)',
-    'public.rpc_crm_lead_status_delete(uuid)', 'public.rpc_crm_lead_status_reorder(uuid,uuid[])',
+    'public.rpc_crm_lead_status_delete(uuid)', 'public.rpc_crm_lead_status_reorder(uuid,uuid[],uuid[])',
     'public.rpc_crm_task_status_create(uuid,text,text,boolean,boolean)', 'public.rpc_crm_task_status_update(uuid,text,text,boolean,boolean)',
-    'public.rpc_crm_task_status_delete(uuid)', 'public.rpc_crm_task_status_reorder(uuid,uuid[])']) f),
+    'public.rpc_crm_task_status_delete(uuid)', 'public.rpc_crm_task_status_reorder(uuid,uuid[],uuid[])']) f),
   'true,true,true,true,true,true,true,true,true,true,true,true');
 select test.check('fp_rpc_anon_none', (
   select string_agg(test.fn_priv('anon', f), ',' order by f) from unnest(array[
     'public.rpc_crm_stage_create(uuid,text,text,integer,boolean,boolean,boolean,text,boolean,boolean)',
     'public.rpc_crm_stage_update(uuid,text,text,boolean,boolean,boolean,boolean,boolean,integer,text)',
-    'public.rpc_crm_stage_delete(uuid)', 'public.rpc_crm_stage_reorder(uuid,uuid[])',
+    'public.rpc_crm_stage_delete(uuid)', 'public.rpc_crm_stage_reorder(uuid,uuid[],uuid[])',
     'public.rpc_crm_lead_status_create(uuid,text,text,boolean,boolean)', 'public.rpc_crm_lead_status_update(uuid,text,text,boolean,boolean)',
-    'public.rpc_crm_lead_status_delete(uuid)', 'public.rpc_crm_lead_status_reorder(uuid,uuid[])',
+    'public.rpc_crm_lead_status_delete(uuid)', 'public.rpc_crm_lead_status_reorder(uuid,uuid[],uuid[])',
     'public.rpc_crm_task_status_create(uuid,text,text,boolean,boolean)', 'public.rpc_crm_task_status_update(uuid,text,text,boolean,boolean)',
-    'public.rpc_crm_task_status_delete(uuid)', 'public.rpc_crm_task_status_reorder(uuid,uuid[])']) f),
+    'public.rpc_crm_task_status_delete(uuid)', 'public.rpc_crm_task_status_reorder(uuid,uuid[],uuid[])']) f),
   'false,false,false,false,false,false,false,false,false,false,false,false');
 select test.check('fp_rpc_service_role_none', test.fn_priv('service_role', 'public.rpc_crm_stage_create(uuid,text,text,integer,boolean,boolean,boolean,text,boolean,boolean)'), 'false');
 select test.check('fp_rpc_not_public', (
   select string_agg(test.fn_public(f), ',') from unnest(array[
-    'public.rpc_crm_stage_delete(uuid)', 'public.rpc_crm_stage_reorder(uuid,uuid[])',
+    'public.rpc_crm_stage_delete(uuid)', 'public.rpc_crm_stage_reorder(uuid,uuid[],uuid[])',
     'public.rpc_crm_lead_status_delete(uuid)', 'public.rpc_crm_task_status_delete(uuid)']) f), 'false,false,false,false');
 select test.check('fp_internal_not_callable', (
   select string_agg(test.fn_priv(r, f), ',') from unnest(array['authenticated', 'anon', 'service_role']) r,
@@ -668,5 +669,159 @@ select test.check('last_lead_denied', test.vd(:'s2adm', 'rpc_crm_lead_status_del
 select test.check('last_prep_task', test.pg(format('delete from public.crm_task_statuses where space_id = %L and api_name <> ''延期''', :'S2')), 'rows:4');
 select test.check('last_task_denied', test.vd(:'s2adm', 'rpc_crm_task_status_delete', format('%L::uuid', test.pid('crm_task_statuses', :'S2', '延期'))), 'error:22023');
 select test.check('last_still_there', test.cnt('crm_opportunity_stages', :'S2') || test.cnt('crm_lead_statuses', :'S2') || test.cnt('crm_task_statuses', :'S2'), '111');
+
+-- -----------------------------------------------------------------------------
+-- 9) codex 1 周目の是正: 再有効化・無効なフェーズの確認・並べ替えの古さ・参照する行のロック
+-- -----------------------------------------------------------------------------
+\set OP1 '94200000-0000-0000-0000-000000000011'
+\set OP2 '94200000-0000-0000-0000-000000000012'
+\set LD3 '94400000-0000-0000-0000-000000000003'
+\set LD4 '94400000-0000-0000-0000-000000000004'
+\set TK3 '94500000-0000-0000-0000-000000000003'
+
+-- 9a) 再有効化（rpc_crm_enable_space）は、直した・消した初期値を戻さない（表ごとに、空のときだけ入れる）
+select test.names('crm_opportunity_stages', :'S1') as re_stage_names \gset
+select test.names('crm_lead_statuses', :'S1') as re_lead_names \gset
+select test.names('crm_task_statuses', :'S1') as re_task_names \gset
+select test.check('re_s1_stage_renamed_seed_gone', test.pv('crm_opportunity_stages', :'S1', '対応待ち', 'id'), 'none');
+select test.check('re_s1_lead_deleted_seed_gone', test.pv('crm_lead_statuses', :'S1', '見送り', 'id'), 'none');
+select test.check('re_s1_task_deleted_seed_gone', test.pv('crm_task_statuses', :'S1', '延期', 'id'), 'none');
+select test.check('re_s1_enable_again', test.as('authenticated', :'sadm', format('select public.rpc_crm_enable_space(%L::uuid)::text', :'S1')), '');
+select test.check('re_s1_stage_names_same', test.names('crm_opportunity_stages', :'S1'), :'re_stage_names');
+select test.check('re_s1_lead_names_same', test.names('crm_lead_statuses', :'S1'), :'re_lead_names');
+select test.check('re_s1_task_names_same', test.names('crm_task_statuses', :'S1'), :'re_task_names');
+select test.check('re_s1_renamed_seed_not_back', test.pv('crm_opportunity_stages', :'S1', '対応待ち', 'id'), 'none');
+select test.check('re_s1_deleted_lead_not_back', test.pv('crm_lead_statuses', :'S1', '見送り', 'id'), 'none');
+select test.check('re_s1_deleted_task_not_back', test.pv('crm_task_statuses', :'S1', '延期', 'id'), 'none');
+select test.check('re_s1_defaults_still_one', test.ndef('crm_opportunity_stages', :'S1') || test.ndef('crm_lead_statuses', :'S1') || test.ndef('crm_task_statuses', :'S1'), '111');
+-- 空になった表だけ入れ直す（S2: フェーズ 1・リード状況 0・ToDo の状況 1 にして呼ぶ）
+select test.check('re_s2_prep_lead_empty', test.pg(format('delete from public.crm_lead_statuses where space_id = %L', :'S2')), 'rows:1');
+select test.check('re_s2_enable', test.as('authenticated', :'s2adm', format('select public.rpc_crm_enable_space(%L::uuid)::text', :'S2')), '');
+select test.check('re_s2_lead_seeded', test.cnt('crm_lead_statuses', :'S2'), '4');
+select test.check('re_s2_stage_untouched', test.cnt('crm_opportunity_stages', :'S2'), '1');
+select test.check('re_s2_task_untouched', test.cnt('crm_task_statuses', :'S2'), '1');
+select test.check('re_s2_enable_twice', test.as('authenticated', :'s2adm', format('select public.rpc_crm_enable_space(%L::uuid)::text', :'S2')), '');
+select test.check('re_s2_lead_still_four', test.cnt('crm_lead_statuses', :'S2'), '4');
+
+-- 9b) 無効なフェーズは、どの入口からも新しく付けられない（22023）。無い名前は 23503
+select test.check('x_inactive_create', test.cr(:'sadm', 'rpc_crm_stage_create', format('%L::uuid, %L', :'S1', '無効B')) ~ '^[0-9a-f-]{36}$', 'true');
+select test.check('x_inactive_disable', test.cr(:'sadm', 'rpc_crm_stage_update', format('%L::uuid, p_is_active => false', test.pid('crm_opportunity_stages', :'S1', '無効B'))) ~ '^[0-9a-f-]{36}$', 'true');
+select test.check('x_inactive_insert', test.pg(format('insert into public.crm_opportunities (space_id, org_id, name, stage_name) values (%L,%L,%L,%L)', :'S1', :'O1', '無効B商談', '無効B')), 'error:22023');
+select test.check('x_setup_opp', test.pg(format('insert into public.crm_opportunities (id, space_id, org_id, account_id, name, stage_name) values (%L,%L,%L,%L,%L,''初回面談/電話'')', :'OP1', :'S1', :'O1', :'A1', '取込・更新の商談')), 'rows:1');
+select test.check('x_update_record_inactive', test.as('authenticated', :'wr', format(
+  'select case when public.crm_update_record(%L::uuid, ''Opportunity'', %L::uuid, ''{"stage_name":"無効B"}'', ''{}'', null) is null then null else ''ok'' end', :'S1', :'OP1')), 'error:22023');
+select test.check('x_update_record_inactive_unchanged', test.pg(format('select stage_name from public.crm_opportunities where id = %L', :'OP1')), '初回面談/電話');
+select test.check('x_update_record_active_ok', test.as('authenticated', :'wr', format(
+  'select case when public.crm_update_record(%L::uuid, ''Opportunity'', %L::uuid, ''{"stage_name":"失注"}'', ''{}'', null) is null then null else ''ok'' end', :'S1', :'OP1')), 'ok');
+select test.check('x_update_record_active_stage', test.pg(format('select stage_name from public.crm_opportunities where id = %L', :'OP1')), '失注');
+-- 取り込み: 既存の行の更新で無効なフェーズに替えると、その行は失敗し、同じ束の新規の行も書かれない
+create or replace function test.imp9(p_uid text, p_rows text) returns text language sql as $$
+  select test.as('authenticated', p_uid, format(
+    'select concat(r->>''committed'', '' '', coalesce(r->''errors''->0->>''code'', ''NULL'')) from (select public.rpc_crm_import(%L::uuid, ''Opportunity'', %L::jsonb, ''name_account'', true) as r) s',
+    'b1000000-0000-0000-0000-000000000001', p_rows))
+$$;
+select test.check('x_import_inactive_update', test.imp9(:'wr',
+  '[{"name":"取込の新規","account_ref":"取引先"},{"name":"取込・更新の商談","account_ref":"取引先","stage_name":"無効B"}]'), 'false 22023');
+select test.check('x_import_inactive_batch_rolled_back', test.pg(format('select count(*) from public.crm_opportunities where space_id = %L and name = %L', :'S1', '取込の新規')), '0');
+select test.check('x_import_inactive_unchanged', test.pg(format('select stage_name from public.crm_opportunities where id = %L', :'OP1')), '失注');
+select test.check('x_import_active_update_ok', test.imp9(:'wr', '[{"name":"取込・更新の商談","account_ref":"取引先","stage_name":"調査"}]'), 'true NULL');
+select test.check('x_import_active_stage', test.pg(format('select stage_name from public.crm_opportunities where id = %L', :'OP1')), '調査');
+-- 無い名前は、トリガーが 23503 で断る（外部キーより前に）
+select test.check('x_missing_stage_insert', test.pg(format('insert into public.crm_opportunities (space_id, org_id, name, stage_name) values (%L,%L,%L,%L)', :'S1', :'O1', '無い名前の商談', '存在しない')), 'error:23503');
+select test.check('x_missing_stage_message', test.errmsg('postgres', null, format('insert into public.crm_opportunities (space_id, org_id, name, stage_name) values (%L,%L,%L,%L)', :'S1', :'O1', '無い名前の商談', '存在しない')) ~ '^crm_opportunities: stage .* not found', 'true');
+select test.check('x_missing_stage_update', test.pg(format('update public.crm_opportunities set stage_name = ''存在しない'' where id = %L', :'OP1')), 'error:23503');
+-- リードの変換: 既定のフェーズが無効（手で壊した場合）なら、商談を作るところで 22023 になり、変換は全部戻る
+select test.pg(format('select api_name from public.crm_opportunity_stages where space_id = %L and is_default', :'S1')) as def_stage \gset
+select test.check('x_conv_prep_lead', test.pg(format('insert into public.crm_leads (id, space_id, org_id, last_name, company) values (%L,%L,%L,%L,%L)', :'LD3', :'S1', :'O1', '変換', '変換商事')), 'rows:1');
+select test.check('x_conv_prep_default_off', test.pg(format('update public.crm_opportunity_stages set is_active = false where space_id = %L and api_name = %L', :'S1', :'def_stage')), 'rows:1');
+select test.check('x_conv_inactive_default', test.as('authenticated', :'sadm', format(
+  'select (public.rpc_crm_lead_convert(%L::uuid, null, %L, true))->>''account_created''', :'LD3', '変換の取引先')), 'error:22023');
+select test.check('x_conv_rolled_back', test.pg(format('select is_converted::text from public.crm_leads where id = %L', :'LD3')), 'false');
+select test.check('x_conv_no_account', test.pg(format('select count(*) from public.crm_accounts where space_id = %L and name = %L', :'S1', '変換の取引先')), '0');
+select test.check('x_conv_prep_default_on', test.pg(format('update public.crm_opportunity_stages set is_active = true where space_id = %L and api_name = %L', :'S1', :'def_stage')), 'rows:1');
+select test.check('x_conv_active_default_ok', test.as('authenticated', :'sadm', format(
+  'select (public.rpc_crm_lead_convert(%L::uuid, null, %L, true))->>''account_created''', :'LD3', '変換の取引先')), 'true');
+
+-- 9c) 並べ替え: 画面が見ていた並び（p_prev_ids）が今と違えば 40001
+select test.check('pv_stage_stale', test.rd(:'sadm', 'rpc_crm_stage_reorder', format('%L::uuid, array[%s], array[%s]', :'S1',
+  test.uuids('crm_opportunity_stages', :'S1', 's.sort_order, s.api_name'), test.uuids('crm_opportunity_stages', :'S1', 's.sort_order desc, s.api_name'))), 'error:40001');
+select test.check('pv_stage_stale_message', test.msg(:'sadm', format('select count(*) from public.rpc_crm_stage_reorder(%L::uuid, array[%s], array[%s])', :'S1',
+  test.uuids('crm_opportunity_stages', :'S1', 's.sort_order, s.api_name'), test.uuids('crm_opportunity_stages', :'S1', 's.sort_order desc, s.api_name'))),
+  'picklist: ほかの操作で並びが変わっています。読み込み直してからもう一度並べ替えてください');
+select test.check('pv_stage_stale_unchanged', (select api_name from public.crm_opportunity_stages where space_id = :'S1' order by sort_order limit 1), '辞退');
+select test.check('pv_stage_prev_ok', test.rd(:'sadm', 'rpc_crm_stage_reorder', format('%L::uuid, array[%s], array[%s]', :'S1',
+  test.uuids('crm_opportunity_stages', :'S1', 's.sort_order desc, s.api_name'), test.uuids('crm_opportunity_stages', :'S1', 's.sort_order, s.api_name'))),
+  (select count(*)::text from public.crm_opportunity_stages where space_id = :'S1'));
+select test.check('pv_stage_prev_ok_first', (select api_name from public.crm_opportunity_stages where space_id = :'S1' order by sort_order desc limit 1), '辞退');
+select test.check('pv_stage_prev_null_ok', test.rd(:'sadm', 'rpc_crm_stage_reorder', format('%L::uuid, array[%s], null', :'S1', test.uuids('crm_opportunity_stages', :'S1', 's.sort_order, s.api_name'))),
+  (select count(*)::text from public.crm_opportunity_stages where space_id = :'S1'));
+select test.check('pv_lead_stale', test.rd(:'sadm', 'rpc_crm_lead_status_reorder', format('%L::uuid, array[%s], array[%s]', :'S1',
+  test.uuids('crm_lead_statuses', :'S1', 's.sort_order, s.api_name'), test.uuids('crm_lead_statuses', :'S1', 's.sort_order desc, s.api_name'))), 'error:40001');
+select test.check('pv_lead_prev_ok', test.rd(:'sadm', 'rpc_crm_lead_status_reorder', format('%L::uuid, array[%s], array[%s]', :'S1',
+  test.uuids('crm_lead_statuses', :'S1', 's.sort_order desc, s.api_name'), test.uuids('crm_lead_statuses', :'S1', 's.sort_order, s.api_name'))),
+  (select count(*)::text from public.crm_lead_statuses where space_id = :'S1'));
+select test.check('pv_task_stale', test.rd(:'sadm', 'rpc_crm_task_status_reorder', format('%L::uuid, array[%s], array[%s]', :'S1',
+  test.uuids('crm_task_statuses', :'S1', 's.sort_order, s.api_name'), test.uuids('crm_task_statuses', :'S1', 's.sort_order desc, s.api_name'))), 'error:40001');
+select test.check('pv_task_prev_ok', test.rd(:'sadm', 'rpc_crm_task_status_reorder', format('%L::uuid, array[%s], array[%s]', :'S1',
+  test.uuids('crm_task_statuses', :'S1', 's.sort_order desc, s.api_name'), test.uuids('crm_task_statuses', :'S1', 's.sort_order, s.api_name'))),
+  (select count(*)::text from public.crm_task_statuses where space_id = :'S1'));
+select test.check('pv_prev_wrong_member', test.rd(:'sadm', 'rpc_crm_stage_reorder', format('%L::uuid, array[%s], array[%s]', :'S1',
+  test.uuids('crm_opportunity_stages', :'S1', 's.sort_order, s.api_name'), test.uuids('crm_opportunity_stages', :'S2', 's.sort_order'))), 'error:40001');
+
+-- 9d) 新しく付けるとき、参照する値の行を FOR SHARE で押さえる（別の接続から FOR UPDATE NOWAIT で確かめる。
+--     FOR NO KEY UPDATE は、外部キーの確認（FOR KEY SHARE）とは衝突せず、FOR SHARE とだけ衝突する。
+--     名前の変更・無効化・削除の関数は、その行を FOR UPDATE で取るので、付ける側が済むまで待つ）
+create extension if not exists dblink schema test;
+create or replace function test.remote_lock(p_table text, p_id text) returns text language plpgsql as $$
+declare
+  v_state text;
+begin
+  perform test.dblink_connect('rl', format('host=127.0.0.1 port=%s user=postgres dbname=%s', inet_server_port(), current_database()));
+  begin
+    perform 1 from test.dblink('rl', format('select 1 from public.%I where id = %L::uuid for no key update nowait', p_table, p_id)) as t(x int);
+    perform test.dblink_disconnect('rl');
+    return 'free';
+  exception when others then
+    get stacked diagnostics v_state = returned_sqlstate;
+    perform test.dblink_disconnect('rl');
+    return 'locked:' || v_state;
+  end;
+end $$;
+-- 文を流す前後で、その行を別の接続から取れるか（同じトランザクションの中で比べる）
+create or replace function test.lock_probe(p_table text, p_id text, p_sql text) returns text language plpgsql as $$
+declare
+  v_before text := test.remote_lock(p_table, p_id);
+  v_state text;
+begin
+  begin
+    execute p_sql;
+  exception when others then
+    get stacked diagnostics v_state = returned_sqlstate;
+    return v_before || '>sql_error:' || v_state;
+  end;
+  return v_before || '>' || test.remote_lock(p_table, p_id);
+end $$;
+
+select test.check('lk_opp_insert', test.lock_probe('crm_opportunity_stages', test.pid('crm_opportunity_stages', :'S1', '初回面談/電話'), format(
+  'insert into public.crm_opportunities (id, space_id, org_id, name, stage_name) values (%L,%L,%L,%L,''初回面談/電話'')', :'OP2', :'S1', :'O1', 'ロック確認')), 'free>locked:55P03');
+select test.check('lk_opp_update_stage', test.lock_probe('crm_opportunity_stages', test.pid('crm_opportunity_stages', :'S1', '失注'), format(
+  'update public.crm_opportunities set stage_name = ''失注'' where id = %L', :'OP2')), 'free>locked:55P03');
+select test.check('lk_opp_update_other_column_free', test.lock_probe('crm_opportunity_stages', test.pid('crm_opportunity_stages', :'S1', '調査'), format(
+  'update public.crm_opportunities set name = ''ロック確認2'' where id = %L', :'OP1')), 'free>free');
+select test.check('lk_opp_default_stage', test.lock_probe('crm_opportunity_stages', test.pid('crm_opportunity_stages', :'S1', :'def_stage'), format(
+  'insert into public.crm_opportunities (space_id, org_id, name) values (%L,%L,%L)', :'S1', :'O1', 'ロック確認3')), 'free>locked:55P03');
+select test.check('lk_lead_insert', test.lock_probe('crm_lead_statuses', test.pid('crm_lead_statuses', :'S1', 'フォロー中'), format(
+  'insert into public.crm_leads (id, space_id, org_id, last_name, company, status) values (%L,%L,%L,%L,%L,''フォロー中'')', :'LD4', :'S1', :'O1', 'ロック', 'ロック商事')), 'free>locked:55P03');
+select test.check('lk_lead_update_status', test.lock_probe('crm_lead_statuses', test.pid('crm_lead_statuses', :'S1', '新規'), format(
+  'update public.crm_leads set status = ''新規'' where id = %L', :'LD4')), 'free>locked:55P03');
+select test.check('lk_lead_update_other_column_free', test.lock_probe('crm_lead_statuses', test.pid('crm_lead_statuses', :'S1', '未対応'), format(
+  'update public.crm_leads set title = ''課長'' where id = %L', :'LD4')), 'free>free');
+select test.check('lk_task_insert', test.lock_probe('crm_task_statuses', test.pid('crm_task_statuses', :'S1', '作業中'), format(
+  'insert into public.crm_activities (id, space_id, org_id, sobject, subject, status, what_account_id) values (%L,%L,%L,''Task'',%L,''作業中'',%L)', :'TK3', :'S1', :'O1', 'ロック', :'A1')), 'free>locked:55P03');
+select test.check('lk_task_update_other_column_free', test.lock_probe('crm_task_statuses', test.pid('crm_task_statuses', :'S1', '完了'), format(
+  'update public.crm_activities set subject = ''ロック2'' where id = %L', :'TK3')), 'free>free');
+select test.check('lk_convert_pick', test.lock_probe('crm_lead_statuses', test.pid('crm_lead_statuses', :'S1', '取引開始済み'), format(
+  'select public._crm_lead_convert_impl(%L::uuid, %L::uuid, null, %L, false, null, null)', :'sadm', :'LD4', 'ロック変換')), 'free>locked:55P03');
+drop extension dblink;
 
 \echo CRM PICKLIST SETTINGS CHECKS DONE
