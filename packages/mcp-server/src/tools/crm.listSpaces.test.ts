@@ -176,6 +176,6 @@ describe('crm_list_spaces', () => {
   })
 
   it('crmTools に載っている', () => {
-    expect(crmTools.map((t) => t.name)).toEqual(['crm_describe', 'crm_query', 'crm_list_spaces'])
+    expect(crmTools.map((t) => t.name)).toContain('crm_list_spaces')
   })
 })

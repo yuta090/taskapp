@@ -253,7 +253,14 @@ describe('crm_query: 読み方', () => {
 })
 
 describe('crm ツールの登録', () => {
-  it('crm_describe・crm_query・crm_list_spaces の 3 つだけ（読むだけ）', () => {
-    expect(crmTools.map((t) => t.name)).toEqual(['crm_describe', 'crm_query', 'crm_list_spaces'])
+  it('読む 3 つ（describe・query・list_spaces）と書く 3 つ（upsert・convert_lead・delete）だけ', () => {
+    expect(crmTools.map((t) => t.name)).toEqual([
+      'crm_describe',
+      'crm_query',
+      'crm_list_spaces',
+      'crm_upsert',
+      'crm_convert_lead',
+      'crm_delete',
+    ])
   })
 })

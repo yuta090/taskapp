@@ -1488,6 +1488,75 @@ export declare const allTools: ({
     description: string;
     inputSchema: import("zod").ZodObject<{}, "strip", import("zod").ZodTypeAny, {}, {}>;
     handler: typeof import("./crm.js").crmListSpaces;
+} | {
+    name: string;
+    description: string;
+    inputSchema: import("zod").ZodObject<{
+        spaceId: import("zod").ZodString;
+        object: import("zod").ZodString;
+        record: import("zod").ZodRecord<import("zod").ZodString, import("zod").ZodUnion<[import("zod").ZodString, import("zod").ZodNumber, import("zod").ZodBoolean, import("zod").ZodNull]>>;
+    }, "strip", import("zod").ZodTypeAny, {
+        object: string;
+        spaceId: string;
+        record: Record<string, string | number | boolean | null>;
+    }, {
+        object: string;
+        spaceId: string;
+        record: Record<string, string | number | boolean | null>;
+    }>;
+    handler: typeof import("./crm.js").crmUpsert;
+} | {
+    name: string;
+    description: string;
+    inputSchema: import("zod").ZodObject<{
+        spaceId: import("zod").ZodString;
+        leadId: import("zod").ZodString;
+        accountId: import("zod").ZodOptional<import("zod").ZodString>;
+        accountName: import("zod").ZodOptional<import("zod").ZodString>;
+        createOpportunity: import("zod").ZodOptional<import("zod").ZodBoolean>;
+        opportunityName: import("zod").ZodOptional<import("zod").ZodString>;
+        ownerId: import("zod").ZodOptional<import("zod").ZodString>;
+    }, "strip", import("zod").ZodTypeAny, {
+        spaceId: string;
+        leadId: string;
+        accountId?: string | undefined;
+        accountName?: string | undefined;
+        createOpportunity?: boolean | undefined;
+        opportunityName?: string | undefined;
+        ownerId?: string | undefined;
+    }, {
+        spaceId: string;
+        leadId: string;
+        accountId?: string | undefined;
+        accountName?: string | undefined;
+        createOpportunity?: boolean | undefined;
+        opportunityName?: string | undefined;
+        ownerId?: string | undefined;
+    }>;
+    handler: typeof import("./crm.js").crmConvertLead;
+} | {
+    name: string;
+    description: string;
+    inputSchema: import("zod").ZodObject<{
+        spaceId: import("zod").ZodString;
+        object: import("zod").ZodString;
+        id: import("zod").ZodString;
+        dryRun: import("zod").ZodDefault<import("zod").ZodBoolean>;
+        confirmToken: import("zod").ZodOptional<import("zod").ZodString>;
+    }, "strip", import("zod").ZodTypeAny, {
+        object: string;
+        spaceId: string;
+        dryRun: boolean;
+        id: string;
+        confirmToken?: string | undefined;
+    }, {
+        object: string;
+        spaceId: string;
+        id: string;
+        dryRun?: boolean | undefined;
+        confirmToken?: string | undefined;
+    }>;
+    handler: typeof import("./crm.js").crmDelete;
 })[];
 /** MCP の tools/list が返す1件分の形 */
 export interface ToolListEntry {

@@ -94,6 +94,9 @@ function getZodType(schema) {
             return 'boolean';
         case 'ZodArray':
             return 'array';
+        case 'ZodRecord':
+        case 'ZodObject':
+            return 'object';
         case 'ZodEnum':
             return 'string';
         case 'ZodOptional':

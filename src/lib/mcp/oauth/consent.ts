@@ -138,9 +138,9 @@ export function requestOrigin(headers: { get(name: string): string | null }, fal
   return `${proto}://${host}`
 }
 
-/** 引換券を替えるときに返す scope。営業データは `agentpm.crm agentpm.read` の形（PR10 は read 固定） */
+/** 引換券を替えるときに返す scope。営業データは `agentpm.crm agentpm.read`（見るだけ）か、書くとき `agentpm.write` を足した形 */
 export function scopeForGrant(kind: ResourceKind, allowedActions: readonly string[]): string {
-  if (kind === 'crm') return `${CRM_SCOPE} agentpm.read`
+  if (kind === 'crm') return allowedActions.includes('write') ? `${CRM_SCOPE} agentpm.read agentpm.write` : `${CRM_SCOPE} agentpm.read`
   return allowedActions.map((a) => `agentpm.${a}`).join(' ')
 }
 

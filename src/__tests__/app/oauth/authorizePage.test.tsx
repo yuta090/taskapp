@@ -95,10 +95,15 @@ describe('同意画面 — 営業データ', () => {
     expect(html).toContain('name="scope"')
   })
 
-  it('見るだけ固定。書く範囲の選択肢は出さない', async () => {
+  it('「見るだけ（既定）」と「見る＋書く」の選択肢を出し、削除はできないと添える', async () => {
     spaces = [{ orgId: 'org-1', spaceId: S1, spaceName: '案件A' }]
     const html = await render(CRM)
-    expect(html).not.toContain('name="level"')
+    expect(html).toContain('name="level"')
+    const readRadio = html.match(/<input[^>]*name="level"[^>]*value="read"[^>]*>/)?.[0] ?? ''
+    expect(readRadio).toContain('checked')
+    expect(html).toContain('value="write"')
+    expect(html).toContain('見る＋書く')
+    expect(html).toContain('削除はできません')
   })
 
   it('読める space が 0 件なら「権限がありません」。許可ボタンは出さず、許可しないだけ出す', async () => {

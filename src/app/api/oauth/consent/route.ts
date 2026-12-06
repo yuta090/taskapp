@@ -93,20 +93,22 @@ export async function POST(request: NextRequest) {
     )
   }
 
-  // 営業データ: PR10 は見るだけ固定。space は 1 件以上で、1 件ずつ本人の今の権限と組織の一致を確かめる
+  // 営業データ: 「見るだけ」か「見る＋書く」。space は 1 件以上で、1 件ずつ本人の今の権限と組織の一致を確かめる。
+  // 「見る＋書く」は、選んだ space すべてで本人が今書ける（app_can_write_crm）ことを求める。実際に書けるかは呼ぶたびに DB が決める
   if (resourceKind === 'crm') {
-    if (level !== 'read') {
-      return NextResponse.json({ error: '営業データの接続は、見るだけで許可します' }, { status: 400 })
-    }
     if (spaceIds.length === 0) {
       return NextResponse.json({ error: '営業データを見せるプロジェクトを 1 つ以上選んでください' }, { status: 400 })
     }
     if (spaceIds.length > MAX_CRM_CONSENT_SPACES || !spaceIds.every(isUuid)) {
       return NextResponse.json({ error: '選んだプロジェクトの指定が正しくありません' }, { status: 400 })
     }
-    if (!(await verifyCrmSpaces(supabase, orgId, spaceIds, 'read'))) {
+    if (!(await verifyCrmSpaces(supabase, orgId, spaceIds, level))) {
       return NextResponse.json(
-        { error: '選んだプロジェクトの営業データを見る権限がありません（1 つでも外れると接続できません）' },
+        {
+          error: level === 'write'
+            ? '選んだプロジェクトの営業データを書く権限がありません（1 つでも外れると接続できません。見るだけなら許可できます）'
+            : '選んだプロジェクトの営業データを見る権限がありません（1 つでも外れると接続できません）',
+        },
         { status: 403 },
       )
     }

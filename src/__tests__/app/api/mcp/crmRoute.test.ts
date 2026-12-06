@@ -7,7 +7,8 @@ import { NextRequest } from 'next/server'
  * ⚠ 守るのは:
  *   - 通るのは、営業データ用に同意した OAuth の鍵だけ（印が真・出どころが oauth）。
  *     タスク用の OAuth の鍵・画面で発行した鍵・古い DB（印の列なし）は 401
- *   - 出す道具は crm_describe・crm_query・crm_list_spaces だけ。タスクの道具は、実装があっても実行しない
+ *   - 出す道具は crm_describe・crm_query・crm_list_spaces（read）と crm_upsert・crm_convert_lead（write）だけ。
+ *     crm_delete とタスクの道具は、実装があっても実行しない
  *   - 401 には営業データ用の resource_metadata と scope を付ける
  */
 
@@ -16,7 +17,8 @@ const dispatched: { tool: string; keyId: string }[] = []
 type KeyShape = { keyId: string; crmEnabled?: boolean; issuedVia?: string; allowedActions: string[] }
 const KEYS: Record<string, KeyShape> = {
   'crm-oauth-key-0123456789': { keyId: 'k-crm', crmEnabled: true, issuedVia: 'oauth', allowedActions: ['read'] },
-  'crm-noread-key-0123456789': { keyId: 'k-noread', crmEnabled: true, issuedVia: 'oauth', allowedActions: ['write'] },
+  'crm-write-key-0123456789': { keyId: 'k-write', crmEnabled: true, issuedVia: 'oauth', allowedActions: ['read', 'write'] },
+  'crm-noread-key-0123456789': { keyId: 'k-noread', crmEnabled: true, issuedVia: 'oauth', allowedActions: [] },
   'tasks-oauth-key-0123456789': { keyId: 'k-tasks', crmEnabled: false, issuedVia: 'oauth', allowedActions: ['read', 'write'] },
   'ui-dual-key-0123456789': { keyId: 'k-ui', crmEnabled: true, issuedVia: 'ui', allowedActions: ['read'] },
   'old-db-key-0123456789': { keyId: 'k-old', allowedActions: ['read'] },
@@ -131,11 +133,36 @@ describe('/api/mcp/crm — 認証', () => {
 })
 
 describe('/api/mcp/crm — 道具の絞り込み', () => {
-  it('tools/list は crm_describe・crm_query・crm_list_spaces だけを返す', async () => {
+  it('見るだけの接続の tools/list は、読む 3 つだけを返す（書く道具は出さない）', async () => {
     const res = await POST(rpc(LIST, CRM_KEY))
     const body = await readRpc(res)
     const names = ((body.result as { tools: { name: string }[] }).tools).map((t) => t.name).sort()
     expect(names).toEqual(['crm_describe', 'crm_list_spaces', 'crm_query'])
+  })
+
+  it('書く接続の tools/list は、読む 3 つ＋書く 2 つ。crm_delete は出さない', async () => {
+    const res = await POST(rpc(LIST, 'crm-write-key-0123456789'))
+    const body = await readRpc(res)
+    const names = ((body.result as { tools: { name: string }[] }).tools).map((t) => t.name).sort()
+    expect(names).toEqual(['crm_convert_lead', 'crm_describe', 'crm_list_spaces', 'crm_query', 'crm_upsert'])
+    expect(names).not.toContain('crm_delete')
+  })
+
+  it('書く接続は crm_upsert・crm_convert_lead を実行できる', async () => {
+    await POST(rpc(call('crm_upsert'), 'crm-write-key-0123456789'))
+    await POST(rpc(call('crm_convert_lead'), 'crm-write-key-0123456789'))
+    expect(dispatched).toEqual([
+      { tool: 'crm_upsert', keyId: 'k-write' },
+      { tool: 'crm_convert_lead', keyId: 'k-write' },
+    ])
+  })
+
+  it('見るだけの接続は crm_upsert・crm_convert_lead を実行できない', async () => {
+    for (const name of ['crm_upsert', 'crm_convert_lead']) {
+      const body = await readRpc(await POST(rpc(call(name), CRM_KEY)))
+      expect((body.result as { isError?: boolean }).isError).toBe(true)
+    }
+    expect(dispatched).toEqual([])
   })
 
   it('許可リストの道具は実行される', async () => {
@@ -150,14 +177,14 @@ describe('/api/mcp/crm — 道具の絞り込み', () => {
     expect((body.result as { isError?: boolean }).isError).toBe(true)
   })
 
-  it('書く道具・消す道具も実行しない', async () => {
+  it('消す道具・タスクの書く道具は、書く接続でも実行しない', async () => {
     for (const name of ['task_create', 'task_delete', 'crm_write', 'crm_delete']) {
-      await POST(rpc(call(name), CRM_KEY))
+      await POST(rpc(call(name), 'crm-write-key-0123456789'))
     }
     expect(dispatched).toEqual([])
   })
 
-  it('read を持たない接続には、何も出さず何も実行しない', async () => {
+  it('read も write も持たない接続には、何も出さず何も実行しない', async () => {
     const list = await readRpc(await POST(rpc(LIST, 'crm-noread-key-0123456789')))
     expect((list.result as { tools: unknown[] }).tools).toEqual([])
     await POST(rpc(call('crm_query'), 'crm-noread-key-0123456789'))

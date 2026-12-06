@@ -15,7 +15,8 @@ interface Props {
 
 /**
  * 営業データの同意画面の入力欄と送信ボタン（組織の選択・space のチェックボックス）。
- * 選んだ組織の space だけを並べる。チェックは既定オフで、1 つも選ばないうちは「許可する」を押せない。
+ * 選んだ組織の space だけを並べる。できることの範囲は「見るだけ」（既定）か「見る＋書く」。
+ * 「見る＋書く」でも、削除はできない（消す道具は外のチャットに出さない）。チェックは既定オフで、1 つも選ばないうちは「許可する」を押せない。
  * 押せなくするのは親切のためで、同意の受け口が 1 件ずつ確かめ直すのが本体。
  */
 export function CrmConsentFields({ orgs }: Props) {
@@ -63,8 +64,28 @@ export function CrmConsentFields({ orgs }: Props) {
       </div>
 
       <fieldset>
+        <legend className="block text-sm font-medium text-gray-900">できることの範囲</legend>
+        <label className="mt-1.5 flex items-start gap-2 text-sm text-gray-700">
+          <input type="radio" name="level" value="read" defaultChecked className="mt-1" />
+          <span>
+            見るだけ
+            <span className="block text-xs text-gray-500">取引先・責任者・商談・リード・ToDo を読む</span>
+          </span>
+        </label>
+        <label className="mt-2 flex items-start gap-2 text-sm text-gray-700">
+          <input type="radio" name="level" value="write" className="mt-1" />
+          <span>
+            見る＋書く
+            <span className="block text-xs text-gray-500">
+              上に加えて、1 件ずつの作成・更新と、リードの取引開始ができる（選んだプロジェクトすべてで、あなたに書く権限が必要です）
+            </span>
+          </span>
+        </label>
+      </fieldset>
+
+      <fieldset>
         <legend className="block text-sm font-medium text-gray-900">見せるプロジェクト</legend>
-        <p className="mt-1 text-xs text-gray-500">チェックしたプロジェクトの営業データだけを、見るだけで渡します。</p>
+        <p className="mt-1 text-xs text-gray-500">チェックしたプロジェクトの営業データだけを渡します。</p>
         {org?.spaces.map((s) => (
           <label key={s.spaceId} className="mt-2 flex items-start gap-2 text-sm text-gray-700">
             <input
@@ -79,7 +100,7 @@ export function CrmConsentFields({ orgs }: Props) {
           </label>
         ))}
         <p className="mt-2 text-xs text-gray-500">
-          書き込み・削除はできません。接続はいつでも解除できます。1つ以上選んでください。
+          どちらを選んでも、削除はできません。接続はいつでも解除できます。1つ以上選んでください。
         </p>
       </fieldset>
 
