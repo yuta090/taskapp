@@ -147,6 +147,61 @@ describe('列の対応', () => {
   })
 })
 
+describe('別のプロジェクトから移す', () => {
+  const MOVE = '別のプロジェクトから移す'
+  const FILE = 'Id,Name,ParentId,Parent.Name,OwnerId,SfId__c\n0015g00000AbCdEAAV,子会社,0015g00000AbCdEAAW,親会社,0015g00000AbCdEAAX,\n'
+
+  it('初めはオフで、Id と uuid の列も自動で対応する', async () => {
+    setup()
+    await choose(csvFile(FILE))
+    expect(screen.getByLabelText(MOVE)).not.toBeChecked()
+    expect(screen.getByLabelText('「Id」の取り込み先')).toHaveValue('field:Id')
+    expect(screen.getByLabelText('「ParentId」の取り込み先')).toHaveValue('field:ParentId')
+  })
+
+  it('オンにすると Id と uuid の参照列を「取り込まない」にする。名前の列・OwnerId・SfId__c は残す', async () => {
+    setup()
+    await choose(csvFile(FILE))
+    fireEvent.click(screen.getByLabelText(MOVE))
+    expect(screen.getByLabelText('「Id」の取り込み先')).toHaveValue('skip')
+    expect(screen.getByLabelText('「ParentId」の取り込み先')).toHaveValue('skip')
+    expect(screen.getByLabelText('「Parent.Name」の取り込み先')).toHaveValue('field:Parent.Name')
+    expect(screen.getByLabelText('「OwnerId」の取り込み先')).toHaveValue('field:OwnerId')
+    expect(screen.getByLabelText('「SfId__c」の取り込み先')).toHaveValue('field:Id')
+  })
+
+  it('オフに戻すと自動の対応に戻る', async () => {
+    setup()
+    await choose(csvFile(FILE))
+    fireEvent.click(screen.getByLabelText(MOVE))
+    fireEvent.click(screen.getByLabelText(MOVE))
+    expect(screen.getByLabelText(MOVE)).not.toBeChecked()
+    expect(screen.getByLabelText('「Id」の取り込み先')).toHaveValue('field:Id')
+    expect(screen.getByLabelText('「ParentId」の取り込み先')).toHaveValue('field:ParentId')
+  })
+
+  it('オンのまま対象を変えても、ファイルを選び直しても、uuid の列は外れたまま', async () => {
+    setup()
+    await choose(csvFile('Id,LastName,AccountId,Account.Name\n0015g00000AbCdEAAV,山田,0015g00000AbCdEAAW,株式会社A\n'))
+    fireEvent.click(screen.getByLabelText(MOVE))
+    fireEvent.click(screen.getByRole('button', { name: '責任者' }))
+    expect(screen.getByLabelText('「LastName」の取り込み先')).toHaveValue('field:LastName')
+    expect(screen.getByLabelText('「AccountId」の取り込み先')).toHaveValue('skip')
+    await choose(csvFile('Id,LastName,AccountId\n0015g00000AbCdEAAV,田中,0015g00000AbCdEAAW\n', 'again.csv'))
+    expect(screen.getByLabelText('「Id」の取り込み先')).toHaveValue('skip')
+    expect(screen.getByLabelText('「AccountId」の取り込み先')).toHaveValue('skip')
+  })
+
+  it('オンのとき、Id と uuid を送らず、名前の列で結んで予行に出す', async () => {
+    setup()
+    await choose(csvFile('Id,Name,ParentId,Parent.Name\n0015g00000AbCdEAAV,子会社,0015g00000AbCdEAAW,親会社\n'))
+    fireEvent.click(screen.getByLabelText(MOVE))
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    await waitFor(() => expect(mockRun).toHaveBeenCalled())
+    expect(mockRun.mock.calls[0][0].rows).toEqual([{ name: '子会社', parent_ref: '親会社' }])
+  })
+})
+
 describe('照合の方法', () => {
   it('Id 列が無ければ、種類ごとの既定（取引先は名前）', async () => {
     setup()

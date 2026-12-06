@@ -20,6 +20,7 @@ import {
   CUSTOM_TARGET,
   fieldTarget,
   SKIP_TARGET,
+  skipUuidColumns,
   type ImportRow,
   type MappingTarget,
 } from '@/lib/crm/sf/fromSf'
@@ -106,6 +107,8 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
   const [file, setFile] = useState<LoadedFile | null>(null)
   const [fileError, setFileError] = useState<string | null>(null)
   const [targets, setTargets] = useState<MappingTarget[]>([])
+  // 別のプロジェクトから移す: Id と uuid の参照列を取り込まない（uuid は元の space の行を指すため）
+  const [moveMode, setMoveMode] = useState(false)
   const [matchOverride, setMatchOverride] = useState<MatchMode | null>(null)
   const [result, setResult] = useState<ImportResult | null>(null)
   const [done, setDone] = useState<ImportResult | null>(null)
@@ -120,6 +123,14 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
     setFailure(null)
   }, [])
 
+  const mapHeaders = useCallback(
+    (target: SfObjectName, headers: readonly string[], move: boolean) => {
+      const auto = autoMapHeaders(target, headers)
+      return move ? skipUuidColumns(headers, auto) : auto
+    },
+    []
+  )
+
   const changeObject = useCallback(
     (next: SfObjectName) => {
       setSobject(next)
@@ -127,11 +138,21 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
       setMatchOverride(null)
       clearOutcome()
       setFile((current) => {
-        if (current) setTargets(autoMapHeaders(next, current.headers))
+        if (current) setTargets(mapHeaders(next, current.headers, moveMode))
         return current
       })
     },
-    [clearOutcome]
+    [clearOutcome, mapHeaders, moveMode]
+  )
+
+  const changeMoveMode = useCallback(
+    (next: boolean) => {
+      setMoveMode(next)
+      clearOutcome()
+      // オンは、いまの対応から外す（選び直した列は残す）。オフは自動の対応に戻す
+      setTargets((current) => (next && file ? skipUuidColumns(file.headers, current) : file ? mapHeaders(sobject, file.headers, false) : current))
+    },
+    [clearOutcome, file, mapHeaders, sobject]
   )
 
   const loadFile = useCallback(
@@ -152,14 +173,14 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
         }
         setFileError(null)
         setFile({ name: picked.name, encoding, headers, rows, truncated })
-        setTargets(autoMapHeaders(sobject, headers))
+        setTargets(mapHeaders(sobject, headers, moveMode))
       } catch (err) {
         if (seq !== readSeq.current) return
         setFile(null)
         setFileError(errorText(err, 'ファイルを読めませんでした'))
       }
     },
-    [clearOutcome, sobject]
+    [clearOutcome, mapHeaders, moveMode, sobject]
   )
 
   const changeTarget = useCallback(
@@ -349,6 +370,20 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
             <section aria-label="列の対応" className="space-y-2">
               <h3 className={SECTION_TITLE}>3. 列の対応</h3>
               <p className="text-xs text-gray-500">見出しから自動で選びました。違う列は選び直してください。</p>
+              <label className="flex items-center gap-1.5 text-xs text-gray-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={moveMode}
+                  onChange={(e) => changeMoveMode(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-gray-300 accent-indigo-600"
+                />
+                別のプロジェクトから移す
+              </label>
+              {moveMode && (
+                <p className="text-xs text-gray-500">
+                  Id と、取引先・責任者などを指す uuid の列は取り込みません。名前の列（Parent.Name など）で結び、行は新規に作ります。
+                </p>
+              )}
               <div data-testid="crm-import-mapping" className="overflow-x-auto border border-gray-100 rounded-md">
                 <table className="w-full text-xs">
                   <thead>
