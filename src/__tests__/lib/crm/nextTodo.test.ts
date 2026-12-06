@@ -7,6 +7,7 @@ function row(over: Partial<NextTodoRow> & { id: string }): NextTodoRow {
     is_closed: false,
     what_opportunity_id: null,
     what_account_id: null,
+    account_id: null,
     who_contact_id: null,
     who_lead_id: null,
     ...over,
@@ -15,7 +16,7 @@ function row(over: Partial<NextTodoRow> & { id: string }): NextTodoRow {
 
 describe('nextTodoSuggestion（完了したあとの「次の ToDo を作る」）', () => {
   it('同じ商談に未完了の ToDo が他に無ければ、商談と相手を引き継ぐ', () => {
-    const done = row({ id: 'a', is_closed: true, what_opportunity_id: 'o1', what_account_id: 'ac1', who_contact_id: 'c1' })
+    const done = row({ id: 'a', is_closed: true, what_opportunity_id: 'o1', what_account_id: 'ac1', account_id: 'ac1', who_contact_id: 'c1' })
     expect(nextTodoSuggestion(done, [done])).toEqual({
       what_opportunity_id: 'o1',
       what_account_id: 'ac1',
@@ -35,10 +36,23 @@ describe('nextTodoSuggestion（完了したあとの「次の ToDo を作る」�
   })
 
   it('同じ取引先・リードに別の未完了の ToDo があれば出さない', () => {
-    const done = row({ id: 'a', is_closed: true, what_account_id: 'ac1' })
-    expect(nextTodoSuggestion(done, [row({ id: 'b', what_account_id: 'ac1' })])).toBeNull()
+    const done = row({ id: 'a', is_closed: true, what_account_id: 'ac1', account_id: 'ac1' })
+    expect(nextTodoSuggestion(done, [row({ id: 'b', what_account_id: 'ac1', account_id: 'ac1' })])).toBeNull()
     const lead = row({ id: 'c', is_closed: true, who_lead_id: 'l1' })
     expect(nextTodoSuggestion(lead, [row({ id: 'd', who_lead_id: 'l1' })])).toBeNull()
+  })
+
+  it('責任者経由で取引先に紐づく未完了の ToDo（account_id だけ付いている）も、同じ取引先として数える', () => {
+    const done = row({ id: 'a', is_closed: true, what_account_id: 'ac1', account_id: 'ac1' })
+    expect(nextTodoSuggestion(done, [row({ id: 'b', who_contact_id: 'c1', account_id: 'ac1' })])).toBeNull()
+    // 完了した側が責任者経由（what_account_id なし）でも同じ
+    const viaContact = row({ id: 'c', is_closed: true, who_contact_id: 'c1', account_id: 'ac1' })
+    expect(nextTodoSuggestion(viaContact, [row({ id: 'd', what_account_id: 'ac1', account_id: 'ac1' })])).toBeNull()
+  })
+
+  it('account_id だけで what_account_id が無い ToDo は、責任者だけを引き継ぐ（取引先は DB が責任者から決める）', () => {
+    const done = row({ id: 'a', is_closed: true, who_contact_id: 'c1', account_id: 'ac1' })
+    expect(nextTodoSuggestion(done, [done])).toEqual({ who_contact_id: 'c1' })
   })
 
   it('別の関連先の未完了・同じ関連先の完了済み・行動は数えない', () => {

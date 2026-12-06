@@ -16,6 +16,8 @@ export interface NextTodoRow {
   is_closed: boolean
   what_opportunity_id: string | null
   what_account_id: string | null
+  /** DB が決めた取引先（取引先・商談・責任者から）。同じ取引先かどうかはこちらで比べる */
+  account_id: string | null
   who_contact_id: string | null
   who_lead_id: string | null
 }
@@ -25,7 +27,8 @@ export type NextTodoRelation = Partial<
   Pick<CrmActivity, 'what_opportunity_id' | 'what_account_id' | 'who_contact_id' | 'who_lead_id'>
 >
 
-const RELATED_KEYS = ['what_opportunity_id', 'what_account_id', 'who_lead_id'] as const
+// 取引先は what_account_id でなく account_id で比べる（責任者経由で取引先に紐づく ToDo も同じ取引先として数えるため）
+const RELATED_KEYS = ['what_opportunity_id', 'account_id', 'who_lead_id'] as const
 const CARRIED_KEYS = ['what_opportunity_id', 'what_account_id', 'who_contact_id', 'who_lead_id'] as const
 
 /**

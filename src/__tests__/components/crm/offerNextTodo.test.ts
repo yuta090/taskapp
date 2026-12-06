@@ -12,6 +12,7 @@ function row(over: Partial<NextTodoRow> & { id: string }): NextTodoRow {
     is_closed: false,
     what_opportunity_id: null,
     what_account_id: null,
+    account_id: null,
     who_contact_id: null,
     who_lead_id: null,
     ...over,
