@@ -2,6 +2,7 @@ import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, act } from '@testing-library/react'
 import { ActivityInspector } from '@/components/crm/ActivityInspector'
+import { resetReminderSaveLockForTests } from '@/lib/crm/reminderSaveLock'
 import { event, todo } from './activityFixtures'
 import type { CustomFieldsSectionData } from '@/components/crm/CustomFieldsSection'
 import type { CrmActivity, CrmTaskStatus } from '@/types/database'
@@ -34,7 +35,10 @@ function setup(over: Partial<React.ComponentProps<typeof ActivityInspector>> = {
   )
 }
 
-beforeEach(() => vi.clearAllMocks())
+beforeEach(() => {
+  vi.clearAllMocks()
+  resetReminderSaveLockForTests()
+})
 
 describe('ActivityInspector', () => {
   it('件名・期日・状況・優先度・担当・説明を出し、関連先（商談・取引先）が押せる', () => {
@@ -310,6 +314,21 @@ describe('ActivityInspector — アラーム', () => {
     fireEvent.click(screen.getByLabelText('アラーム'))
     expect(handlers.onUpdate).toHaveBeenCalledTimes(2)
     expect(handlers.onUpdate).toHaveBeenLastCalledWith({ is_reminder_set: false, reminder_at: null })
+  })
+
+  it('アラームの保存中にパネルを閉じて開き直しても、保存が終わるまでチェックボックスを押せない', async () => {
+    let finish: () => void = () => {}
+    handlers.onUpdate.mockImplementationOnce(() => new Promise<void>((resolve) => (finish = resolve)))
+    const props = { statuses, owners, related, canEdit: true, canDelete: true, ...handlers }
+    const first = render(<ActivityInspector activity={todo({ id: 't1' })} {...props} />)
+    fireEvent.click(screen.getByLabelText('アラーム'))
+    first.unmount()
+    render(<ActivityInspector activity={todo({ id: 't1', is_reminder_set: true, reminder_at: '2026-12-10T09:00:00+09:00' })} {...props} />)
+    expect(screen.getByLabelText('アラーム')).toBeDisabled()
+    fireEvent.click(screen.getByLabelText('アラーム'))
+    expect(handlers.onUpdate).toHaveBeenCalledTimes(1)
+    await act(async () => finish())
+    expect(screen.getByLabelText('アラーム')).not.toBeDisabled()
   })
 
   it('アラームの日時の保存中も、チェックボックスを押しても更新を送らない', async () => {

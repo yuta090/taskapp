@@ -13,6 +13,7 @@ import {
   toJstInputValue,
 } from '@/lib/crm/activityFields'
 import { reminderPatch } from '@/lib/crm/todoReminder'
+import { runReminderSave, useReminderSaving } from '@/lib/crm/reminderSaveLock'
 import type { CrmActivity, CrmActivityUpdate, CrmTaskStatus } from '@/types/database'
 
 export interface ActivityOwnerOption {
@@ -135,8 +136,8 @@ export function ActivityInspector({
   const [timeError, setTimeError] = useState<string | null>(null)
   // アラームの保存（オン・オフ・日時）の最中の ToDo。終わる前に次の保存を送ると、遅れて届く先の保存が後から上書きするため、
   // その ToDo のチェックボックスと日時は終わるまで操作できない
-  const [reminderSavingIds, setReminderSavingIds] = useState<ReadonlySet<string>>(new Set())
-  const reminderSaving = reminderSavingIds.has(activity.id)
+  // 保存中の印はパネルの外に持つ（閉じて開き直しても、保存が終わるまで操作させない）
+  const reminderSaving = useReminderSaving(activity.id)
   const isEvent = activity.sobject === 'Event'
   const kindLabel = isEvent ? '行動' : 'ToDo'
   const orderedStatuses = sortedStatuses(statuses)
@@ -145,18 +146,7 @@ export function ActivityInspector({
   const ownerName = activity.owner_id == null ? '' : (owners.find((o) => o.id === activity.owner_id)?.name ?? '（確認できない人）')
 
   const saveReminder = (patch: CrmActivityUpdate) => {
-    if (reminderSaving) return
-    const id = activity.id
-    setReminderSavingIds((ids) => new Set(ids).add(id))
-    Promise.resolve(onUpdate(patch))
-      .catch(() => {})
-      .finally(() =>
-        setReminderSavingIds((ids) => {
-          const next = new Set(ids)
-          next.delete(id)
-          return next
-        })
-      )
+    runReminderSave(activity.id, () => onUpdate(patch))
   }
 
   // 開始を動かしたら、終了も同じ幅だけずらす（終了が開始より前にならない）
