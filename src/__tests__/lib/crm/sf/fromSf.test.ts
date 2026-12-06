@@ -17,8 +17,11 @@ import {
   normalizeNumber,
   skipUuidColumns,
   unescapeCsvInjection,
+  MOVE_NO_DEFINITION_MESSAGE,
+  type CustomDefs,
   type MappingTarget,
 } from '@/lib/crm/sf/fromSf'
+import { plainNumberText } from '@/lib/crm/sf/numberText'
 import { SF_OBJECT_NAMES, SF_SCHEMAS } from '@/lib/crm/sf/schema'
 
 const UUID = '0b7a2c1e-5d34-4a52-9f0e-3c6a1d8e4b21'
@@ -81,22 +84,41 @@ describe('normalizeDatetime', () => {
 describe('losesNumberPrecision', () => {
   it.each([
     ['9007199254740993', true],
-    ['9007199254740992', true],
+    ['9007199254740992', false],
     ['9007199254740991', false],
     ['-9007199254740993', true],
     ['12345678901234567890', true],
+    ['1000000000000000000000', false],
     ['1,000,000', false],
     ['１２３', false],
     ['0.1', false],
     ['123456789012.345', false],
-    ['1234567890.123456', true],
-    ['0.1234567890123456', true],
+    // 16・17 桁でも、JavaScript が最短の表記で戻せる数（画面で保存できる数）は落ちない
+    ['1234567890.123456', false],
+    ['0.1234567890123456', false],
+    ['0.3333333333333333', false],
+    ['0.6666666666666666', false],
+    ['0.30000000000000004', false],
     ['0.123456789012345', false],
+    // 戻せない桁（Number にすると別の数になる）は落ちる
+    ['0.33333333333333333', true],
+    ['0.12345678901234567', true],
+    ['3.14159265358979323846', true],
     ['1.50000000000000000000', false],
+    ['+5', false],
+    ['-0', false],
+    ['.5', false],
     ['abc', false],
     ['', false],
   ])('%s → %s', (value, expected) => {
     expect(losesNumberPrecision(value)).toBe(expected)
+  })
+
+  it('書き出した数（指数表記なし）は、どれも取り込みで落ちない', () => {
+    for (const n of [0.3333333333333333, 1 / 3, 2 / 3, 0.1 + 0.2, 1e-7, 1.5e-9, 1e21, -1.2345e25, 123456.789, Number.MAX_SAFE_INTEGER, 5e-324]) {
+      expect(losesNumberPrecision(plainNumberText(n)), String(n)).toBe(false)
+      expect(normalizeNumber(plainNumberText(n))).toBe(n)
+    }
   })
 })
 
@@ -401,8 +423,10 @@ describe('convertRowChecked: 送る前に変えられないセルを行のエラ
     const r = check(['Num__c'], ['9007199254740993'])
     expect(r.errors).toHaveLength(1)
     expect(r.errors[0]).toMatchObject({ header: 'Num__c' })
-    expect(r.errors[0].message).toContain('15')
-    expect(check(['Num__c'], ['1234567890.123456']).errors).toHaveLength(1)
+    expect(r.errors[0].message).toContain('桁数が多く')
+    expect(check(['Num__c'], ['0.33333333333333333']).errors).toHaveLength(1)
+    // 画面で保存できる 16 桁の数は、書き出して取り込める
+    expect(check(['Num__c'], ['0.3333333333333333']).row).toEqual({ custom_fields: { Num__c: 0.3333333333333333 } })
   })
   it('桁が落ちない値は、そのまま数にする', () => {
     expect(check(['Num__c'], ['9007199254740991'])).toEqual({ row: { custom_fields: { Num__c: 9007199254740991 } }, errors: [] })
@@ -413,6 +437,55 @@ describe('convertRowChecked: 送る前に変えられないセルを行のエラ
     const r = convertRowChecked('Account', ['Nodef__c', 'AnnualRevenue'], ['abc', 'abc'], autoMapHeaders('Account', ['Nodef__c', 'AnnualRevenue']), defs)
     expect(r.errors).toEqual([])
     expect(r.row).toMatchObject({ custom_fields: { Nodef__c: 'abc' }, annual_revenue: 'abc' })
+  })
+})
+
+describe('convertRowChecked: 別のプロジェクトから移す（move）', () => {
+  const OPP = '1b7a2c1e-5d34-4a52-9f0e-3c6a1d8e4b21'
+  const CON = '3b7a2c1e-5d34-4a52-9f0e-3c6a1d8e4b21'
+  const move = (headers: string[], cells: string[], defs: CustomDefs = []) => {
+    const targets = skipUuidColumns(headers, autoMapHeaders('Task', headers))
+    return convertRowChecked('Task', headers, cells, targets, defs, { move: true })
+  }
+
+  it('元の WhoId があるのに Who.Email が空なら、相手が外れるので行のエラー', () => {
+    const r = move(['Subject', 'WhoId', 'Who.Type', 'Who.Email'], ['電話', CON, 'Contact', ''])
+    expect(r.errors).toEqual([{ header: 'WhoId', message: expect.stringContaining('Who.Email') }])
+  })
+
+  it('元の WhatId があるのに Account.Name・Opportunity.Name が両方空なら、行のエラー', () => {
+    const r = move(['Subject', 'WhatId', 'What.Type', 'Account.Name', 'Opportunity.Name'], ['提案', OPP, 'Opportunity', '', ''])
+    expect(r.errors).toEqual([{ header: 'WhatId', message: expect.stringContaining('Opportunity.Name') }])
+  })
+
+  it('引き直す列に値があれば、エラーにしない', () => {
+    const r = move(
+      ['Subject', 'WhatId', 'What.Type', 'Opportunity.Name', 'WhoId', 'Who.Type', 'Who.Email'],
+      ['提案', OPP, 'Opportunity', '商談A', CON, 'Lead', 'lead@example.com']
+    )
+    expect(r.errors).toEqual([])
+    expect(r.row).toEqual({ subject: '提案', what_opportunity_ref: '商談A', who_lead_ref: 'lead@example.com' })
+  })
+
+  it('元の WhatId / WhoId がもともと空の行は、エラーにしない', () => {
+    expect(move(['Subject', 'WhatId', 'WhoId', 'Who.Email'], ['メモ', '', '', '']).errors).toEqual([])
+  })
+
+  it('move でなければ（同じ space の取り込み）、これまでどおりエラーにしない', () => {
+    const headers = ['Subject', 'WhoId', 'Who.Email']
+    const r = convertRowChecked('Task', headers, ['電話', CON, ''], autoMapHeaders('Task', headers), [])
+    expect(r.errors).toEqual([])
+  })
+
+  it('移す先に定義の無い __c 列に値がある行は、行のエラー（値が空なら出さない）', () => {
+    const headers = ['Name', 'Rank__c', 'Memo__c']
+    const targets = autoMapHeaders('Account', headers)
+    const defs: CustomDefs = [{ api_name: 'Rank__c', label: 'R', data_type: 'text', picklist_values: [], sort_order: 1 }]
+    const r = convertRowChecked('Account', headers, ['A社', 'S', 'メモ'], targets, defs, { move: true })
+    expect(r.errors).toEqual([{ header: 'Memo__c', message: MOVE_NO_DEFINITION_MESSAGE }])
+    expect(convertRowChecked('Account', headers, ['A社', 'S', ''], targets, defs, { move: true }).errors).toEqual([])
+    // 同じ space の取り込みは変えない
+    expect(convertRowChecked('Account', headers, ['A社', 'S', 'メモ'], targets, defs).errors).toEqual([])
   })
 })
 

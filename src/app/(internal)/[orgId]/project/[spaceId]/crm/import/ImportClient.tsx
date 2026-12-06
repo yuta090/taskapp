@@ -213,7 +213,7 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
     if (!file) return { rows, rowNumbers, cellErrors }
     const defs = defsOf(sobject)
     file.rows.forEach((cells, index) => {
-      const { row, errors } = convertRowChecked(sobject, file.headers, cells, targets, defs)
+      const { row, errors } = convertRowChecked(sobject, file.headers, cells, targets, defs, { move: moveMode })
       for (const e of errors) cellErrors.push({ row: index + 1, ...e })
       // 「Id で照合」以外では Id を送らない（sf_id があると、DB は名前・メールでの照合に進まない）
       if (mode !== 'id') {
@@ -225,7 +225,7 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
       rowNumbers.push(index + 1)
     })
     return { rows, rowNumbers, cellErrors }
-  }, [file, sobject, targets, mode, defsOf])
+  }, [file, sobject, targets, mode, defsOf, moveMode])
 
   const tooMany = !!file?.truncated || prepared.rows.length > IMPORT_MAX_ROWS
   const canRun =
@@ -381,7 +381,7 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
               </label>
               {moveMode && (
                 <p className="text-xs text-gray-500">
-                  Id と、取引先・責任者などを指す uuid の列は取り込みません。名前・メールの列（Parent.Name・Who.Email など）で結びます。移す先に同じ SfId__c の行があれば、その行を更新し、無ければ新しく作ります。
+                  Id と、取引先・責任者などを指す uuid の列は取り込みません。名前・メールの列（Parent.Name・Who.Email など）で結びます。移す先に同じ SfId__c の行があれば、その行を更新し、無ければ新しく作ります。SfId__c が空の行（TaskApp で作った行）は、取り込むたびに新しく作られます。移す取り込みは 1 回だけにし、やり直すときは移行先の行を消してからにしてください。
                 </p>
               )}
               <div data-testid="crm-import-mapping" className="overflow-x-auto border border-gray-100 rounded-md">
@@ -465,7 +465,7 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
               {prepared.cellErrors.length > 0 && (
                 <div className="space-y-1">
                   <p className="text-xs text-gray-600">
-                    カスタム項目の型に合わないセルがあります。ファイルを直して選び直すか、その列を「取り込まない」にしてください。
+                    取り込めないセルがあります（カスタム項目の型・移す先の定義・関連先や相手を結ぶ列の空欄など）。ファイルを直して選び直すか、その列を「取り込まない」にしてください。
                   </p>
                   <ul data-testid="crm-import-row-errors" className="max-h-64 overflow-y-auto divide-y divide-gray-100 border border-gray-100 rounded-md">
                     {prepared.cellErrors.slice(0, ERROR_LIST_LIMIT).map((e, i) => (

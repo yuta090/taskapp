@@ -17,6 +17,7 @@
  */
 import { validateCustomFieldValue, type CustomFieldDefShape } from '@/lib/crm/customFields'
 import { unescapeCsvInjection } from '@/lib/crm/sf/csvInjection'
+import { plainNumberText } from '@/lib/crm/sf/numberText'
 import { findFieldByLabel, findFieldBySfName, findReadOnlyByName, type SfField, type SfObjectName } from '@/lib/crm/sf/schema'
 
 /** 列ごとの取り込み先 */
@@ -122,20 +123,28 @@ export function normalizeNumber(value: string): number | string {
   return /^[+-]?(\d+(\.\d+)?|\.\d+)$/.test(cleaned) ? Number(cleaned) : value
 }
 
+/** 十進の数の文字を、符号・先頭の 0・小数の末尾の 0 をそろえた形にする（0 は符号なし） */
+function canonicalDecimal(sign: string, int: string, frac: string): string {
+  const i = int.replace(/^0+/, '') || '0'
+  const f = frac.replace(/0+$/, '')
+  const body = f === '' ? i : `${i}.${f}`
+  return body === '0' ? '0' : `${sign === '-' ? '-' : ''}${body}`
+}
+
 /**
  * 数にすると桁が落ちるセルか（落ちるなら、取り込まずに行のエラーにする）。
- * 整数は Number.isSafeInteger で確かめる（安全でなくても、末尾の 0 を除いた有効桁が 15 桁までなら落ちない）。
- * 小数は有効桁（先頭の 0 と、小数の末尾の 0 を除いた桁）が 15 桁までなら落ちない。
+ * 文字を数にして、書き出しと同じ書き方（plainNumberText）で文字に戻し、十進の表記が元と同じかで決める。
+ * 画面で保存できる数（0.3333333333333333 など。JavaScript が戻せる最短の表記）は、書き出して取り込んでも落ちない。
  */
 export function losesNumberPrecision(value: string): boolean {
   const cleaned = fold(value).replace(/[,¥円%\s]/g, '')
-  const m = /^[+-]?(\d*)(?:\.(\d+))?$/.exec(cleaned)
-  if (!m || (m[1] === '' && m[2] === undefined)) return false
-  const frac = (m[2] ?? '').replace(/0+$/, '')
-  // 整数: 安全な整数ならそのまま。そうでなくても、末尾の 0 を除いた有効桁が 15 桁までなら書き出しの表記（1e21 → 1000000000000000000000）が戻る
-  if (frac === '') return !Number.isSafeInteger(Number(cleaned)) && m[1].replace(/^0+/, '').replace(/0+$/, '').length > 15
-  const significant = `${m[1]}${frac}`.replace(/^0+/, '')
-  return significant.length > 15
+  const m = /^([+-]?)(\d*)(?:\.(\d+))?$/.exec(cleaned)
+  if (!m || (m[2] === '' && m[3] === undefined)) return false
+  const number = Number(cleaned)
+  if (!Number.isFinite(number)) return true
+  const back = /^(-?)(\d+)(?:\.(\d+))?$/.exec(plainNumberText(number))
+  if (!back) return true
+  return canonicalDecimal(m[1], m[2], m[3] ?? '') !== canonicalDecimal(back[1], back[2], back[3] ?? '')
 }
 
 const TRUE_WORDS = new Set(['true', '1', 'はい', '○', '〇', 'yes', 'y'])
@@ -172,7 +181,7 @@ function convertCustomCell(def: CustomFieldDefShape, raw: string): { value: unkn
     case 'currency':
     case 'percent':
       if (losesNumberPrecision(raw)) {
-        return { value: raw, error: '桁数が多く、数にすると値が変わります（有効桁は 15 桁までです）' }
+        return { value: raw, error: '桁数が多く、数にすると値が変わります（有効桁はおよそ 15〜17 桁までです）' }
       }
       value = normalizeNumber(raw)
       break
@@ -239,13 +248,35 @@ export function convertRow(
   return convertRowChecked(sobject, headers, cells, targets, defs).row
 }
 
+export interface ConvertOptions {
+  /**
+   * 別のプロジェクトから移す取り込み。次の 2 つを、送る前の行のエラーにする（黙って落とさない）
+   * - ToDo の元の WhatId / WhoId があるのに、引き直す列（Account.Name・Opportunity.Name・Who.Email）が全部空で、関連先・相手が外れる行
+   * - 移す先に定義の無い `__c` の列に値がある行（定義が無いと、型が変わって保存される）
+   */
+  move?: boolean
+}
+
+export const MOVE_NO_DEFINITION_MESSAGE = 'この項目は移行先に定義がありません。先に設定で作ってください'
+
+/** 元の WhatId / WhoId（移すときは取り込まない列）の値。見出しの綴りの大文字小文字は問わない */
+function sourceRefValue(headers: readonly string[], cells: readonly string[], name: 'whatid' | 'whoid'): string {
+  for (let i = 0; i < headers.length; i += 1) {
+    if (cleanHeader(headers[i]).toLowerCase() !== name) continue
+    const raw = unescapeCsvInjection((cells[i] ?? '').trim())
+    if (raw !== '') return raw
+  }
+  return ''
+}
+
 /** convertRow に加えて、定義の型に変えられなかったセルを返す（送る前に画面に出す） */
 export function convertRowChecked(
   sobject: SfObjectName,
   headers: readonly string[],
   cells: readonly string[],
   targets: readonly MappingTarget[],
-  defs?: CustomDefs
+  defs?: CustomDefs,
+  options: ConvertOptions = {}
 ): { row: ImportRow; errors: CellError[] } {
   const errors: CellError[] = []
   const index = defs && defs.length > 0 ? defIndex(defs) : null
@@ -278,6 +309,7 @@ export function convertRowChecked(
       if (key === '') continue
       const def = index?.get(key.toLowerCase())
       if (!def) {
+        if (options.move) errors.push({ header: key, message: MOVE_NO_DEFINITION_MESSAGE })
         setOnce(custom, key, raw)
         continue
       }
@@ -311,6 +343,15 @@ export function convertRowChecked(
       setOnce(out, 'who_lead_ref', raw)
     } else {
       setOnce(out, field.column, normalizeByType(field, raw))
+    }
+  }
+
+  if (options.move && sobject === 'Task') {
+    if (sourceRefValue(headers, cells, 'whatid') !== '' && !('what_account_ref' in out) && !('what_opportunity_ref' in out)) {
+      errors.push({ header: 'WhatId', message: '関連先を引き直す列（Account.Name・Opportunity.Name）が空で、関連先が外れます' })
+    }
+    if (sourceRefValue(headers, cells, 'whoid') !== '' && !('who_contact_ref' in out) && !('who_lead_ref' in out)) {
+      errors.push({ header: 'WhoId', message: '相手を引き直す列（Who.Email）が空で、責任者・リードが外れます（メールの無い相手は、先にメールを入れてください）' })
     }
   }
 

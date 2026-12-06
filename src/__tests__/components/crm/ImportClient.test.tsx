@@ -179,6 +179,42 @@ describe('別のプロジェクトから移す', () => {
     expect(screen.queryByText(/行は新規に作ります/)).toBeNull()
   })
 
+  it('説明に、移す取り込みは 1 回だけ・SfId__c が空の行は毎回新しく作られると書く', async () => {
+    setup()
+    await choose(csvFile(FILE))
+    fireEvent.click(screen.getByLabelText(MOVE))
+    expect(screen.getByText(/SfId__c が空の行（TaskApp で作った行）は、取り込むたびに新しく作られます/)).toBeInTheDocument()
+    expect(screen.getByText(/移す取り込みは 1 回だけ/)).toBeInTheDocument()
+    expect(screen.getByText(/移行先の行を消してから/)).toBeInTheDocument()
+  })
+
+  it('移す先に定義の無い __c 列に値がある行は、送る前に行のエラーにして予行を押せない（オフなら文字のまま送る）', async () => {
+    setDefs([{ api_name: 'Rank__c', data_type: 'text' }])
+    setup()
+    await choose(csvFile('Name,Rank__c,Memo__c\nA社,S,メモ\n'))
+    expect(screen.queryByTestId('crm-import-row-errors')).toBeNull()
+    fireEvent.click(screen.getByLabelText(MOVE))
+    const list = await screen.findByTestId('crm-import-row-errors')
+    expect(within(list).getByText('1 行目')).toBeInTheDocument()
+    expect(within(list).getByText(/「Memo__c」: この項目は移行先に定義がありません。先に設定で作ってください/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '予行' })).toBeDisabled()
+    // 列を「取り込まない」にすれば送れる
+    fireEvent.change(screen.getByLabelText('「Memo__c」の取り込み先'), { target: { value: 'skip' } })
+    expect(screen.queryByTestId('crm-import-row-errors')).toBeNull()
+    expect(screen.getByRole('button', { name: '予行' })).toBeEnabled()
+  })
+
+  it('ToDo の元の WhoId があるのに Who.Email が空の行は、相手が外れるので行のエラーにする', async () => {
+    setup()
+    await choose(csvFile('Subject,WhoId,Who.Type,Who.Email\n電話,3b7a2c1e-5d34-4a52-9f0e-3c6a1d8e4b21,Contact,\n'))
+    fireEvent.click(screen.getByRole('button', { name: 'ToDo' }))
+    expect(screen.queryByTestId('crm-import-row-errors')).toBeNull()
+    fireEvent.click(screen.getByLabelText(MOVE))
+    const list = await screen.findByTestId('crm-import-row-errors')
+    expect(within(list).getByText(/「WhoId」: 相手を引き直す列（Who.Email）が空で/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '予行' })).toBeDisabled()
+  })
+
   it('オフに戻すと自動の対応に戻る', async () => {
     setup()
     await choose(csvFile(FILE))
