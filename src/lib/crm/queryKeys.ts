@@ -19,20 +19,23 @@ export const OPPORTUNITIES_KEY_VERSION = 'v1'
 /** 商談の責任者の一覧の形が変わったら上げる */
 export const OPPORTUNITY_CONTACT_ROLES_KEY_VERSION = 'v1'
 
-/** 商談のフェーズの一覧の形が変わったら上げる */
-export const OPPORTUNITY_STAGES_KEY_VERSION = 'v1'
+/**
+ * 商談のフェーズの一覧の形が変わったら上げる。
+ * v2: 同じ順位の行を order by sort_order, api_name で読むようにした（v1 は api_name を見ずに入れた、DB と違う並びが残りうる）
+ */
+export const OPPORTUNITY_STAGES_KEY_VERSION = 'v2'
 
 /** 活動（ToDo）の一覧の形が変わったら上げる */
 export const ACTIVITIES_KEY_VERSION = 'v1'
 
-/** ToDo の状況の一覧の形が変わったら上げる */
-export const TASK_STATUSES_KEY_VERSION = 'v1'
+/** ToDo の状況の一覧の形が変わったら上げる（v2 の理由は OPPORTUNITY_STAGES_KEY_VERSION と同じ） */
+export const TASK_STATUSES_KEY_VERSION = 'v2'
 
 /** リードの一覧の形が変わったら上げる */
 export const LEADS_KEY_VERSION = 'v1'
 
-/** リード状況の一覧の形が変わったら上げる */
-export const LEAD_STATUSES_KEY_VERSION = 'v1'
+/** リード状況の一覧の形が変わったら上げる（v2 の理由は OPPORTUNITY_STAGES_KEY_VERSION と同じ） */
+export const LEAD_STATUSES_KEY_VERSION = 'v2'
 
 /** カスタム項目の定義の一覧の形が変わったら上げる */
 export const CUSTOM_FIELD_DEFS_KEY_VERSION = 'v1'
@@ -87,6 +90,8 @@ export const crmQueryKeys = {
    */
   search: (kind: string, spaceId: string, query: string, scope = '') =>
     ['crm', 'search', kind, spaceId, SEARCH_KEY_VERSION, scope, query] as const,
+  /** 種類（accounts / contacts / leads / opportunities）・space のサーバー検索の結果すべて（検索語・条件を問わず）。API 名を変えたときなど、まとめて古くする */
+  searchOf: (kind: string, spaceId: string) => ['crm', 'search', kind, spaceId] as const,
   /**
    * 横断検索（rpc_crm_search。取引先・責任者・リード・商談を 1 回で探す）の結果。query は前後の空白を除いた検索語。
    * 先頭の 'search' のあとが spaceId なので、上の search（kind が続く）とは重ならない

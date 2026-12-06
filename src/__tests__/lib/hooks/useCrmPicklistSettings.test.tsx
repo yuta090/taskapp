@@ -41,7 +41,7 @@ const KEYS: Record<PicklistKind, (s: string) => readonly unknown[]> = {
   task_status: crmQueryKeys.taskStatuses,
 }
 
-function setup(kind: PicklistKind, rows: Row[], extra: (qc: QueryClient) => void = () => {}, enabled = false) {
+function setup(kind: PicklistKind, rows: Row[], extra: (qc: QueryClient) => void = () => {}, enabled = false, seed = true) {
   // db: 「DB の今の中身」（一覧の取得・並べ替えの前の並びの読み取りは、ここから返す）
   // failList: 一覧の取得（select('*')）だけを失敗させる。並びの読み取り（select('id')）は通す
   const db = { rows, failList: false, listGate: null as Promise<void> | null }
@@ -54,7 +54,7 @@ function setup(kind: PicklistKind, rows: Row[], extra: (qc: QueryClient) => void
   })
   mocks.client = mock.client
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  qc.setQueryData(KEYS[kind](SPACE), rows)
+  if (seed) qc.setQueryData(KEYS[kind](SPACE), rows)
   extra(qc)
   const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>
   const { result } = renderHook(() => useCrmPicklistSettings({ spaceId: SPACE, kind, enabled }), { wrapper })
@@ -82,7 +82,8 @@ function installFakeDb(mock: ReturnType<typeof setup>['mock'], db: { rows: Row[]
     if (gate) await gate.promise
     const args = rawArgs as Record<string, unknown>
     if (name === 'rpc_crm_stage_create') {
-      const row = stage('d', db.rows.length + 1)
+      // 本物と同じ: 追加した行の順位は、今の最大値 + 1
+      const row = stage('d', Math.max(0, ...db.rows.map((r) => r.sort_order)) + 1)
       db.rows = [...db.rows, row]
       return { data: row, error: null }
     }
@@ -485,6 +486,59 @@ describe('useCrmPicklistSettings.moveRow', () => {
       await later
     })
   })
+
+  it('追加の応答を待つ間に並べ替えても、追加した行は画面の並びの末尾に入る（A,B,C がすべて順位 1 → D を追加 → B を上へ）', async () => {
+    const rows = [stage('a', 1), stage('b', 1), stage('c', 1)]
+    const { mock, db, result, order, cached } = setup('stage', rows)
+    const fake = installFakeDb(mock, db)
+    fake.hold('rpc_crm_stage_create')
+    let create!: Promise<unknown>
+    let move!: Promise<void>
+    await act(async () => {
+      create = result.current.createRow({ apiName: 'd', label: 'd' })
+      move = result.current.moveRow('b', 'up', 'a')
+      await flush()
+    })
+    expect(order()).toEqual(['b', 'a', 'c'])
+    await act(async () => {
+      fake.release('rpc_crm_stage_create')
+      await create
+      await move
+    })
+    // DB は B, A, C, D。画面も同じで、追加した行の順位は画面の最大値 + 1
+    expect(cached().map((r) => [r.id, r.sort_order]).sort((x, y) => (x[1] as number) - (y[1] as number))).toEqual([['b', 1], ['a', 2], ['c', 3], ['d', 4]])
+    // 画面の並びのまま「C を下へ」（相手は D）が競合にならない
+    let caught: unknown
+    await act(async () => {
+      await result.current.moveRow('c', 'down', 'd').catch((e) => {
+        caught = e
+      })
+    })
+    expect(caught).toBeUndefined()
+    expect(mock.rpcCalls.at(-1)?.args).toEqual({ p_space: SPACE, p_ids: ['b', 'a', 'd', 'c'], p_prev_ids: ['b', 'a', 'c', 'd'] })
+  })
+
+  it('古い永続キャッシュ（古い版のキー）は使わない。キーの版が変わり、古い並びが残っていても最初の操作は DB の順で行われる', async () => {
+    // 古い版のキー（IndexedDB から戻る）に B,A,C が入っている。DB は A,B,C
+    const oldKey = ['crm', 'opportunity-stages', SPACE, 'v1']
+    expect(crmQueryKeys.opportunityStages(SPACE)).not.toEqual(oldKey)
+    const rows = [stage('a', 1), stage('b', 2), stage('c', 3)]
+    const { mock, db, result } = setup(
+      'stage',
+      rows,
+      (client) => {
+        client.setQueryData(oldKey, [stage('b', 1), stage('a', 2), stage('c', 3)])
+      },
+      true,
+      false
+    )
+    installFakeDb(mock, db)
+    await waitFor(() => expect(result.current.rows.map((r) => r.id)).toEqual(['a', 'b', 'c']))
+    await act(async () => {
+      await result.current.moveRow('b', 'down', 'c')
+    })
+    expect(mock.rpcCalls).toEqual([{ name: 'rpc_crm_stage_reorder', args: { p_space: SPACE, p_ids: ['a', 'c', 'b'], p_prev_ids: ['a', 'b', 'c'] } }])
+  })
 })
 
 describe('useCrmPicklistSettings.updateRow', () => {
@@ -607,6 +661,21 @@ describe('useCrmPicklistSettings.updateRow（名前の変更）', () => {
     })
     expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.activities(SPACE) })
     expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.openActivities(SPACE) })
+  })
+
+  it('API 名を変えたら、その種類の検索結果（サーバー検索）のキャッシュも取り直す（フェーズ → 商談、リード状況 → リード）', async () => {
+    const stage = setup('stage', stages())
+    const stageInvalidate = vi.spyOn(stage.qc, 'invalidateQueries')
+    await act(async () => {
+      await stage.result.current.updateRow('b', { apiName: '調査' })
+    })
+    expect(stageInvalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.searchOf('opportunities', SPACE) })
+    const lead = setup('lead_status', stages())
+    const leadInvalidate = vi.spyOn(lead.qc, 'invalidateQueries')
+    await act(async () => {
+      await lead.result.current.updateRow('b', { apiName: '対応中' })
+    })
+    expect(leadInvalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.searchOf('leads', SPACE) })
   })
 
   it('名前の変更が重複で失敗しても、一覧の名前は元に戻り、商談の一覧は触らず取り直さない', async () => {

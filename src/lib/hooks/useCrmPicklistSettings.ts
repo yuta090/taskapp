@@ -110,9 +110,9 @@ function argName(field: string): string {
 function renameTargets(kind: PicklistKind, spaceId: string): ReadonlyArray<readonly unknown[]> {
   switch (kind) {
     case 'stage':
-      return [crmQueryKeys.opportunities(spaceId)]
+      return [crmQueryKeys.opportunities(spaceId), crmQueryKeys.searchOf('opportunities', spaceId)]
     case 'lead_status':
-      return [crmQueryKeys.leadsAll(spaceId)]
+      return [crmQueryKeys.leadsAll(spaceId), crmQueryKeys.searchOf('leads', spaceId)]
     case 'task_status':
       return [crmQueryKeys.activities(spaceId), crmQueryKeys.openActivities(spaceId)]
   }
@@ -307,7 +307,11 @@ export function useCrmPicklistSettings({
         patchList((list) => {
           // 既定で足したときは、DB が今の既定を外している
           const base = created.is_default ? list.map((r) => (r.is_default ? { ...r, is_default: false } : r)) : list
-          return base.some((r) => r.id === created.id) ? base : [...base, created]
+          if (base.some((r) => r.id === created.id)) return base
+          // 追加した行は、画面に出ている並びの末尾に入れる（順位は画面の最大値 + 1）。
+          // DB の順位をそのまま入れると、通信中に楽観更新で振り直した順位とぶつかり、画面と DB の並びがずれる
+          const top = base.reduce((max, r) => Math.max(max, r.sort_order), 0)
+          return [...base, { ...created, sort_order: base.length > 0 ? top + 1 : created.sort_order }]
         })
         return created
       } finally {

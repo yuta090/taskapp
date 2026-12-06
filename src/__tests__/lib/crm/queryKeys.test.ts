@@ -53,3 +53,17 @@ describe('カスタム項目のキー', () => {
     expect(crmCustomFieldListKeys(S, 'Task')).toEqual([crmQueryKeys.activities(S), crmQueryKeys.openActivities(S)])
   })
 })
+
+describe('選択肢（フェーズ・リード状況・ToDo の状況）のキー', () => {
+  const S = 'space-1'
+  it('古い順のまま IndexedDB に残ったキャッシュを使わないよう、版が v1 ではない', () => {
+    expect(crmQueryKeys.opportunityStages(S)).not.toEqual(['crm', 'opportunity-stages', S, 'v1'])
+    expect(crmQueryKeys.leadStatuses(S)).not.toEqual(['crm', 'lead-statuses', S, 'v1'])
+    expect(crmQueryKeys.taskStatuses(S)).not.toEqual(['crm', 'task-statuses', S, 'v1'])
+  })
+  it('サーバー検索のキーの先頭（種類・space まで）は、その種類の検索結果すべてに当たる', () => {
+    const prefix = crmQueryKeys.searchOf('leads', S)
+    expect(crmQueryKeys.search('leads', S, 'abc', 'converted').slice(0, prefix.length)).toEqual([...prefix])
+    expect(crmQueryKeys.search('opportunities', S, 'abc').slice(0, prefix.length)).not.toEqual([...prefix])
+  })
+})
