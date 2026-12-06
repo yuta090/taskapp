@@ -4,6 +4,7 @@ import { render, screen, fireEvent, within } from '@testing-library/react'
 import { TodosClient } from '@/app/(internal)/[orgId]/project/[spaceId]/crm/todos/TodosClient'
 import { event, todo } from './activityFixtures'
 import type { CrmAccount, CrmActivity, CrmContact, CrmOpportunity, CrmTaskStatus } from '@/types/database'
+import { parseCsv } from '@/lib/crm/csv'
 
 /**
  * ToDo タブ（期日で 期限切れ / 今日 / 今後 / 期日なし に分けた一覧 + Inspector）。
@@ -393,5 +394,57 @@ describe('TodosClient — Inspector', () => {
     const last = setInspector.mock.calls[setInspector.mock.calls.length - 1][0]
     render(<>{last}</>)
     expect(screen.getByLabelText('件名')).toHaveValue('来週の件')
+  })
+})
+
+// 一覧の「CSV で書き出す」: 保存は差し替えて、書き出した中身を見る
+const mockDownload = vi.fn()
+vi.mock('@/lib/crm/download', () => ({ downloadTextFile: (...a: unknown[]) => mockDownload(...a) }))
+
+function exportedCsv() {
+  const [fileName, text] = mockDownload.mock.calls[0] as [string, string]
+  const [headers, ...rows] = parseCsv(text)
+  return { fileName, headers, rows, cell: (row: number, header: string) => rows[row][headers.indexOf(header)] }
+}
+
+describe('TodosClient — CSV で書き出す', () => {
+  it('見ている行（自分の未完了）の全件を書き出す。関連先・責任者は uuid と名前（メール）の両方', () => {
+    setup()
+    const button = screen.getByRole('button', { name: 'CSV で書き出す' })
+    const shown = rowIds().length
+    expect(button).toHaveAttribute('title', expect.stringContaining(`${shown} 件`))
+    fireEvent.click(button)
+    const { fileName, headers, rows, cell } = exportedCsv()
+    expect(fileName).toMatch(/^crm-task-\d{8}-\d{4}\.csv$/)
+    expect(rows).toHaveLength(shown)
+
+    const today = rows.findIndex((_, i) => cell(i, 'Id') === 'today')
+    expect(cell(today, 'WhatId')).toBe('a1')
+    expect(cell(today, 'Account.Name')).toBe('株式会社アルファ')
+
+    // 商談に付いた ToDo は、WhatId を出さず Opportunity.Name だけ（取り込みで取引先として探されて失敗するため）
+    const over = rows.findIndex((_, i) => cell(i, 'Id') === 'over')
+    expect(cell(over, 'WhatId')).toBe('')
+    expect(cell(over, 'Opportunity.Name')).toBe('基幹刷新')
+    expect(cell(over, 'WhoId')).toBe('c1')
+    expect(headers.indexOf('WhoId')).toBeLessThan(headers.indexOf('Who.Email'))
+  })
+
+  it('「完了」の見方では、完了した ToDo だけを書き出す', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: '完了（30日）' }))
+    fireEvent.click(screen.getByRole('button', { name: 'CSV で書き出す' }))
+    const { rows, cell } = exportedCsv()
+    expect(rows.map((_, i) => cell(i, 'Id'))).toEqual(['done'])
+  })
+
+  it('0 件のときは押せない', () => {
+    setup({ activities: [], openActivities: [] })
+    expect(screen.getByRole('button', { name: 'CSV で書き出す' })).toBeDisabled()
+  })
+
+  it('見るだけの人でも押せる', () => {
+    setup({ canWrite: false })
+    expect(screen.getByRole('button', { name: 'CSV で書き出す' })).toBeEnabled()
   })
 })

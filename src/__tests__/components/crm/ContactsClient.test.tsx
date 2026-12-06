@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, within, waitFor, act } from '@testing-library/react'
 import { ContactsClient } from '@/app/(internal)/[orgId]/project/[spaceId]/crm/contacts/ContactsClient'
 import type { CrmAccount, CrmContact } from '@/types/database'
+import { parseCsv } from '@/lib/crm/csv'
 
 /**
  * 責任者タブ（一覧 + Inspector）。
@@ -621,5 +622,49 @@ describe('ContactsClient — 上限を超えた space のサーバー検索', ()
       vi.advanceTimersByTime(600)
     })
     expect(screen.getByTestId('crm-server-search-has-more')).toHaveTextContent('検索語を足してください')
+  })
+})
+
+// 一覧の「CSV で書き出す」: 保存は差し替えて、書き出した中身を見る
+const mockDownload = vi.fn()
+vi.mock('@/lib/crm/download', () => ({ downloadTextFile: (...a: unknown[]) => mockDownload(...a) }))
+
+function exportedCsv() {
+  const [fileName, text] = mockDownload.mock.calls[0] as [string, string]
+  const [headers, ...rows] = parseCsv(text)
+  return { fileName, headers, rows, cell: (row: number, header: string) => rows[row][headers.indexOf(header)] }
+}
+
+describe('ContactsClient — CSV で書き出す', () => {
+  it('いま出ている行の全件を書き出す。取引先は uuid と名前の両方が入る', () => {
+    setup()
+    const button = screen.getByRole('button', { name: 'CSV で書き出す' })
+    expect(button).toHaveAttribute('title', expect.stringContaining('3 件'))
+    fireEvent.click(button)
+    const { fileName, headers, rows, cell } = exportedCsv()
+    expect(fileName).toMatch(/^crm-contact-\d{8}-\d{4}\.csv$/)
+    expect(rows).toHaveLength(3)
+    const taro = rows.findIndex((_, i) => cell(i, 'LastName') === '田中')
+    expect(cell(taro, 'AccountId')).toBe('a1')
+    expect(cell(taro, 'Account.Name')).toBe('株式会社アルファ')
+    expect(cell(taro, 'Email')).toBe('taro@example.com')
+    expect(headers.indexOf('AccountId')).toBeLessThan(headers.indexOf('Account.Name'))
+  })
+
+  it('検索で絞った行だけを書き出す', () => {
+    setup()
+    fireEvent.change(screen.getByRole('searchbox', { name: '責任者を絞り込む' }), { target: { value: '佐藤' } })
+    fireEvent.click(screen.getByRole('button', { name: 'CSV で書き出す' }))
+    expect(exportedCsv().rows).toHaveLength(1)
+  })
+
+  it('0 件のときは押せない。見るだけの人は押せる', () => {
+    setup({ contacts: [] })
+    expect(screen.getByRole('button', { name: 'CSV で書き出す' })).toBeDisabled()
+  })
+
+  it('見るだけの人でも押せる', () => {
+    setup({ canWrite: false })
+    expect(screen.getByRole('button', { name: 'CSV で書き出す' })).toBeEnabled()
   })
 })

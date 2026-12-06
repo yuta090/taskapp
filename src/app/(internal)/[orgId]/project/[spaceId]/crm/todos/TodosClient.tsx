@@ -6,6 +6,7 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { Circle, CheckCircle } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useCrmInspector } from '@/components/crm/useCrmInspector'
+import { CsvExportButton } from '@/components/crm/CsvExportButton'
 import { replaceQuery } from '@/components/crm/replaceQuery'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
@@ -212,6 +213,9 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
     return out
   }, [mine, statusView, now])
 
+  // 「CSV で書き出す」の対象。いま見ている行の全件（仮想化で画面外の行も含む）
+  const exportRows = useMemo(() => items.flatMap((item) => (item.kind === 'row' ? [item.activity] : [])), [items])
+
   // 右の Inspector（ToDo ⇄ 関連先の行き来もここで持つ）
   useCrmInspector({
     orgId,
@@ -294,6 +298,18 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
             {v.label}
           </button>
         ))}
+        <div className="ml-auto">
+          <CsvExportButton
+            spaceId={spaceId}
+            sobject="Task"
+            rows={exportRows}
+            getLookups={() => ({
+              accountNameById,
+              opportunityNameById,
+              contactEmailById: new Map(contacts.flatMap((c) => (c.email ? [[c.id, c.email] as const] : []))),
+            })}
+          />
+        </div>
       </div>
 
       {/* 作成の 1 行（編集できる人だけ）: 件名を打って Enter。関連先は作ったあとの Inspector で付ける */}

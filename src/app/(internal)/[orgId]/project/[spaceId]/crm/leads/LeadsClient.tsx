@@ -15,6 +15,7 @@ import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
 import { useCrmServerSearch } from '@/lib/hooks/useCrmServerSearch'
 import { useDebouncedValue } from '@/lib/hooks/useDebouncedValue'
 import { ServerSearchStatus } from '@/components/crm/ServerSearchStatus'
+import { CsvExportButton } from '@/components/crm/CsvExportButton'
 import { CRM_SEARCH_DEBOUNCE_MS, isServerSearchQuery, overlayLocalRows } from '@/lib/crm/serverSearch'
 import type { OwnerFilter } from '@/lib/crm/accountSearch'
 import { isLeadUntouched, LEAD_UNTOUCHED_LABEL } from '@/lib/crm/followUp'
@@ -299,6 +300,9 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
 
       <div className="flex items-center gap-4 px-4 py-1.5 border-b border-gray-100 text-xs text-gray-500">
         <span className="tabular-nums">{visible.length} 件</span>
+        <div className="ml-auto">
+          <CsvExportButton spaceId={spaceId} sobject="Lead" rows={visible} />
+        </div>
       </div>
 
       {useServerSearch && (
