@@ -41,6 +41,26 @@ vi.mock('@/lib/hooks/useCrmLeads', () => ({
   CRM_LEADS_MAX_ROWS: 5000,
 }))
 vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({ useCrmLeadStatuses: (...a: unknown[]) => mockLeadStatuses(...a) }))
+// 上限を超えた space のサーバー検索（通信はしない。呼ばれ方と、返す結果をテストが決める）
+const searchCalls: Array<{ kind: string; query: string; enabled: boolean; includeConverted?: boolean }> = []
+const searchState: { data: unknown[] | undefined; hasMore: boolean } = { data: undefined, hasMore: false }
+vi.mock('@/lib/hooks/useCrmServerSearch', () => ({
+  useCrmServerSearch: (
+    kind: string,
+    _spaceId: string,
+    query: string,
+    { enabled, includeConverted }: { enabled: boolean; includeConverted?: boolean }
+  ) => {
+    searchCalls.push({ kind, query, enabled, includeConverted })
+    return {
+      data: enabled ? searchState.data : undefined,
+      hasMore: enabled ? searchState.hasMore : false,
+      isPlaceholderData: false,
+      isFetching: false,
+      isError: false,
+    }
+  },
+}))
 vi.mock('@/lib/hooks/useCrmContacts', () => ({
   useCrmContacts: () => ({ contacts: [], isPending: false, isLoadingError: false, error: null, truncated: false, createContact: vi.fn(), updateContact: vi.fn(), deleteContact: vi.fn() }),
   CRM_CONTACTS_MAX_ROWS: 10000,
@@ -141,8 +161,8 @@ const L3 = lead({ id: 'l3', name: '高橋', company: 'ガンマ', created_at: '2
 const CONVERTED = lead({ id: 'l9', name: '渡辺 九', company: 'イプシロン', status: '取引開始済み', is_converted: true, converted_date: '2026-12-01', converted_account_id: 'a1', converted_contact_id: 'c1', created_at: '2026-11-01T00:00:00+09:00', updated_at: '2026-12-01T00:00:00+09:00' })
 const OPEN = [L1, L2, L3]
 
-function setup(opts: { canWrite?: boolean; leads?: CrmLead[]; converted?: CrmLead[]; pending?: boolean; canManage?: boolean } = {}) {
-  const { canWrite = true, leads = OPEN, converted = [CONVERTED], pending = false, canManage = false } = opts
+function setup(opts: { canWrite?: boolean; leads?: CrmLead[]; converted?: CrmLead[]; pending?: boolean; canManage?: boolean; truncated?: boolean } = {}) {
+  const { canWrite = true, leads = OPEN, converted = [CONVERTED], pending = false, canManage = false, truncated = false } = opts
   mockPerms.mockReturnValue({ enabledForOrg: true, canManage, meId: ME })
   mockMine.mockReturnValue({ rows: [{ space_id: 's1', can_write: canWrite }], isPending: false, isLoadingError: false })
   mockAccounts.mockReturnValue({ accounts: ACCOUNTS, isPending: false, isLoadingError: false, error: null, truncated: false, createAccount: vi.fn(), updateAccount: vi.fn(), archiveAccount: vi.fn(), deleteAccount: vi.fn() })
@@ -153,7 +173,7 @@ function setup(opts: { canWrite?: boolean; leads?: CrmLead[]; converted?: CrmLea
     isPending: pending,
     isLoadingError: false,
     error: null,
-    truncated: false,
+    truncated,
     createLead,
     updateLead,
     deleteLead,
@@ -194,6 +214,9 @@ const rowIds = (all: CrmLead[]) => all.filter((l) => screen.queryByTestId(`crm-l
 
 beforeEach(() => {
   vi.clearAllMocks()
+  searchCalls.length = 0
+  searchState.data = undefined
+  searchState.hasMore = false
   // 「未着手 3 日」は今日の日付で決まるので、日付だけ固定する（タイマーは本物のまま）
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(new Date('2026-12-05T12:00:00+09:00'))
@@ -475,5 +498,80 @@ describe('LeadsClient — Inspector', () => {
     render(<>{lastInspector()}</>)
     expect(screen.queryByLabelText('役職')).toBeNull()
     expect(screen.getByRole('button', { name: '取引先を開く' })).toBeInTheDocument()
+  })
+})
+
+describe('LeadsClient — 上限を超えた space のサーバー検索', () => {
+  beforeEach(() => {
+    // 打鍵の待ち（setTimeout）も進められるようにする。今日は固定のまま
+    vi.useFakeTimers({ now: new Date('2026-12-05T12:00:00+09:00'), shouldAdvanceTime: true })
+  })
+
+  const lastSearch = () => searchCalls[searchCalls.length - 1]
+  const OLD = lead({ id: 'old1', name: '古田 一', company: '古い会社', updated_at: '2026-01-01T00:00:00+09:00' })
+  const box = () => screen.getByRole('searchbox', { name: 'リードを絞り込む' })
+  const type = (value: string) => fireEvent.change(box(), { target: { value } })
+
+  it('上限内の space には、検索欄を出さない（今までの見た目のまま）', () => {
+    setup({ truncated: false })
+    expect(screen.queryByRole('searchbox', { name: 'リードを絞り込む' })).toBeNull()
+    expect(searchCalls.every((c) => !c.enabled)).toBe(true)
+  })
+
+  it('上限を超えた space には検索欄が出て、1 文字のうちは問い合わせない', () => {
+    setup({ truncated: true })
+    type('古')
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(searchCalls.every((c) => !c.enabled)).toBe(true)
+  })
+
+  it('2 文字以上を打つと、待ってからサーバーに問い合わせ、結果を出す', () => {
+    searchState.data = [OLD]
+    setup({ truncated: true })
+    type('古田')
+    expect(lastSearch().enabled).toBe(false)
+
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(lastSearch()).toMatchObject({ kind: 'leads', query: '古田', enabled: true, includeConverted: false })
+    expect(screen.getByTestId('crm-lead-row-old1')).toBeInTheDocument()
+    expect(screen.queryByTestId('crm-lead-row-l1')).toBeNull()
+  })
+
+  it('サーバーの結果にも、担当の絞り込みを手元で重ねる', () => {
+    searchState.data = [{ ...OLD, owner_id: ME }, lead({ id: 'old2', name: '古田 二', owner_id: 'u-yamada' })]
+    setup({ truncated: true })
+    type('古田')
+    fireEvent.click(screen.getByRole('button', { name: '自分' }))
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(screen.getByTestId('crm-lead-row-old1')).toBeInTheDocument()
+    expect(screen.queryByTestId('crm-lead-row-old2')).toBeNull()
+  })
+
+  it('「取引開始済みも」を付けたときは、取引開始済みも探す', () => {
+    searchState.data = []
+    setup({ truncated: true })
+    fireEvent.click(screen.getByRole('checkbox', { name: '取引開始済みも' }))
+    type('古田')
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(lastSearch()).toMatchObject({ enabled: true, includeConverted: true })
+  })
+
+  it('200 件を超えるときは検索語を足すよう伝える', () => {
+    searchState.data = [OLD]
+    searchState.hasMore = true
+    setup({ truncated: true })
+    type('古田')
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(screen.getByTestId('crm-server-search-has-more')).toHaveTextContent('検索語を足してください')
   })
 })

@@ -30,6 +30,9 @@ export const LEADS_KEY_VERSION = 'v1'
 /** リード状況の一覧の形が変わったら上げる */
 export const LEAD_STATUSES_KEY_VERSION = 'v1'
 
+/** 上限を超えた space のサーバー検索の結果の形が変わったら上げる */
+export const SEARCH_KEY_VERSION = 'v1'
+
 export const crmQueryKeys = {
   /** すべての営業機能のキャッシュ */
   all: ['crm'] as const,
@@ -63,4 +66,11 @@ export const crmQueryKeys = {
   convertedLeads: (spaceId: string) => ['crm', 'leads', spaceId, 'converted', LEADS_KEY_VERSION] as const,
   /** space のリード状況（全件。数は 4 前後なのでページ分けしない） */
   leadStatuses: (spaceId: string) => ['crm', 'lead-statuses', spaceId, LEAD_STATUSES_KEY_VERSION] as const,
+  /**
+   * 上限を超えた space のサーバー検索の結果（kind = accounts / contacts / leads / opportunities）。
+   * 先頭が 'search' なので、全件の一覧のキー（['crm', 'accounts', ...] など）とは重ならない。
+   * scope = リードの「取引開始済みも」・商談の取引先の id など、結果を変える条件
+   */
+  search: (kind: string, spaceId: string, query: string, scope = '') =>
+    ['crm', 'search', kind, spaceId, SEARCH_KEY_VERSION, scope, query] as const,
 }

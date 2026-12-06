@@ -1,5 +1,5 @@
 import React from 'react'
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, within, waitFor, act } from '@testing-library/react'
 import { toast } from 'sonner'
 import { AccountsClient } from '@/app/(internal)/[orgId]/project/[spaceId]/crm/accounts/AccountsClient'
@@ -34,7 +34,29 @@ vi.mock('@/lib/hooks/useCrmAccess', () => ({
     return { canRead: !!r, canWrite: !!r?.can_write }
   },
 }))
-vi.mock('@/lib/hooks/useCrmAccounts', () => ({ useCrmAccounts: (...a: unknown[]) => mockAccounts(...a) }))
+vi.mock('@/lib/hooks/useCrmAccounts', () => ({
+  useCrmAccounts: (...a: unknown[]) => mockAccounts(...a),
+  CRM_ACCOUNTS_MAX_ROWS: 5000,
+}))
+// 上限を超えた space のサーバー検索（通信はしない。呼ばれ方と、返す結果をテストが決める）
+const searchCalls: Array<{ kind: string; query: string; enabled: boolean }> = []
+const searchState: { data: unknown[] | undefined; hasMore: boolean; isPlaceholderData: boolean } = {
+  data: undefined,
+  hasMore: false,
+  isPlaceholderData: false,
+}
+vi.mock('@/lib/hooks/useCrmServerSearch', () => ({
+  useCrmServerSearch: (kind: string, _spaceId: string, query: string, { enabled }: { enabled: boolean }) => {
+    searchCalls.push({ kind, query, enabled })
+    return {
+      data: enabled ? searchState.data : undefined,
+      hasMore: enabled ? searchState.hasMore : false,
+      isPlaceholderData: enabled ? searchState.isPlaceholderData : false,
+      isFetching: false,
+      isError: false,
+    }
+  },
+}))
 vi.mock('@/lib/hooks/useCrmContacts', () => ({ useCrmContacts: (...a: unknown[]) => mockContacts(...a) }))
 // 商談（Inspector が取引先の「商談」の節に使う。この画面の対象ではないので空で足りる）
 vi.mock('@/lib/hooks/useCrmOpportunities', () => ({
@@ -158,8 +180,8 @@ const ACCOUNTS: CrmAccount[] = [
   acc({ id: 'a3', name: '昔のガンマ', archived_at: '2026-10-01T00:00:00Z', owner_id: ME }),
 ]
 
-function setup(opts: { canWrite?: boolean; canRead?: boolean; canManage?: boolean; accounts?: CrmAccount[]; pending?: boolean } = {}) {
-  const { canWrite = true, canRead = true, canManage = false, accounts = ACCOUNTS, pending = false } = opts
+function setup(opts: { canWrite?: boolean; canRead?: boolean; canManage?: boolean; accounts?: CrmAccount[]; pending?: boolean; truncated?: boolean } = {}) {
+  const { canWrite = true, canRead = true, canManage = false, accounts = ACCOUNTS, pending = false, truncated = false } = opts
   mockPerms.mockReturnValue({ enabledForOrg: true, canManage, meId: ME })
   mockMine.mockReturnValue({
     rows: canRead ? [{ space_id: 's1', can_write: canWrite }] : [],
@@ -171,7 +193,7 @@ function setup(opts: { canWrite?: boolean; canRead?: boolean; canManage?: boolea
     isPending: pending,
     isLoadingError: false,
     error: null,
-    truncated: false,
+    truncated,
     createAccount,
     updateAccount,
     archiveAccount,
@@ -211,6 +233,10 @@ function lastInspector(): React.ReactNode {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  searchCalls.length = 0
+  searchState.data = undefined
+  searchState.hasMore = false
+  searchState.isPlaceholderData = false
   createAccount.mockImplementation(async (input: { name: string }) => acc({ id: 'new1', name: input.name }))
   updateAccount.mockResolvedValue(undefined)
   archiveAccount.mockResolvedValue(undefined)
@@ -435,5 +461,127 @@ describe('AccountsClient — Inspector', () => {
     const { unmount } = setup()
     unmount()
     expect(lastInspector()).toBeNull()
+  })
+})
+
+describe('AccountsClient — 上限を超えた space のサーバー検索', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  const lastSearch = () => searchCalls[searchCalls.length - 1]
+  const OLD = acc({ id: 'old1', name: '古い山田商店', owner_id: ME })
+
+  it('上限内の space では、検索してもサーバーに問い合わせない（手元で絞る）', () => {
+    setup({ truncated: false })
+    fireEvent.change(screen.getByRole('searchbox', { name: '取引先を絞り込む' }), { target: { value: 'ベータ' } })
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(searchCalls.every((c) => !c.enabled)).toBe(true)
+    expect(screen.getByText('ベータ商事')).toBeInTheDocument()
+    expect(screen.queryByTestId('crm-server-searching')).toBeNull()
+    expect(screen.queryByTestId('crm-server-search-has-more')).toBeNull()
+  })
+
+  it('上限を超えていても、検索語が 1 文字のうちは問い合わせない', () => {
+    setup({ truncated: true })
+    fireEvent.change(screen.getByRole('searchbox', { name: '取引先を絞り込む' }), { target: { value: 'ベ' } })
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(searchCalls.every((c) => !c.enabled)).toBe(true)
+  })
+
+  it('上限を超えた space で 2 文字以上を打つと、少し待ってからサーバーに問い合わせる（打鍵ごとには投げない）', () => {
+    setup({ truncated: true })
+    const box = screen.getByRole('searchbox', { name: '取引先を絞り込む' })
+    fireEvent.change(box, { target: { value: '山田' } })
+    expect(lastSearch().enabled).toBe(false)
+
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(lastSearch()).toMatchObject({ kind: 'accounts', query: '山田', enabled: true })
+  })
+
+  it('サーバーの結果を一覧に出す（手元に無い古い取引先も出る）', () => {
+    searchState.data = [OLD]
+    setup({ truncated: true })
+    fireEvent.change(screen.getByRole('searchbox', { name: '取引先を絞り込む' }), { target: { value: '山田' } })
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(screen.getByText('古い山田商店')).toBeInTheDocument()
+    expect(screen.queryByText('株式会社アルファ')).toBeNull()
+  })
+
+  it('サーバーの結果にも、担当の絞り込みを手元で重ねる', () => {
+    searchState.data = [OLD, acc({ id: 'old2', name: '山田の別会社', owner_id: 'u-yamada' })]
+    setup({ truncated: true })
+    fireEvent.change(screen.getByRole('searchbox', { name: '取引先を絞り込む' }), { target: { value: '山田' } })
+    fireEvent.click(screen.getByRole('button', { name: '自分' }))
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(screen.getByText('古い山田商店')).toBeInTheDocument()
+    expect(screen.queryByText('山田の別会社')).toBeNull()
+  })
+
+  it('検索中の表示を出し、200 件を超えるときは検索語を足すよう伝える', () => {
+    searchState.data = [OLD]
+    searchState.hasMore = true
+    setup({ truncated: true })
+    fireEvent.change(screen.getByRole('searchbox', { name: '取引先を絞り込む' }), { target: { value: '山田' } })
+    // 打った直後はまだ待っている間（サーバーで検索しています）
+    expect(screen.getByTestId('crm-server-searching')).toHaveTextContent('サーバーで検索しています')
+
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(screen.getByTestId('crm-server-search-has-more')).toHaveTextContent(
+      '該当が多いため先頭 200 件を表示しています。検索語を足してください'
+    )
+  })
+
+  it('前の検索語の結果を出している間は、「多い」の案内を出さない', () => {
+    searchState.data = [OLD]
+    searchState.hasMore = true
+    searchState.isPlaceholderData = true
+    setup({ truncated: true })
+    fireEvent.change(screen.getByRole('searchbox', { name: '取引先を絞り込む' }), { target: { value: '山田' } })
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    expect(screen.queryByTestId('crm-server-search-has-more')).toBeNull()
+  })
+
+  it('検索語を消すと、手元の全件の一覧に戻る', () => {
+    searchState.data = [OLD]
+    setup({ truncated: true })
+    const box = screen.getByRole('searchbox', { name: '取引先を絞り込む' })
+    fireEvent.change(box, { target: { value: '山田' } })
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    fireEvent.change(box, { target: { value: '' } })
+    expect(screen.getByText('株式会社アルファ')).toBeInTheDocument()
+    expect(screen.queryByText('古い山田商店')).toBeNull()
+    expect(screen.queryByTestId('crm-server-searching')).toBeNull()
+  })
+
+  it('サーバーの結果の行も、手元で直した最新の値で出す', () => {
+    searchState.data = [acc({ id: 'a2', name: '古い名前のベータ' })]
+    setup({ truncated: true })
+    fireEvent.change(screen.getByRole('searchbox', { name: '取引先を絞り込む' }), { target: { value: 'ベータ' } })
+    act(() => {
+      vi.advanceTimersByTime(600)
+    })
+    // 手元の a2 は「ベータ商事」
+    expect(screen.getByText('ベータ商事')).toBeInTheDocument()
+    expect(screen.queryByText('古い名前のベータ')).toBeNull()
   })
 })

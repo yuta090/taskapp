@@ -11,6 +11,10 @@ import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccounts, CRM_ACCOUNTS_MAX_ROWS } from '@/lib/hooks/useCrmAccounts'
 import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
+import { useCrmServerSearch } from '@/lib/hooks/useCrmServerSearch'
+import { useDebouncedValue } from '@/lib/hooks/useDebouncedValue'
+import { ServerSearchStatus } from '@/components/crm/ServerSearchStatus'
+import { CRM_SEARCH_DEBOUNCE_MS, isServerSearchQuery, overlayLocalRows } from '@/lib/crm/serverSearch'
 import { filterAccounts, findSimilarAccounts, type OwnerFilter } from '@/lib/crm/accountSearch'
 import { formatMonthDayJst } from '@/lib/crm/time'
 import type { CrmAccount } from '@/types/database'
@@ -102,9 +106,23 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
     replaceQuery('account', id)
   }, [])
 
+  // 読み込みの上限を超えた space で 2 文字以上を打ったときだけ、サーバーに問い合わせる（上限内は手元で絞る）。
+  // 送るのは打鍵が落ち着いてから。待っている間と結果が来るまでは、手元の全件を出しておく
+  const settledQuery = useDebouncedValue(truncated ? query : '', CRM_SEARCH_DEBOUNCE_MS)
+  const useServerSearch = truncated && isServerSearchQuery(query)
+  const search = useCrmServerSearch('accounts', spaceId, settledQuery, {
+    enabled: truncated && isServerSearchQuery(settledQuery),
+  })
+  const searchRows = useServerSearch ? search.data : undefined
+  // サーバーの行も、手元で直した最新の値に差し替える
+  const sourceRows = useMemo(() => (searchRows ? overlayLocalRows(searchRows, accounts) : accounts), [searchRows, accounts])
+  const searchSettled = settledQuery === query
+  const searching = useServerSearch && (!searchSettled || !searchRows || search.isFetching)
+
+  // サーバーの結果にも、担当などの絞り込みを手元で同じようにかける
   const visible = useMemo(
-    () => filterAccounts(accounts, { ownerFilter, meId, query, showArchived }),
-    [accounts, ownerFilter, meId, query, showArchived]
+    () => filterAccounts(sourceRows, { ownerFilter, meId, query, showArchived }),
+    [sourceRows, ownerFilter, meId, query, showArchived]
   )
 
   const similar = useMemo(
@@ -199,6 +217,10 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
           アーカイブも表示
         </label>
       </div>
+
+      {useServerSearch && (
+        <ServerSearchStatus searching={searching} hasMore={search.hasMore && !search.isPlaceholderData && searchSettled} />
+      )}
 
       {/* 作成の 1 行（編集できる人だけ） */}
       {canWrite && (

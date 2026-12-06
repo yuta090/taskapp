@@ -16,6 +16,10 @@ import { useCrmActivities, CRM_OPEN_ACTIVITIES_MAX_ROWS } from '@/lib/hooks/useC
 import { useCrmOpportunities, CRM_OPPORTUNITIES_MAX_ROWS } from '@/lib/hooks/useCrmOpportunities'
 import { useCrmOpportunityStages } from '@/lib/hooks/useCrmOpportunityStages'
 import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
+import { useCrmServerSearch } from '@/lib/hooks/useCrmServerSearch'
+import { useDebouncedValue } from '@/lib/hooks/useDebouncedValue'
+import { ServerSearchStatus } from '@/components/crm/ServerSearchStatus'
+import { CRM_SEARCH_DEBOUNCE_MS, isServerSearchQuery, matchingAccountIds, overlayLocalRows } from '@/lib/crm/serverSearch'
 import type { OwnerFilter } from '@/lib/crm/accountSearch'
 import {
   FOLLOW_UP_ISSUES,
@@ -187,16 +191,40 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
 
   // 受注・失注の「直近 90 日」の基準になる今日。描画のたびに変えると手元の絞り込みが毎回やり直しになるので、開いた時点で固定する
   const [now] = useState(() => new Date())
+  // 読み込みの上限を超えた space で 2 文字以上を打ったときだけ、サーバーに問い合わせる（上限内は手元で絞る）。
+  // 送るのは打鍵が落ち着いてから。待っている間と結果が来るまでは、手元の全件を出しておく
+  const settledQuery = useDebouncedValue(truncated ? query : '', CRM_SEARCH_DEBOUNCE_MS)
+  const searchEnabled = truncated && isServerSearchQuery(settledQuery)
+  const useServerSearch = truncated && isServerSearchQuery(query)
+  // 手元の検索は取引先名にも当たるので、取引先名が当たった取引先の商談も探す
+  const searchAccountIds = useMemo(
+    () => (searchEnabled ? matchingAccountIds(accounts, settledQuery) : []),
+    [searchEnabled, accounts, settledQuery]
+  )
+  const search = useCrmServerSearch('opportunities', spaceId, settledQuery, {
+    enabled: searchEnabled,
+    accountIds: searchAccountIds,
+  })
+  const searchRows = useServerSearch ? search.data : undefined
+  // サーバーの行も、手元で直した最新の値に差し替える
+  const sourceRows = useMemo(
+    () => (searchRows ? overlayLocalRows(searchRows, opportunities) : opportunities),
+    [searchRows, opportunities]
+  )
+  const searchSettled = settledQuery === query
+  const searching = useServerSearch && (!searchSettled || !searchRows || search.isFetching)
+
   const filterBase = useMemo(
     () => ({ stages, now, ownerFilter, meId, query, accountNameOf }),
     [stages, now, ownerFilter, meId, query, accountNameOf]
   )
-  const inView = useMemo(() => filterOpportunities(opportunities, { ...filterBase, view }), [opportunities, filterBase, view])
+  // サーバーの結果にも、見方・担当などの絞り込みを手元で同じようにかける
+  const inView = useMemo(() => filterOpportunities(sourceRows, { ...filterBase, view }), [sourceRows, filterBase, view])
   // 未完了の ToDo が上限で打ち切られたら、足りない分で「ToDo なし」と誤って出しうるので判定しない
   const followUpReady = !openPending && !openLoadingError && !openTruncated
   const issuesById = useMemo(
-    () => (followUpReady ? followUpIssuesByOpportunity(opportunities, openActivities, stages, now) : new Map<string, FollowUpIssue[]>()),
-    [followUpReady, opportunities, openActivities, stages, now]
+    () => (followUpReady ? followUpIssuesByOpportunity(sourceRows, openActivities, stages, now) : new Map<string, FollowUpIssue[]>()),
+    [followUpReady, sourceRows, openActivities, stages, now]
   )
   // タイルの件数は「要対応のみ」で絞る前の、いま見ている商談の分
   const followUpCounts = useMemo(
@@ -208,7 +236,7 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
     () => (attention === 'only' && followUpReady ? inView.filter((o) => (issuesById.get(o.id)?.length ?? 0) > 0) : inView),
     [inView, issuesById, attention, followUpReady]
   )
-  const counts = useMemo(() => countByStatusView(opportunities, filterBase), [opportunities, filterBase])
+  const counts = useMemo(() => countByStatusView(sourceRows, filterBase), [sourceRows, filterBase])
   const totalAmount = useMemo(() => visible.reduce((sum, o) => sum + (o.amount ?? 0), 0), [visible])
 
   // 右の Inspector（商談 ⇄ 取引先の行き来もここで持つ）
@@ -345,6 +373,10 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
       <div className="flex items-center gap-4 px-4 py-1.5 border-b border-gray-100 text-xs text-gray-500">
         <span className="tabular-nums">{`${visible.length} 件 / 合計 ${formatAmountYen(totalAmount) || '¥0'}`}</span>
       </div>
+
+      {useServerSearch && (
+        <ServerSearchStatus searching={searching} hasMore={search.hasMore && !search.isPlaceholderData && searchSettled} />
+      )}
 
       {/* 作成の 1 行（編集できる人だけ）: 商談名 + 取引先を選んで Enter */}
       {canWrite && (

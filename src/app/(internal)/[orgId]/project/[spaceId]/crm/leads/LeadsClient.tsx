@@ -3,7 +3,7 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { CircleDashed } from '@phosphor-icons/react'
+import { CircleDashed, MagnifyingGlass } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useCrmInspector } from '@/components/crm/useCrmInspector'
 import { replaceQuery } from '@/components/crm/replaceQuery'
@@ -12,9 +12,13 @@ import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmLeads, CRM_LEADS_MAX_ROWS } from '@/lib/hooks/useCrmLeads'
 import { useCrmLeadStatuses } from '@/lib/hooks/useCrmLeadStatuses'
 import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
+import { useCrmServerSearch } from '@/lib/hooks/useCrmServerSearch'
+import { useDebouncedValue } from '@/lib/hooks/useDebouncedValue'
+import { ServerSearchStatus } from '@/components/crm/ServerSearchStatus'
+import { CRM_SEARCH_DEBOUNCE_MS, isServerSearchQuery, overlayLocalRows } from '@/lib/crm/serverSearch'
 import type { OwnerFilter } from '@/lib/crm/accountSearch'
 import { isLeadUntouched, LEAD_UNTOUCHED_LABEL } from '@/lib/crm/followUp'
-import { filterLeads, LEAD_STATUS_VIEWS, type LeadStatusView } from '@/lib/crm/leadSearch'
+import { filterLeads, filterLeadsByQuery, LEAD_STATUS_VIEWS, type LeadStatusView } from '@/lib/crm/leadSearch'
 import { formatMonthDayJst } from '@/lib/crm/time'
 import type { CrmLead } from '@/types/database'
 
@@ -102,6 +106,8 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
   const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>(initialOwner && initialOwner !== '' ? initialOwner : 'all')
   const [statusView, setStatusView] = useState<LeadStatusView>('all')
   const [includeConverted, setIncludeConverted] = useState(searchParams.get('converted') === '1')
+  // 検索欄は、読み込みの上限を超えた space にだけ出す（上限内は今までどおり、検索欄なし）
+  const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState<string | null>(searchParams.get('lead'))
 
   // リードの読み込みは自分のチェックの確認を待たない（権限が無ければ RLS が 0 件を返す）。同じ階層で並べて始める
@@ -151,9 +157,32 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
     return merged.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
   }, [leads, convertedLeads, includeConverted])
 
+  // 上限を超えた space で 2 文字以上を打ったときだけ、サーバーに問い合わせる。
+  // 送るのは打鍵が落ち着いてから。待っている間と結果が来るまでは、手元の全件を出しておく
+  const activeQuery = truncated ? query : ''
+  const settledQuery = useDebouncedValue(activeQuery, CRM_SEARCH_DEBOUNCE_MS)
+  const useServerSearch = truncated && isServerSearchQuery(activeQuery)
+  const search = useCrmServerSearch('leads', spaceId, settledQuery, {
+    enabled: truncated && isServerSearchQuery(settledQuery),
+    includeConverted,
+  })
+  const searchRows = useServerSearch ? search.data : undefined
+  // サーバーの行も、手元で直した最新の値に差し替える
+  const sourceRows = useMemo(() => (searchRows ? overlayLocalRows(searchRows, rows) : rows), [searchRows, rows])
+  const searchSettled = settledQuery === activeQuery
+  const searching = useServerSearch && (!searchSettled || !searchRows || search.isFetching)
+
+  // サーバーの結果にも、担当・状況などの絞り込みを手元で同じようにかける
   const visible = useMemo(
-    () => filterLeads(rows, { ownerFilter, meId, statusView, includeConverted, defaultStatus: defaultStatusName }),
-    [rows, ownerFilter, meId, statusView, includeConverted, defaultStatusName]
+    () =>
+      filterLeads(activeQuery === '' ? sourceRows : filterLeadsByQuery(sourceRows, activeQuery), {
+        ownerFilter,
+        meId,
+        statusView,
+        includeConverted,
+        defaultStatus: defaultStatusName,
+      }),
+    [sourceRows, activeQuery, ownerFilter, meId, statusView, includeConverted, defaultStatusName]
   )
 
   // 右の Inspector（取引の開始のパネルもここ）
@@ -252,11 +281,29 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
           <input type="checkbox" checked={includeConverted} onChange={(e) => changeIncludeConverted(e.target.checked)} />
           取引開始済みも
         </label>
+
+        {truncated && (
+          <div className="relative ml-auto w-full md:w-64">
+            <MagnifyingGlass className="absolute left-2 top-1/2 -translate-y-1/2 text-gray-400 text-sm" aria-hidden />
+            <input
+              type="search"
+              aria-label="リードを絞り込む"
+              placeholder="氏名・会社名・メール・電話で絞る"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              className="w-full h-7 pl-7 pr-2 text-xs text-gray-900 bg-surface border border-gray-200 rounded-md focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500"
+            />
+          </div>
+        )}
       </div>
 
       <div className="flex items-center gap-4 px-4 py-1.5 border-b border-gray-100 text-xs text-gray-500">
         <span className="tabular-nums">{visible.length} 件</span>
       </div>
+
+      {useServerSearch && (
+        <ServerSearchStatus searching={searching} hasMore={search.hasMore && !search.isPlaceholderData && searchSettled} />
+      )}
 
       {/* 作成の 1 行（編集できる人だけ）: 姓 + 会社名を打って Enter */}
       {canWrite && (
