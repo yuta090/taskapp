@@ -36,6 +36,8 @@ export type ImportRow = Record<string, unknown>
 export interface CellError {
   header: string
   message: string
+  /** reference: 移すときに参照が外れる行（列を「取り込まない」にしても直らず、元のプロジェクトで書き出し直す） */
+  kind?: 'reference'
 }
 
 /** 取り込み先の種類の、カスタム項目の定義（型に合わせて送るために使う） */
@@ -251,7 +253,7 @@ export function convertRow(
 export interface ConvertOptions {
   /**
    * 別のプロジェクトから移す取り込み。次の 2 つを、送る前の行のエラーにする（黙って落とさない）
-   * - ToDo の元の WhatId / WhoId があるのに、引き直す列（Account.Name・Opportunity.Name・Who.Email）が全部空で、関連先・相手が外れる行
+   * - 元の uuid（ParentId・AccountId・WhatId・WhoId）があるのに、引き直す列（Parent.Name・Account.Name・Opportunity.Name・Who.Email）が全部空で、参照が外れる行
    * - 移す先に定義の無い `__c` の列に値がある行（定義が無いと、型が変わって保存される）
    */
   move?: boolean
@@ -260,13 +262,52 @@ export interface ConvertOptions {
 export const MOVE_NO_DEFINITION_MESSAGE = 'この項目は移行先に定義がありません。先に設定で作ってください'
 
 /** 元の WhatId / WhoId（移すときは取り込まない列）の値。見出しの綴りの大文字小文字は問わない */
-function sourceRefValue(headers: readonly string[], cells: readonly string[], name: 'whatid' | 'whoid'): string {
+function sourceRefValue(headers: readonly string[], cells: readonly string[], name: MoveRefCheck['source']): string {
   for (let i = 0; i < headers.length; i += 1) {
     if (cleanHeader(headers[i]).toLowerCase() !== name) continue
     const raw = unescapeCsvInjection((cells[i] ?? '').trim())
     if (raw !== '') return raw
   }
   return ''
+}
+
+interface MoveRefCheck {
+  /** 元の uuid の列の見出し（小文字） */
+  source: 'parentid' | 'accountid' | 'whatid' | 'whoid'
+  header: string
+  /** 引き直した参照の鍵。どれか 1 つでもあれば、外れない */
+  keys: readonly string[]
+  message: string
+}
+
+const NO_REF_CHECKS: readonly MoveRefCheck[] = []
+
+/** 移すときに、元の uuid があるのに引き直す列が全部空だと外れる参照（Id を外す参照は、この表の 4 つで全部） */
+const MOVE_REF_CHECKS: Readonly<Record<SfObjectName, readonly MoveRefCheck[]>> = {
+  Account: [
+    { source: 'parentid', header: 'ParentId', keys: ['parent_ref'], message: '親取引先を引き直す列（Parent.Name）が空で、親が外れます' },
+  ],
+  Contact: [
+    { source: 'accountid', header: 'AccountId', keys: ['account_ref'], message: '取引先を引き直す列（Account.Name）が空で、取引先が外れます' },
+  ],
+  Opportunity: [
+    { source: 'accountid', header: 'AccountId', keys: ['account_ref'], message: '取引先を引き直す列（Account.Name）が空で、取引先が外れます' },
+  ],
+  Lead: NO_REF_CHECKS,
+  Task: [
+    {
+      source: 'whatid',
+      header: 'WhatId',
+      keys: ['what_account_ref', 'what_opportunity_ref'],
+      message: '関連先を引き直す列（Account.Name・Opportunity.Name）が空で、関連先が外れます',
+    },
+    {
+      source: 'whoid',
+      header: 'WhoId',
+      keys: ['who_contact_ref', 'who_lead_ref'],
+      message: '相手を引き直す列（Who.Email）が空で、責任者・リードが外れます（メールの無い相手は、先にメールを入れてください）',
+    },
+  ],
 }
 
 /** convertRow に加えて、定義の型に変えられなかったセルを返す（送る前に画面に出す） */
@@ -346,12 +387,11 @@ export function convertRowChecked(
     }
   }
 
-  if (options.move && sobject === 'Task') {
-    if (sourceRefValue(headers, cells, 'whatid') !== '' && !('what_account_ref' in out) && !('what_opportunity_ref' in out)) {
-      errors.push({ header: 'WhatId', message: '関連先を引き直す列（Account.Name・Opportunity.Name）が空で、関連先が外れます' })
-    }
-    if (sourceRefValue(headers, cells, 'whoid') !== '' && !('who_contact_ref' in out) && !('who_lead_ref' in out)) {
-      errors.push({ header: 'WhoId', message: '相手を引き直す列（Who.Email）が空で、責任者・リードが外れます（メールの無い相手は、先にメールを入れてください）' })
+  if (options.move) {
+    for (const check of MOVE_REF_CHECKS[sobject]) {
+      if (sourceRefValue(headers, cells, check.source) === '') continue
+      if (check.keys.some((key) => key in out)) continue
+      errors.push({ header: check.header, message: check.message, kind: 'reference' })
     }
   }
 

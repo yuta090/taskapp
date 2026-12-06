@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import { replaceQuery } from '@/components/crm/replaceQuery'
@@ -209,7 +209,7 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
     const rows: ImportRow[] = []
     const rowNumbers: number[] = []
     // 定義の型に変えられないセル（送る前に画面に出す。1 つでもあれば送らせない）
-    const cellErrors: Array<{ row: number; header: string; message: string }> = []
+    const cellErrors: Array<{ row: number; header: string; message: string; kind?: 'reference' }> = []
     if (!file) return { rows, rowNumbers, cellErrors }
     const defs = defsOf(sobject)
     file.rows.forEach((cells, index) => {
@@ -231,31 +231,44 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
   const canRun =
     !!file && prepared.rows.length > 0 && !tooMany && !running && !defsPending && !defsError && prepared.cellErrors.length === 0
 
+  // いまの入力（ファイル・列の対応・対象・照合・移すモード）で作った行。送ったときと変わっていたら、その応答は捨てる
+  const latestPrepared = useRef(prepared)
+  useEffect(() => {
+    latestPrepared.current = prepared
+  }, [prepared])
+
   const runImport = useCallback(
     async (commit: boolean) => {
       if (running) return
+      // 行のエラーが 1 件でもあるうちは送らない（ボタンの無効化をすり抜けても止める）
+      if (prepared.cellErrors.length > 0) return
+      const sent = prepared
+      // ファイルを選び直した直後（読み込みの途中）も、送ったときと変わった扱いにする
+      const sentSeq = readSeq.current
+      const isCurrent = () => latestPrepared.current === sent && readSeq.current === sentSeq
       setRunning(true)
       setFailure(null)
       try {
         const res = await run({
           sobject,
-          rows: prepared.rows,
+          rows: sent.rows,
           match: mode === 'key' ? schema.match.value : null,
           commit,
         })
         if (commit && res.committed) {
+          // 実際に取り込まれたものは、入力が変わっていても完了として知らせる
           setResult(null)
           setDone(res)
-        } else {
+        } else if (isCurrent()) {
           setResult(res)
         }
       } catch (err) {
-        setFailure(errorText(err, '取り込みに失敗しました'))
+        if (isCurrent()) setFailure(errorText(err, '取り込みに失敗しました'))
       } finally {
         setRunning(false)
       }
     },
-    [running, run, sobject, prepared.rows, mode, schema.match.value]
+    [running, run, sobject, prepared, mode, schema.match.value]
   )
 
   const reset = useCallback(() => {
@@ -464,9 +477,16 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
               )}
               {prepared.cellErrors.length > 0 && (
                 <div className="space-y-1">
-                  <p className="text-xs text-gray-600">
-                    取り込めないセルがあります（カスタム項目の型・移す先の定義・関連先や相手を結ぶ列の空欄など）。ファイルを直して選び直すか、その列を「取り込まない」にしてください。
-                  </p>
+                  {prepared.cellErrors.some((e) => e.kind !== 'reference') && (
+                    <p className="text-xs text-gray-600">
+                      取り込めないセルがあります（カスタム項目の型・移す先に定義の無い列など）。ファイルを直して選び直すか、その列を「取り込まない」にしてください。
+                    </p>
+                  )}
+                  {prepared.cellErrors.some((e) => e.kind === 'reference') && (
+                    <p className="text-xs text-gray-600">
+                      参照先が外れる行があります。この列は「取り込まない」にしても直りません。元のプロジェクトで、参照先の名前・メールを入れて（一覧を開いて読み込んでから）書き出し直してください。
+                    </p>
+                  )}
                   <ul data-testid="crm-import-row-errors" className="max-h-64 overflow-y-auto divide-y divide-gray-100 border border-gray-100 rounded-md">
                     {prepared.cellErrors.slice(0, ERROR_LIST_LIMIT).map((e, i) => (
                       <li key={i} className="flex items-baseline gap-3 px-3 py-1.5 text-xs">

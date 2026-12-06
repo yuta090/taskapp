@@ -450,12 +450,12 @@ describe('convertRowChecked: 別のプロジェクトから移す（move）', ()
 
   it('元の WhoId があるのに Who.Email が空なら、相手が外れるので行のエラー', () => {
     const r = move(['Subject', 'WhoId', 'Who.Type', 'Who.Email'], ['電話', CON, 'Contact', ''])
-    expect(r.errors).toEqual([{ header: 'WhoId', message: expect.stringContaining('Who.Email') }])
+    expect(r.errors).toEqual([{ header: 'WhoId', message: expect.stringContaining('Who.Email'), kind: 'reference' }])
   })
 
   it('元の WhatId があるのに Account.Name・Opportunity.Name が両方空なら、行のエラー', () => {
     const r = move(['Subject', 'WhatId', 'What.Type', 'Account.Name', 'Opportunity.Name'], ['提案', OPP, 'Opportunity', '', ''])
-    expect(r.errors).toEqual([{ header: 'WhatId', message: expect.stringContaining('Opportunity.Name') }])
+    expect(r.errors).toEqual([{ header: 'WhatId', message: expect.stringContaining('Opportunity.Name'), kind: 'reference' }])
   })
 
   it('引き直す列に値があれば、エラーにしない', () => {
@@ -475,6 +475,42 @@ describe('convertRowChecked: 別のプロジェクトから移す（move）', ()
     const headers = ['Subject', 'WhoId', 'Who.Email']
     const r = convertRowChecked('Task', headers, ['電話', CON, ''], autoMapHeaders('Task', headers), [])
     expect(r.errors).toEqual([])
+  })
+
+  it('取引先は、元の ParentId があるのに Parent.Name が空なら、親が外れるので行のエラー', () => {
+    const headers = ['Name', 'ParentId', 'Parent.Name']
+    const targets = skipUuidColumns(headers, autoMapHeaders('Account', headers))
+    const r = convertRowChecked('Account', headers, ['子会社', OPP, ''], targets, [], { move: true })
+    expect(r.errors).toEqual([{ header: 'ParentId', message: expect.stringContaining('Parent.Name'), kind: 'reference' }])
+    const ok = convertRowChecked('Account', headers, ['子会社', OPP, '親会社'], targets, [], { move: true })
+    expect(ok.errors).toEqual([])
+    expect(ok.row).toEqual({ name: '子会社', parent_ref: '親会社' })
+    // 親がもともと無い行は出さない
+    expect(convertRowChecked('Account', headers, ['親会社', '', ''], targets, [], { move: true }).errors).toEqual([])
+  })
+
+  it.each([
+    ['Contact', ['LastName', 'AccountId', 'Account.Name'], ['山田', OPP, '']],
+    ['Opportunity', ['Name', 'AccountId', 'Account.Name'], ['案件', OPP, '']],
+  ] as const)('%s は、元の AccountId があるのに Account.Name が空なら、取引先が外れるので行のエラー', (sobject, headers, cells) => {
+    const targets = skipUuidColumns(headers, autoMapHeaders(sobject, headers))
+    const r = convertRowChecked(sobject, headers, cells, targets, [], { move: true })
+    expect(r.errors).toEqual([{ header: 'AccountId', message: expect.stringContaining('Account.Name'), kind: 'reference' }])
+    const filled: string[] = [...cells]
+    filled[2] = '株式会社A'
+    const ok = convertRowChecked(sobject, headers, filled, targets, [], { move: true })
+    expect(ok.errors).toEqual([])
+    expect(ok.row).toMatchObject({ account_ref: '株式会社A' })
+    // move でなければ、これまでどおりエラーにしない
+    expect(convertRowChecked(sobject, headers, cells, autoMapHeaders(sobject, headers), []).errors).toEqual([])
+  })
+
+  it('ToDo の参照のエラーにも、参照の印（kind）が付く。カスタム項目のエラーには付かない', () => {
+    const r = move(['Subject', 'WhoId', 'Who.Email'], ['電話', CON, ''])
+    expect(r.errors[0].kind).toBe('reference')
+    const headers = ['Name', 'Memo__c']
+    const custom = convertRowChecked('Account', headers, ['A社', 'メモ'], autoMapHeaders('Account', headers), [], { move: true })
+    expect(custom.errors[0].kind).toBeUndefined()
   })
 
   it('移す先に定義の無い __c 列に値がある行は、行のエラー（値が空なら出さない）', () => {

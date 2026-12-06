@@ -215,6 +215,27 @@ describe('別のプロジェクトから移す', () => {
     expect(screen.getByRole('button', { name: '予行' })).toBeDisabled()
   })
 
+  it('参照が外れる行の案内は、定義の無いカスタム項目の案内と分けて出す', async () => {
+    setup()
+    await choose(csvFile('Name,ParentId,Parent.Name,Memo__c\nA社,0015g00000AbCdEAAW,,メモ\n'))
+    fireEvent.click(screen.getByLabelText(MOVE))
+    const list = await screen.findByTestId('crm-import-row-errors')
+    expect(within(list).getByText(/「ParentId」: 親取引先を引き直す列（Parent.Name）が空で/)).toBeInTheDocument()
+    expect(screen.getByText(/元のプロジェクトで、参照先の名前・メールを入れて/)).toBeInTheDocument()
+    expect(screen.getByText(/取り込めないセルがあります/)).toBeInTheDocument()
+  })
+
+  it('取り込めない列が参照だけなら、参照の案内だけを出す', async () => {
+    setup()
+    await choose(csvFile('LastName,AccountId,Account.Name\n山田,0015g00000AbCdEAAW,\n'))
+    fireEvent.click(screen.getByRole('button', { name: '責任者' }))
+    fireEvent.click(screen.getByLabelText(MOVE))
+    const list = await screen.findByTestId('crm-import-row-errors')
+    expect(within(list).getByText(/「AccountId」: 取引先を引き直す列（Account.Name）が空で/)).toBeInTheDocument()
+    expect(screen.getByText(/元のプロジェクトで、参照先の名前・メールを入れて/)).toBeInTheDocument()
+    expect(screen.queryByText(/取り込めないセルがあります/)).toBeNull()
+  })
+
   it('オフに戻すと自動の対応に戻る', async () => {
     setup()
     await choose(csvFile(FILE))
@@ -380,6 +401,81 @@ describe('予行と結果', () => {
     await choose(csvFile('Name\nA\n'))
     fireEvent.click(screen.getByRole('button', { name: '予行' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('取り込みの権限がありません')
+  })
+})
+
+describe('応答を待っている間に入力を変えたとき', () => {
+  const MOVE = '別のプロジェクトから移す'
+  /** 予行の応答を、テストの側で返すまで止める */
+  function holdPreview() {
+    let release: (v: unknown) => void = () => {}
+    mockRun.mockReturnValueOnce(new Promise((resolve) => (release = resolve)))
+    return (v: unknown) => release(v)
+  }
+
+  it('列の対応を変えたら、その予行の応答は捨てる（結果も「取り込む」も出さない）', async () => {
+    setup()
+    await choose(csvFile('Name,Phone\nA,03\n'))
+    const release = holdPreview()
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    await waitFor(() => expect(mockRun).toHaveBeenCalledTimes(1))
+    fireEvent.change(screen.getByLabelText('「Phone」の取り込み先'), { target: { value: 'skip' } })
+    release(okPreview)
+    await waitFor(() => expect(screen.queryByText('確認しています')).toBeNull())
+    expect(screen.queryByTestId('crm-import-result')).toBeNull()
+    expect(screen.queryByRole('button', { name: '取り込む' })).toBeNull()
+  })
+
+  it('移すモードを切り替えて行のエラーが出たら、その前に送った予行の応答は捨てる', async () => {
+    setup()
+    await choose(csvFile('Subject,WhoId,Who.Type,Who.Email\n電話,3b7a2c1e-5d34-4a52-9f0e-3c6a1d8e4b21,Contact,\n'))
+    fireEvent.click(screen.getByRole('button', { name: 'ToDo' }))
+    const release = holdPreview()
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    await waitFor(() => expect(mockRun).toHaveBeenCalledTimes(1))
+    fireEvent.click(screen.getByLabelText(MOVE))
+    expect(await screen.findByTestId('crm-import-row-errors')).toBeInTheDocument()
+    release(okPreview)
+    await waitFor(() => expect(screen.queryByText('確認しています')).toBeNull())
+    expect(screen.queryByTestId('crm-import-result')).toBeNull()
+    expect(screen.queryByRole('button', { name: '取り込む' })).toBeNull()
+    expect(mockRun).toHaveBeenCalledTimes(1)
+  })
+
+  it('ファイルを選び直したら、前のファイルの予行の応答は捨てる', async () => {
+    setup()
+    await choose(csvFile('Name\nA\n'))
+    const release = holdPreview()
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    await waitFor(() => expect(mockRun).toHaveBeenCalledTimes(1))
+    await choose(csvFile('Name\nB\n', 'other.csv'))
+    release(okPreview)
+    await waitFor(() => expect(screen.queryByText('確認しています')).toBeNull())
+    expect(screen.queryByTestId('crm-import-result')).toBeNull()
+    expect(screen.queryByRole('button', { name: '取り込む' })).toBeNull()
+  })
+
+  it('入力を変えていなければ、遅れて届いた予行の応答も出す', async () => {
+    setup()
+    await choose(csvFile('Name\nA\n'))
+    const release = holdPreview()
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    await waitFor(() => expect(mockRun).toHaveBeenCalledTimes(1))
+    release(okPreview)
+    expect(await screen.findByRole('button', { name: '取り込む' })).toBeInTheDocument()
+  })
+
+  it('確定を送ったあとに入力を変えても、実際に取り込まれた応答は「取り込みました」にする', async () => {
+    setup()
+    await choose(csvFile('Name,Phone\nA,03\n'))
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    const commit = await screen.findByRole('button', { name: '取り込む' })
+    const release = holdPreview()
+    fireEvent.click(commit)
+    await waitFor(() => expect(mockRun).toHaveBeenCalledTimes(2))
+    fireEvent.change(screen.getByLabelText('「Phone」の取り込み先'), { target: { value: 'skip' } })
+    release({ inserted: 1, updated: 0, errors: [], committed: true })
+    expect(await screen.findByTestId('crm-import-done')).toBeInTheDocument()
   })
 })
 
