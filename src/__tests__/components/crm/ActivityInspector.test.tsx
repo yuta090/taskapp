@@ -295,6 +295,38 @@ describe('ActivityInspector — アラーム', () => {
     expect(handlers.onUpdate).toHaveBeenLastCalledWith({ reminder_at: '2026-12-09T17:30:00+09:00' })
   })
 
+  it('アラームの保存中は、チェックボックスを押しても 2 回目の更新を送らない（遅れて届くオンがオフを上書きしないように）', async () => {
+    let finish: () => void = () => {}
+    handlers.onUpdate.mockImplementationOnce(() => new Promise<void>((resolve) => (finish = resolve)))
+    const props = { statuses, owners, related, canEdit: true, canDelete: true, ...handlers }
+    const { rerender } = render(<ActivityInspector activity={todo({ id: 't1' })} {...props} />)
+    fireEvent.click(screen.getByLabelText('アラーム'))
+    rerender(<ActivityInspector activity={todo({ id: 't1', is_reminder_set: true, reminder_at: '2026-12-10T09:00:00+09:00' })} {...props} />)
+    expect(screen.getByLabelText('アラーム')).toBeDisabled()
+    fireEvent.click(screen.getByLabelText('アラーム'))
+    expect(handlers.onUpdate).toHaveBeenCalledTimes(1)
+    await act(async () => finish())
+    expect(screen.getByLabelText('アラーム')).not.toBeDisabled()
+    fireEvent.click(screen.getByLabelText('アラーム'))
+    expect(handlers.onUpdate).toHaveBeenCalledTimes(2)
+    expect(handlers.onUpdate).toHaveBeenLastCalledWith({ is_reminder_set: false, reminder_at: null })
+  })
+
+  it('アラームの日時の保存中も、チェックボックスを押しても更新を送らない', async () => {
+    let finish: () => void = () => {}
+    handlers.onUpdate.mockImplementationOnce(() => new Promise<void>((resolve) => (finish = resolve)))
+    setup({}, todo({ id: 't1', is_reminder_set: true, reminder_at: '2026-12-10T09:00:00+09:00' }))
+    const input = screen.getByLabelText('アラームの日時')
+    fireEvent.change(input, { target: { value: '2026-12-09T17:30' } })
+    fireEvent.blur(input)
+    expect(handlers.onUpdate).toHaveBeenCalledTimes(1)
+    expect(screen.getByLabelText('アラーム')).toBeDisabled()
+    fireEvent.click(screen.getByLabelText('アラーム'))
+    expect(handlers.onUpdate).toHaveBeenCalledTimes(1)
+    await act(async () => finish())
+    expect(screen.getByLabelText('アラーム')).not.toBeDisabled()
+  })
+
   it('オフにすると、時刻も消して保存する', () => {
     setup({}, todo({ id: 't1', is_reminder_set: true, reminder_at: '2026-12-10T09:00:00+09:00' }))
     fireEvent.click(screen.getByLabelText('アラーム'))
