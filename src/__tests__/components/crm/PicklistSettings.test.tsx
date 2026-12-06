@@ -222,6 +222,17 @@ describe('PicklistSettings — 既定・並び', () => {
     expect(moveRow).toHaveBeenCalledWith('st1', 'down', 'st2')
   })
 
+  it('同じ順位の行を改名した直後（moveBlocked）は、上へ・下へをどちらも押せない', () => {
+    setup(
+      { stage: [stage({ api_name: 'A', label: '一番目' }), stage({ id: 'st2', api_name: 'B', label: '二番目', sort_order: 2 }), stage({ id: 'st3', api_name: 'C', label: '三番目', sort_order: 3 })] },
+      { moveBlocked: true }
+    )
+    expect(screen.getByRole('button', { name: '二番目を上へ' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '二番目を下へ' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: '二番目を上へ' }))
+    expect(moveRow).not.toHaveBeenCalled()
+  })
+
   it('並びが変わっていて断られたら（40001）、DB の理由を toast で出す', async () => {
     moveRow.mockRejectedValue({ code: '40001', message: 'picklist: ほかの操作で並びが変わっています。読み込み直してからもう一度並べ替えてください' })
     setup({ stage: [stage(), stage({ id: 'st2', api_name: 'B', label: '二番目', sort_order: 2 })] })

@@ -42,6 +42,7 @@ function PicklistRowItem({
   others,
   isFirst,
   isLast,
+  moveBlocked,
   onUpdate,
   onMove,
   onDelete,
@@ -52,6 +53,8 @@ function PicklistRowItem({
   others: PicklistRow[]
   isFirst: boolean
   isLast: boolean
+  /** 同じ順位の行を改名した直後。DB の並びに取り直すまで並べ替えない */
+  moveBlocked: boolean
   onUpdate: Update
   onMove: (id: string, direction: 'up' | 'down') => Promise<unknown>
   onDelete: (id: string) => Promise<unknown>
@@ -168,7 +171,8 @@ function PicklistRowItem({
         <button
           type="button"
           aria-label={`${name}を上へ`}
-          disabled={isFirst}
+          disabled={isFirst || moveBlocked}
+          title={moveBlocked ? '並び順を取り直しています' : undefined}
           onClick={() => void onMove(row.id, 'up')}
           className={ICON_BUTTON_CLASS}
         >
@@ -177,7 +181,8 @@ function PicklistRowItem({
         <button
           type="button"
           aria-label={`${name}を下へ`}
-          disabled={isLast}
+          disabled={isLast || moveBlocked}
+          title={moveBlocked ? '並び順を取り直しています' : undefined}
           onClick={() => void onMove(row.id, 'down')}
           className={ICON_BUTTON_CLASS}
         >
@@ -344,7 +349,7 @@ function PicklistRowItem({
 export function PicklistSettings({ spaceId, canRead }: { spaceId: string; canRead: boolean }) {
   const [kind, setKind] = useState<PicklistKind>('stage')
   // CRM を見られない人には、一覧が RLS で空になる。取りに行かず、断りだけを出す
-  const { rows, isPending, isLoadingError, isRefetchError, refetch, createRow, updateRow, deleteRow, moveRow } = useCrmPicklistSettings({
+  const { rows, isPending, isLoadingError, isRefetchError, refetch, moveBlocked, createRow, updateRow, deleteRow, moveRow } = useCrmPicklistSettings({
     spaceId,
     kind,
     enabled: canRead,
@@ -370,7 +375,7 @@ export function PicklistSettings({ spaceId, canRead }: { spaceId: string; canRea
   const handleMove = (id: string, direction: 'up' | 'down') => {
     const index = rows.findIndex((r) => r.id === id)
     const neighbor = index < 0 ? undefined : rows[direction === 'up' ? index - 1 : index + 1]
-    if (!neighbor) return Promise.resolve()
+    if (!neighbor || moveBlocked) return Promise.resolve()
     return moveRow(id, direction, neighbor.id).catch((err) => fail(err, '並べ替えられませんでした'))
   }
   const handleDelete = (id: string) => deleteRow(id).catch((err) => fail(err, '削除できませんでした'))
@@ -489,6 +494,7 @@ export function PicklistSettings({ spaceId, canRead }: { spaceId: string; canRea
               others={rows.filter((o) => o.id !== r.id)}
               isFirst={i === 0}
               isLast={i === rows.length - 1}
+              moveBlocked={!!moveBlocked}
               onUpdate={handleUpdate}
               onMove={handleMove}
               onDelete={handleDelete}

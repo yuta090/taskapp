@@ -87,6 +87,18 @@ function installFakeDb(mock: ReturnType<typeof setup>['mock'], db: { rows: Row[]
       db.rows = [...db.rows, row]
       return { data: row, error: null }
     }
+    if (name === 'rpc_crm_stage_update') {
+      const target = db.rows.find((r) => r.id === args.p_id) as Row
+      // 渡された（null でない）列だけ書き換える（DB の更新と同じ）
+      const changed = Object.fromEntries(
+        Object.entries(args)
+          .filter(([key, value]) => key !== 'p_id' && value !== null && value !== undefined)
+          .map(([key, value]) => [key.slice(2), value])
+      )
+      const updated = { ...target, ...changed }
+      db.rows = db.rows.map((r) => (r.id === updated.id ? updated : r))
+      return { data: updated, error: null }
+    }
     if (name === 'rpc_crm_stage_delete') {
       db.rows = renumber(sorted().filter((r) => r.id !== args.p_id))
       return { data: null, error: null }
@@ -575,12 +587,47 @@ describe('useCrmPicklistSettings.updateRow', () => {
     expect(cached().find((r) => r.id === 'b')?.updated_at).toBe('t1')
   })
 
-  it('既定にすると、手元の今の既定は外れる（DB が入れ替える）', async () => {
-    const { result, cached } = setup('stage', stages())
+  it('既定にする保存の途中は、共有キャッシュの既定を変えない（ほかの画面の作成が、保存前の既定を読まないため）。通ったあとに今の既定が外れる', async () => {
+    const { mock, result, cached } = setup('stage', stages())
+    let settle!: (r: MockResult) => void
+    mock.setRpc(() => new Promise<MockResult>((resolve) => (settle = resolve)))
+    let promise!: Promise<void>
     await act(async () => {
-      await result.current.updateRow('b', { isDefault: true })
+      promise = result.current.updateRow('b', { isDefault: true })
+      await flush()
+    })
+    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['a'])
+    await act(async () => {
+      settle({ data: { ...stage('b', 2), is_default: true }, error: null })
+      await promise
     })
     expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['b'])
+  })
+
+  it('既定にする保存が断られたら、共有キャッシュの既定は元のまま', async () => {
+    const { mock, result, cached } = setup('stage', stages())
+    mock.setRpc(() => ({ data: null, error: { code: '22023', message: 'picklist: 既定にできません' } }))
+    await act(async () => {
+      await result.current.updateRow('b', { isDefault: true }).catch(() => undefined)
+    })
+    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['a'])
+  })
+
+  it('有効・無効（is_active）も、保存の途中は共有キャッシュを変えない（作成で選べるフェーズが変わるため）。表示名などは先に変える', async () => {
+    const { mock, result, cached } = setup('stage', stages())
+    let settle!: (r: MockResult) => void
+    mock.setRpc(() => new Promise<MockResult>((resolve) => (settle = resolve)))
+    let promise!: Promise<void>
+    await act(async () => {
+      promise = result.current.updateRow('b', { isActive: false, label: '提案' })
+      await flush()
+    })
+    expect(cached().find((r) => r.id === 'b')).toMatchObject({ is_active: true, label: '提案' })
+    await act(async () => {
+      settle({ data: { ...stage('b', 2), is_active: false, label: '提案' }, error: null })
+      await promise
+    })
+    expect(cached().find((r) => r.id === 'b')).toMatchObject({ is_active: false, label: '提案' })
   })
 
   it('失敗したら、この更新で変えた列だけ戻して例外を投げる（既定の入れ替えも戻る）', async () => {
@@ -678,6 +725,52 @@ describe('useCrmPicklistSettings.updateRow（名前の変更）', () => {
     expect(leadInvalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.searchOf('leads', SPACE) })
   })
 
+  it('フェーズの名前を変えたら、横断検索（商談の stage_name を出す）のキャッシュも取り直す', async () => {
+    const { result, qc } = setup('stage', stages())
+    const invalidate = vi.spyOn(qc, 'invalidateQueries')
+    await act(async () => {
+      await result.current.updateRow('b', { apiName: '調査' })
+    })
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.globalSearchAll(SPACE) })
+  })
+
+  it('同じ順位の行を改名した直後は、DB の順で取り直すまで並べ替えられない。取り直したら DB の順になり、並べ替えられる', async () => {
+    // a, b, c が同じ順位。a を z に改名すると、DB の順は b, c, z（api_name 順）。画面は z, b, c のまま
+    const rows = [stage('a', 1), stage('b', 1), stage('c', 1)]
+    const { mock, db, result, order, qc } = setup('stage', rows, () => {}, true)
+    installFakeDb(mock, db)
+    await waitFor(() => expect(qc.isFetching()).toBe(0))
+    expect(result.current.moveBlocked).toBe(false)
+    let openList!: () => void
+    db.listGate = new Promise<void>((resolve) => (openList = resolve))
+    await act(async () => {
+      await result.current.updateRow('a', { apiName: 'z' })
+    })
+    expect(order()).toEqual(['a', 'b', 'c'])
+    expect(result.current.moveBlocked).toBe(true)
+    await act(async () => {
+      db.listGate = null
+      openList()
+    })
+    await waitFor(() => expect(result.current.moveBlocked).toBe(false))
+    expect(result.current.rows.map((r) => r.id)).toEqual(['b', 'c', 'a'])
+    await act(async () => {
+      await result.current.moveRow('b', 'up', 'c').catch(() => undefined)
+    })
+    expect(mock.rpcCalls.at(-1)?.name).toBe('rpc_crm_stage_update')
+  })
+
+  it('順位が違う行の改名や、改名でない更新では、並べ替えを止めない', async () => {
+    const { mock, db, result, qc } = setup('stage', [stage('a', 1), stage('b', 2), stage('c', 3)], () => {}, true)
+    installFakeDb(mock, db)
+    await waitFor(() => expect(qc.isFetching()).toBe(0))
+    await act(async () => {
+      await result.current.updateRow('a', { apiName: 'z' })
+      await result.current.updateRow('b', { label: '提案' })
+    })
+    expect(result.current.moveBlocked).toBe(false)
+  })
+
   it('名前の変更が重複で失敗しても、一覧の名前は元に戻り、商談の一覧は触らず取り直さない', async () => {
     const { mock, result, qc, cached } = setup('stage', stages(), (client) => {
       client.setQueryData(crmQueryKeys.opportunities(SPACE), [opp('o1', 'b', 77)])
@@ -718,8 +811,8 @@ describe('useCrmPicklistSettings（続けて保存する）', () => {
       await Promise.resolve()
       await Promise.resolve()
     })
-    // 画面は先に C が既定。通信はまだ B の 1 つだけ
-    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['c'])
+    // 通信はまだ B の 1 つだけ。既定は保存が通るまで変えない
+    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['a'])
     expect(mock.rpcCalls.map((c) => (c.args as { p_id: string }).p_id)).toEqual(['b'])
     await act(async () => {
       settles[0]({ data: { ...stage('b', 2), is_default: true }, error: null })
@@ -728,6 +821,7 @@ describe('useCrmPicklistSettings（続けて保存する）', () => {
       await Promise.resolve()
     })
     expect(mock.rpcCalls.map((c) => (c.args as { p_id: string }).p_id)).toEqual(['b', 'c'])
+    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['b'])
     await act(async () => {
       settles[1]({ data: { ...stage('c', 3), is_default: true }, error: null })
       await second
@@ -753,7 +847,7 @@ describe('useCrmPicklistSettings（続けて保存する）', () => {
       await Promise.resolve()
       await Promise.resolve()
     })
-    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['c'])
+    expect(cached().filter((r) => r.is_default).map((r) => r.id)).toEqual(['a'])
     await act(async () => {
       settles[1]({ data: { ...stage('c', 3), is_default: true }, error: null })
       await second

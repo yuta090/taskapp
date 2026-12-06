@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isCancelledError, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
@@ -57,6 +57,8 @@ export interface UseCrmPicklistSettingsResult {
   isRefetchError: boolean
   /** 一覧を取り直す */
   refetch: () => void
+  /** 同じ順位の行を改名した直後。DB の並びに取り直すまで、並べ替えられない */
+  moveBlocked: boolean
   error: Error | null
   /** 足す。DB が決める id・並びが要るので、返ってきてから一覧に足す（失敗は例外） */
   createRow: (input: CreatePicklistRowInput) => Promise<PicklistRow>
@@ -110,13 +112,20 @@ function argName(field: string): string {
 function renameTargets(kind: PicklistKind, spaceId: string): ReadonlyArray<readonly unknown[]> {
   switch (kind) {
     case 'stage':
-      return [crmQueryKeys.opportunities(spaceId), crmQueryKeys.searchOf('opportunities', spaceId)]
+      return [crmQueryKeys.opportunities(spaceId), crmQueryKeys.searchOf('opportunities', spaceId), crmQueryKeys.globalSearchAll(spaceId)]
     case 'lead_status':
       return [crmQueryKeys.leadsAll(spaceId), crmQueryKeys.searchOf('leads', spaceId)]
     case 'task_status':
       return [crmQueryKeys.activities(spaceId), crmQueryKeys.openActivities(spaceId)]
   }
 }
+
+/**
+ * 保存が通るまで、共有キャッシュに入れない列。
+ * 商談・リード・ToDo を作る画面は、このキャッシュの既定・有効・終了などの印を読んで値を決める。
+ * 先に変えると、DB が断った変更を前提に作ってしまう（閉じたフェーズで商談を作るなど）
+ */
+const SAVED_ONLY_FIELDS: ReadonlyArray<keyof UpdatePicklistRowPatch> = ['isDefault', 'isActive', 'isClosed', 'isWon', 'isPostWin', 'isConverted']
 
 function queryKeyOf(kind: PicklistKind, spaceId: string): readonly unknown[] {
   switch (kind) {
@@ -258,15 +267,36 @@ export function useCrmPicklistSettings({
 
   const queueKey = `${spaceId}:${kind}`
 
+  // 同じ順位の行を改名すると、DB の並びは画面の並びとずれる。DB の並びに取り直すまで、並べ替えを止める
+  const [blockedKey, setBlockedKey] = useState<string | null>(null)
+  const blockedKeyRef = useRef<string | null>(null)
+  const markMoveBlocked = useCallback(() => {
+    blockedKeyRef.current = queueKey
+    setBlockedKey(queueKey)
+  }, [queueKey])
+  /** 保存が残っておらず、一覧が DB から取り直せているなら、並べ替えを止めるのをやめる */
+  const releaseMoveBlockIfFresh = useCallback(() => {
+    if (blockedKeyRef.current !== queueKey || saveQueues.has(queueKey)) return
+    const state = queryClient.getQueryState(queryKey)
+    if (!state || state.status !== 'success' || state.fetchStatus !== 'idle' || state.isInvalidated) return
+    blockedKeyRef.current = null
+    setBlockedKey(null)
+  },
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  [queryClient, queueKey, kind, spaceId])
+
   /** 保存が全部終わったとき、選択肢の一覧を DB に合わせ直す */
   const settle = useCallback(
     (slot: SaveSlot, refetch = true): boolean => {
       const drained = slot.finish()
-      if (drained && refetch) void queryClient.invalidateQueries({ queryKey })
+      if (drained && refetch) {
+        const refetched = queryClient.invalidateQueries({ queryKey })
+        if (blockedKeyRef.current === queueKey) void refetched.then(releaseMoveBlockIfFresh)
+      }
       return drained
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [queryClient, kind, spaceId]
+    [queryClient, kind, spaceId, queueKey, releaseMoveBlockIfFresh]
   )
 
   /**
@@ -331,23 +361,24 @@ export function useCrmPicklistSettings({
         if (!before) return
 
         // この更新で変える列だけ、前の値を控える（通信中に直した別の列を戻さないため）
+        // 既定・有効・終了などの印は、保存が通ってから入れる（先に入れると、ほかの画面の作成が、断られる前の値を読む）
         const fields = UPDATE_FIELDS[kind].filter((f) => patch[f] !== undefined)
         const optimistic: Record<string, unknown> = { updated_at: localTimestamp() }
         const revert: Record<string, unknown> = { updated_at: before.updated_at }
+        const savedOnly: Record<string, unknown> = {}
         for (const f of fields) {
           const column = PATCH_COLUMNS[f]
+          if (SAVED_ONLY_FIELDS.includes(f)) {
+            savedOnly[column] = patch[f]
+            continue
+          }
           optimistic[column] = patch[f]
           revert[column] = (before as unknown as Record<string, unknown>)[column]
         }
-        // 既定にすると、DB が今の既定を外す
-        const demotedIds = patch.isDefault === true ? current.filter((r) => r.id !== id && r.is_default).map((r) => r.id) : []
         const renamed = patch.apiName !== undefined && patch.apiName !== before.api_name
-        patchList((list) =>
-          list.map((r) => {
-            if (r.id === id) return { ...r, ...optimistic } as PicklistRow
-            return demotedIds.includes(r.id) ? ({ ...r, is_default: false } as PicklistRow) : r
-          })
-        )
+        // 同じ順位の行を改名すると、DB の並び（順位・名前の順）が画面とずれる
+        const tiedRename = renamed && current.some((r) => r.id !== id && r.sort_order === before.sort_order)
+        patchList((list) => list.map((r) => (r.id === id ? ({ ...r, ...optimistic } as PicklistRow) : r)))
 
         await slot.previous
         const args: Record<string, unknown> = { p_id: id }
@@ -355,16 +386,17 @@ export function useCrmPicklistSettings({
         const { data: row, error: rpcError } = await supabase.rpc(`${RPC_PREFIX[kind]}_update`, args)
         if (rpcError) {
           // もっと新しい保存が出ているときは戻さない（その保存の画面を壊さない。最後の取り直しで DB に合う）
-          if (slot.isNewest()) {
-            patchList((list) =>
-              list.map((r) => {
-                if (r.id === id) return { ...r, ...revert } as PicklistRow
-                return demotedIds.includes(r.id) ? ({ ...r, is_default: true } as PicklistRow) : r
-              })
-            )
-          }
+          if (slot.isNewest()) patchList((list) => list.map((r) => (r.id === id ? ({ ...r, ...revert } as PicklistRow) : r)))
           throw rpcError
         }
+        // 通ったので、印を入れる。既定にしたときは、DB が今の既定を外している
+        patchList((list) =>
+          list.map((r) => {
+            if (r.id === id) return { ...r, ...savedOnly } as PicklistRow
+            return patch.isDefault === true && r.is_default ? ({ ...r, is_default: false } as PicklistRow) : r
+          })
+        )
+        if (tiedRename) markMoveBlocked()
         // もっと新しい保存が出ているときは、返ってきた行で上書きしない（その保存が先に反映した画面を、古い値で戻さないため）
         const saved = row as PicklistRow | null
         if (saved && slot.isNewest()) patchList((list) => list.map((r) => (r.id === id ? ({ ...r, ...saved } as PicklistRow) : r)))
@@ -377,7 +409,7 @@ export function useCrmPicklistSettings({
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [cancelInFlightList, kind, patchList, queryClient, queueKey, settle, spaceId, supabase]
+    [cancelInFlightList, kind, markMoveBlocked, patchList, queryClient, queueKey, settle, spaceId, supabase]
   )
 
   const deleteRow = useCallback(
@@ -467,13 +499,14 @@ export function useCrmPicklistSettings({
       isPending: !!spaceId && isPending && !data,
       isLoadingError,
       isRefetchError,
-      refetch: () => void refetch(),
+      refetch: () => void refetch().then(releaseMoveBlockIfFresh),
+      moveBlocked: blockedKey === queueKey,
       error: error ?? null,
       createRow,
       updateRow,
       deleteRow,
       moveRow,
     }),
-    [rows, spaceId, isPending, data, isLoadingError, isRefetchError, refetch, error, createRow, updateRow, deleteRow, moveRow]
+    [rows, spaceId, isPending, data, isLoadingError, isRefetchError, refetch, releaseMoveBlockIfFresh, blockedKey, queueKey, error, createRow, updateRow, deleteRow, moveRow]
   )
 }

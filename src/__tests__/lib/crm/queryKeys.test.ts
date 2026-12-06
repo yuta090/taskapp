@@ -61,6 +61,11 @@ describe('選択肢（フェーズ・リード状況・ToDo の状況）のキ�
     expect(crmQueryKeys.leadStatuses(S)).not.toEqual(['crm', 'lead-statuses', S, 'v1'])
     expect(crmQueryKeys.taskStatuses(S)).not.toEqual(['crm', 'task-statuses', S, 'v1'])
   })
+  it('横断検索のキーの先頭（space まで）は、その space の横断検索すべてに当たり、種類別のサーバー検索には当たらない', () => {
+    const prefix = crmQueryKeys.globalSearchAll(S)
+    expect(crmQueryKeys.globalSearch(S, 'abc').slice(0, prefix.length)).toEqual([...prefix])
+    expect(crmQueryKeys.search('leads', S, 'abc').slice(0, prefix.length)).not.toEqual([...prefix])
+  })
   it('サーバー検索のキーの先頭（種類・space まで）は、その種類の検索結果すべてに当たる', () => {
     const prefix = crmQueryKeys.searchOf('leads', S)
     expect(crmQueryKeys.search('leads', S, 'abc', 'converted').slice(0, prefix.length)).toEqual([...prefix])
