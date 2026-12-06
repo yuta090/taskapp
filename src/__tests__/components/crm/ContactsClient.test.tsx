@@ -131,6 +131,7 @@ vi.mock('@/lib/hooks/useCrmLeads', () => ({
 }))
 vi.mock('@/lib/hooks/useCrmCustomFieldDefs', () => ({
   useCrmCustomFieldDefs: () => ({ defs: [], defsOf: () => [], isPending: false, isLoadingError: false, error: null }),
+  useCrmCustomFieldDefsLoader: () => async () => [],
 }))
 vi.mock('@/lib/hooks/useCrmCustomFieldValue', () => ({ useCrmCustomFieldValue: () => vi.fn() }))
 vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({
@@ -629,19 +630,20 @@ describe('ContactsClient — 上限を超えた space のサーバー検索', ()
 const mockDownload = vi.fn()
 vi.mock('@/lib/crm/download', () => ({ downloadTextFile: (...a: unknown[]) => mockDownload(...a) }))
 
-function exportedCsv() {
+async function exportedCsv() {
+  await waitFor(() => expect(mockDownload).toHaveBeenCalled())
   const [fileName, text] = mockDownload.mock.calls[0] as [string, string]
   const [headers, ...rows] = parseCsv(text)
   return { fileName, headers, rows, cell: (row: number, header: string) => rows[row][headers.indexOf(header)] }
 }
 
 describe('ContactsClient — CSV で書き出す', () => {
-  it('いま出ている行の全件を書き出す。取引先は uuid と名前の両方が入る', () => {
+  it('いま出ている行の全件を書き出す。取引先は uuid と名前の両方が入る', async () => {
     setup()
     const button = screen.getByRole('button', { name: 'CSV で書き出す' })
     expect(button).toHaveAttribute('title', expect.stringContaining('3 件'))
     fireEvent.click(button)
-    const { fileName, headers, rows, cell } = exportedCsv()
+    const { fileName, headers, rows, cell } = await exportedCsv()
     expect(fileName).toMatch(/^crm-contact-\d{8}-\d{4}\.csv$/)
     expect(rows).toHaveLength(3)
     const taro = rows.findIndex((_, i) => cell(i, 'LastName') === '田中')
@@ -651,11 +653,11 @@ describe('ContactsClient — CSV で書き出す', () => {
     expect(headers.indexOf('AccountId')).toBeLessThan(headers.indexOf('Account.Name'))
   })
 
-  it('検索で絞った行だけを書き出す', () => {
+  it('検索で絞った行だけを書き出す', async () => {
     setup()
     fireEvent.change(screen.getByRole('searchbox', { name: '責任者を絞り込む' }), { target: { value: '佐藤' } })
     fireEvent.click(screen.getByRole('button', { name: 'CSV で書き出す' }))
-    expect(exportedCsv().rows).toHaveLength(1)
+    expect((await exportedCsv()).rows).toHaveLength(1)
   })
 
   it('0 件のときは押せない。見るだけの人は押せる', () => {

@@ -43,6 +43,7 @@ vi.mock('@/lib/hooks/useCrmLeads', () => ({
 }))
 vi.mock('@/lib/hooks/useCrmCustomFieldDefs', () => ({
   useCrmCustomFieldDefs: () => ({ defs: [], defsOf: () => [], isPending: false, isLoadingError: false, error: null }),
+  useCrmCustomFieldDefsLoader: () => async () => [],
 }))
 vi.mock('@/lib/hooks/useCrmCustomFieldValue', () => ({ useCrmCustomFieldValue: () => vi.fn() }))
 vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({ useCrmLeadStatuses: (...a: unknown[]) => mockLeadStatuses(...a) }))
@@ -598,32 +599,33 @@ describe('LeadsClient — 上限を超えた space のサーバー検索', () =>
 const mockDownload = vi.fn()
 vi.mock('@/lib/crm/download', () => ({ downloadTextFile: (...a: unknown[]) => mockDownload(...a) }))
 
-function exportedCsv() {
+async function exportedCsv() {
+  await waitFor(() => expect(mockDownload).toHaveBeenCalled())
   const [fileName, text] = mockDownload.mock.calls[0] as [string, string]
   const [headers, ...rows] = parseCsv(text)
   return { fileName, headers, rows, cell: (row: number, header: string) => rows[row][headers.indexOf(header)] }
 }
 
 describe('LeadsClient — CSV で書き出す', () => {
-  it('いま出ている行の全件を書き出す', () => {
+  it('いま出ている行の全件を書き出す', async () => {
     setup()
     const button = screen.getByRole('button', { name: 'CSV で書き出す' })
     expect(button).toHaveAttribute('title', expect.stringContaining('3 件'))
     fireEvent.click(button)
-    const { fileName, rows, cell } = exportedCsv()
+    const { fileName, rows, cell } = await exportedCsv()
     expect(fileName).toMatch(/^crm-lead-\d{8}-\d{4}\.csv$/)
     expect(rows).toHaveLength(3)
     const suzuki = rows.findIndex((_, i) => cell(i, 'Id') === 'l1')
     expect(cell(suzuki, 'Company')).toBe('株式会社アルファ')
   })
 
-  it('「取引開始済みも」を付けても、取引開始済みの行は書き出さない（注記を出す）', () => {
+  it('「取引開始済みも」を付けても、取引開始済みの行は書き出さない（注記を出す）', async () => {
     setup()
     expect(screen.queryByText('取引開始済みのリードは書き出しません')).toBeNull()
     fireEvent.click(screen.getByLabelText(/取引開始済みも/))
     expect(screen.getByText('取引開始済みのリードは書き出しません')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'CSV で書き出す' }))
-    const { rows, cell } = exportedCsv()
+    const { rows, cell } = await exportedCsv()
     expect(rows).toHaveLength(3)
     expect(rows.map((_, i) => cell(i, 'Id'))).not.toContain('l9')
   })

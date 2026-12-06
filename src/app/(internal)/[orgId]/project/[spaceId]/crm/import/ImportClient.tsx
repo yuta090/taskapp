@@ -71,6 +71,18 @@ const PRIMARY_BUTTON =
 const SECONDARY_BUTTON =
   'h-8 rounded-md px-3 text-xs font-medium bg-surface text-gray-700 border border-gray-200 hover:bg-gray-50 disabled:opacity-50 transition-colors'
 
+/** RPC に送る行。予行の結果はこれに結び付けて持ち、確定は同じものだけを送る */
+interface PreparedImport {
+  rows: ImportRow[]
+  rowNumbers: number[]
+  cellErrors: Array<{ row: number; header: string; message: string; kind?: 'reference' }>
+}
+
+/** 確定が取り込めなかった記録。入力を変えても消さず、送ったファイル名を添えて出す */
+type CommitFailure =
+  | { fileName: string; kind: 'rows'; res: ImportResult; rowNumbers: number[] }
+  | { fileName: string; kind: 'network'; message: string }
+
 function readFileBytes(file: File): Promise<Uint8Array> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
@@ -110,7 +122,12 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
   // 別のプロジェクトから移す: Id と uuid の参照列を取り込まない（uuid は元の space の行を指すため）
   const [moveMode, setMoveMode] = useState(false)
   const [matchOverride, setMatchOverride] = useState<MatchMode | null>(null)
-  const [result, setResult] = useState<ImportResult | null>(null)
+  // 予行の結果。送った行（source）と一緒に持ち、いまの入力と同じときだけ確定できる
+  const [preview, setPreview] = useState<{ res: ImportResult; source: PreparedImport } | null>(null)
+  const result = preview?.res ?? null
+  const [commitFailure, setCommitFailure] = useState<CommitFailure | null>(null)
+  // ファイルを読んでいる間は、前のファイルの行で予行・確定を送らせない
+  const [loading, setLoading] = useState(false)
   const [done, setDone] = useState<ImportResult | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const [running, setRunning] = useState(false)
@@ -119,7 +136,7 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
   const schema = SF_SCHEMAS[sobject]
 
   const clearOutcome = useCallback(() => {
-    setResult(null)
+    setPreview(null)
     setFailure(null)
   }, [])
 
@@ -160,6 +177,7 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
       const seq = (readSeq.current += 1)
       clearOutcome()
       setMatchOverride(null)
+      setLoading(true)
       try {
         const { text, encoding } = decodeCsvBytes(await readFileBytes(picked))
         if (seq !== readSeq.current) return
@@ -178,6 +196,8 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
         if (seq !== readSeq.current) return
         setFile(null)
         setFileError(errorText(err, 'ファイルを読めませんでした'))
+      } finally {
+        if (seq === readSeq.current) setLoading(false)
       }
     },
     [clearOutcome, mapHeaders, moveMode, sobject]
@@ -205,11 +225,11 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
       : defaultMode
 
   // RPC に送る行。空の行・取り込む値が 1 つも無い行は送らず、元の行番号を控える（失敗の行番号を元のファイルに合わせる）
-  const prepared = useMemo(() => {
+  const prepared = useMemo((): PreparedImport => {
     const rows: ImportRow[] = []
     const rowNumbers: number[] = []
     // 定義の型に変えられないセル（送る前に画面に出す。1 つでもあれば送らせない）
-    const cellErrors: Array<{ row: number; header: string; message: string; kind?: 'reference' }> = []
+    const cellErrors: PreparedImport['cellErrors'] = []
     if (!file) return { rows, rowNumbers, cellErrors }
     const defs = defsOf(sobject)
     file.rows.forEach((cells, index) => {
@@ -229,7 +249,7 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
 
   const tooMany = !!file?.truncated || prepared.rows.length > IMPORT_MAX_ROWS
   const canRun =
-    !!file && prepared.rows.length > 0 && !tooMany && !running && !defsPending && !defsError && prepared.cellErrors.length === 0
+    !!file && prepared.rows.length > 0 && !tooMany && !running && !loading && !defsPending && !defsError && prepared.cellErrors.length === 0
 
   // いまの入力（ファイル・列の対応・対象・照合・移すモード）で作った行。送ったときと変わっていたら、その応答は捨てる
   const latestPrepared = useRef(prepared)
@@ -239,15 +259,22 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
 
   const runImport = useCallback(
     async (commit: boolean) => {
-      if (running) return
+      if (running || loading) return
       // 行のエラーが 1 件でもあるうちは送らない（ボタンの無効化をすり抜けても止める）
       if (prepared.cellErrors.length > 0) return
+      // 確定は、予行で確かめた入力と同じときだけ送る
+      if (commit && preview?.source !== prepared) {
+        setFailure('予行のあとで、ファイルや設定が変わりました。もう一度、予行から始めてください')
+        return
+      }
       const sent = prepared
+      const fileName = file?.name ?? ''
       // ファイルを選び直した直後（読み込みの途中）も、送ったときと変わった扱いにする
       const sentSeq = readSeq.current
       const isCurrent = () => latestPrepared.current === sent && readSeq.current === sentSeq
       setRunning(true)
       setFailure(null)
+      setCommitFailure(null)
       try {
         const res = await run({
           sobject,
@@ -257,18 +284,24 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
         })
         if (commit && res.committed) {
           // 実際に取り込まれたものは、入力が変わっていても完了として知らせる
-          setResult(null)
+          setPreview(null)
           setDone(res)
+        } else if (commit) {
+          // 取り込めなかった確定は、入力が変わっていても捨てない（全件が巻き戻っている）
+          setPreview(null)
+          setCommitFailure({ fileName, kind: 'rows', res, rowNumbers: sent.rowNumbers })
         } else if (isCurrent()) {
-          setResult(res)
+          setPreview({ res, source: sent })
         }
       } catch (err) {
-        if (isCurrent()) setFailure(errorText(err, '取り込みに失敗しました'))
+        const message = errorText(err, '取り込みに失敗しました')
+        if (commit) setCommitFailure({ fileName, kind: 'network', message })
+        else if (isCurrent()) setFailure(message)
       } finally {
         setRunning(false)
       }
     },
-    [running, run, sobject, prepared, mode, schema.match.value]
+    [running, loading, run, sobject, prepared, preview, file, mode, schema.match.value]
   )
 
   const reset = useCallback(() => {
@@ -277,9 +310,11 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
     setFileError(null)
     setTargets([])
     setMatchOverride(null)
-    setResult(null)
+    setPreview(null)
     setDone(null)
     setFailure(null)
+    setCommitFailure(null)
+    setLoading(false)
   }, [])
 
   // チェックの確認が済んで、編集のチェックが無いときだけ止める（確認中は断定しない。本体の判定は DB）
@@ -514,6 +549,42 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
                   {failure}
                 </p>
               )}
+              {commitFailure && (
+                <div data-testid="crm-import-commit-failure" role="alert" className="rounded-md border border-red-200 px-4 py-3 space-y-2">
+                  {commitFailure.kind === 'rows' ? (
+                    <>
+                      <p className="text-xs font-semibold text-red-600">{`「${commitFailure.fileName}」は取り込めませんでした`}</p>
+                      <p className="text-xs text-gray-600">
+                        1 行でも取り込めないと、何も取り込まれません。この取り込みは全件が巻き戻っていて、何も保存されていません。ファイルを直して、もう一度選んでください。
+                        行番号は、見出しの次の行を 1 行目として数えています。
+                      </p>
+                      {commitFailure.res.errors.length > 0 && (
+                        <>
+                          <span data-testid="crm-import-failed" className="text-xs font-semibold text-red-600">
+                            {`取り込めない ${commitFailure.res.errors.length}${commitFailure.res.errors.length >= ERROR_LIST_LIMIT ? ' 件以上' : ' 件'}`}
+                          </span>
+                          <ul data-testid="crm-import-errors" className="max-h-64 overflow-y-auto divide-y divide-gray-100 border border-gray-100 rounded-md">
+                            {commitFailure.res.errors.map((e, i) => (
+                              <li key={i} className="flex items-baseline gap-3 px-3 py-1.5 text-xs">
+                                <span className="w-16 flex-shrink-0 text-gray-500 tabular-nums">{`${commitFailure.rowNumbers[e.row - 1] ?? e.row} 行目`}</span>
+                                <span className="text-gray-900">{describeImportError(e.code, e.message)}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-xs font-semibold text-red-600">{`「${commitFailure.fileName}」の取り込みが、通信エラーで終わりました`}</p>
+                      <p className="text-xs text-gray-600">
+                        保存されたかどうか分かりません。一覧を開いて、取り込めているかを確かめてから、必要ならもう一度取り込んでください。
+                      </p>
+                      <p className="text-xs text-gray-500">{commitFailure.message}</p>
+                    </>
+                  )}
+                </div>
+              )}
 
               {result && (
                 <div data-testid="crm-import-result" className="rounded-md border border-gray-200 px-4 py-3 space-y-3">
@@ -559,9 +630,17 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
                           すでにある {result.updated} 件を書き換えます。もとに戻せないので、内容を確かめてから取り込んでください。
                         </p>
                       )}
-                      <button type="button" disabled={running} onClick={() => void runImport(true)} className={PRIMARY_BUTTON}>
+                      <button
+                        type="button"
+                        disabled={running || loading || preview?.source !== prepared}
+                        onClick={() => void runImport(true)}
+                        className={PRIMARY_BUTTON}
+                      >
                         取り込む
                       </button>
+                      {preview?.source !== prepared && (
+                        <p className="text-xs text-gray-600">予行のあとで、ファイルや設定が変わりました。もう一度、予行から始めてください。</p>
+                      )}
                     </div>
                   )}
                 </div>

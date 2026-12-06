@@ -7,6 +7,7 @@ import { createClient } from '@/lib/supabase/client'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
 import { sortCustomFieldDefs, type CustomFieldDataType, type CustomFieldSobject } from '@/lib/crm/customFields'
 import { localTimestamp } from '@/lib/crm/time'
+import { DEFAULT_STALE_TIME_MS } from '@/lib/query/constants'
 import type { CrmCustomFieldDef } from '@/types/database'
 
 // 読み込み中に毎レンダー新しい [] を返すと、呼び出し側の useMemo / useEffect の依存が毎回変わるため共有定数にする
@@ -60,6 +61,23 @@ async function fetchDefs(supabase: SupabaseClient, spaceId: string): Promise<Crm
     .order('api_name', { ascending: true })
   if (error) throw error
   return (data ?? []) as CrmCustomFieldDef[]
+}
+
+/**
+ * 定義を「押したときに」取る関数を返す（一覧を開いただけでは通信しない）。
+ * useCrmCustomFieldDefs と同じ queryKey・staleTime なので、キャッシュが新しければ通信せず、取れるまで待つ。失敗は例外。
+ */
+export function useCrmCustomFieldDefsLoader(spaceId: string): () => Promise<CrmCustomFieldDef[]> {
+  const queryClient = useQueryClient()
+  return useCallback(
+    () =>
+      queryClient.fetchQuery<CrmCustomFieldDef[]>({
+        queryKey: crmQueryKeys.customFieldDefs(spaceId),
+        queryFn: () => fetchDefs(createClient() as unknown as SupabaseClient, spaceId),
+        staleTime: DEFAULT_STALE_TIME_MS,
+      }),
+    [queryClient, spaceId]
+  )
 }
 
 /**

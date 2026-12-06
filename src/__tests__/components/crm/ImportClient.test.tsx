@@ -479,6 +479,107 @@ describe('応答を待っている間に入力を変えたとき', () => {
   })
 })
 
+describe('ファイルの読み込み中', () => {
+  /** 次に選ぶファイルの読み込みを、テストの側で終わらせるまで止める */
+  function holdNextRead() {
+    const original = FileReader.prototype.readAsArrayBuffer
+    let finish: () => void = () => {}
+    const spy = vi.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (this: FileReader, blob: Blob) {
+      finish = () => original.call(this, blob)
+    })
+    return {
+      finish: () => finish(),
+      restore: () => spy.mockRestore(),
+    }
+  }
+
+  it('読み込み中は予行を押せない。終わったら押せる（前のファイルの「取り込む」は出ない）', async () => {
+    setup()
+    await choose(csvFile('Name\nA\n'))
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    expect(await screen.findByRole('button', { name: '取り込む' })).toBeInTheDocument()
+    const hold = holdNextRead()
+    fireEvent.change(screen.getByLabelText('CSV ファイルを選ぶ'), { target: { files: [csvFile('Name\nB\n', 'b.csv')] } })
+    expect(screen.getByRole('button', { name: '予行' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: '取り込む' })).toBeNull()
+    hold.finish()
+    await waitFor(() => expect(screen.getByRole('button', { name: '予行' })).toBeEnabled())
+    expect(screen.queryByRole('button', { name: '取り込む' })).toBeNull()
+    hold.restore()
+  })
+
+  it('B を選ぶ → 前のファイル（A）の応答が先に届く → B の読み込み完了、の順でも、A の結果で B を確定できない', async () => {
+    setup()
+    await choose(csvFile('Name\nA\n'))
+    let releaseA: (v: unknown) => void = () => {}
+    mockRun.mockReturnValueOnce(new Promise((resolve) => (releaseA = resolve)))
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    await waitFor(() => expect(mockRun).toHaveBeenCalledTimes(1))
+    const hold = holdNextRead()
+    fireEvent.change(screen.getByLabelText('CSV ファイルを選ぶ'), { target: { files: [csvFile('Name\nB\n', 'b.csv')] } })
+    releaseA(okPreview)
+    await waitFor(() => expect(screen.queryByText('確認しています')).toBeNull())
+    hold.finish()
+    await waitFor(() => expect(screen.getByRole('button', { name: '予行' })).toBeEnabled())
+    expect(screen.queryByTestId('crm-import-result')).toBeNull()
+    expect(screen.queryByRole('button', { name: '取り込む' })).toBeNull()
+    expect(mockRun).toHaveBeenCalledTimes(1)
+    hold.restore()
+  })
+
+  it('予行のあとに、行の組み立てが変わったら（定義が読み込み直された）、確定は止めて予行からやり直させる', async () => {
+    const view = setup()
+    await choose(csvFile('Name\nA\n'))
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    const commit = await screen.findByRole('button', { name: '取り込む' })
+    expect(commit).toBeEnabled()
+    setDefs([])
+    view.rerender(<ImportClient orgId={ORG} spaceId={SPACE} />)
+    expect(screen.getByRole('button', { name: '取り込む' })).toBeDisabled()
+    expect(screen.getByText(/予行のあとで、ファイルや設定が変わりました/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '取り込む' }))
+    expect(mockRun).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('確定が取り込めなかったとき', () => {
+  async function previewThenHoldCommit() {
+    setup()
+    await choose(csvFile('Name,Phone\nA,03\n', 'customers.csv'))
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    const commit = await screen.findByRole('button', { name: '取り込む' })
+    let settle: (v: unknown) => void = () => {}
+    let fail: (e: unknown) => void = () => {}
+    mockRun.mockReturnValueOnce(new Promise((resolve, reject) => ((settle = resolve), (fail = reject))))
+    fireEvent.click(commit)
+    await waitFor(() => expect(mockRun).toHaveBeenCalledTimes(2))
+    // 待っている間に設定を変える
+    fireEvent.change(screen.getByLabelText('「Phone」の取り込み先'), { target: { value: 'skip' } })
+    return { settle, fail }
+  }
+
+  it('行のエラーで巻き戻ったら、設定を変えていても消さず、ファイル名と「何も保存されていません」を出す', async () => {
+    const { settle } = await previewThenHoldCommit()
+    settle({ inserted: 0, updated: 0, errors: [{ row: 1, code: '23505', message: 'x' }], committed: false })
+    const box = await screen.findByTestId('crm-import-commit-failure')
+    expect(box).toHaveTextContent('customers.csv')
+    expect(box).toHaveTextContent('何も保存されていません')
+    expect(within(box).getByTestId('crm-import-failed')).toBeInTheDocument()
+    expect(screen.queryByTestId('crm-import-done')).toBeNull()
+  })
+
+  it('通信エラーで終わったら、ファイル名と「保存されたか分からない・一覧で確かめる」を出す', async () => {
+    const { fail } = await previewThenHoldCommit()
+    fail(new Error('Failed to fetch'))
+    const box = await screen.findByTestId('crm-import-commit-failure')
+    expect(box).toHaveTextContent('customers.csv')
+    expect(box).toHaveTextContent('保存されたかどうか分かりません')
+    expect(box).toHaveTextContent('一覧')
+    expect(box).not.toHaveTextContent('何も保存されていません')
+    expect(box).toHaveTextContent('Failed to fetch')
+  })
+})
+
 describe('取り込む', () => {
   it('同じ行を p_commit=true で送り、終わったら一覧へ戻るリンクを出す', async () => {
     setup()

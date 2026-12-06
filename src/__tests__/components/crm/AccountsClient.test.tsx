@@ -129,6 +129,7 @@ vi.mock('@/lib/hooks/useCrmLeads', () => ({
 }))
 vi.mock('@/lib/hooks/useCrmCustomFieldDefs', () => ({
   useCrmCustomFieldDefs: () => ({ defs: [], defsOf: () => [], isPending: false, isLoadingError: false, error: null }),
+  useCrmCustomFieldDefsLoader: () => async () => [],
 }))
 vi.mock('@/lib/hooks/useCrmCustomFieldValue', () => ({ useCrmCustomFieldValue: () => vi.fn() }))
 vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({
@@ -609,19 +610,20 @@ describe('AccountsClient — 上限を超えた space のサーバー検索', ()
 const mockDownload = vi.fn()
 vi.mock('@/lib/crm/download', () => ({ downloadTextFile: (...a: unknown[]) => mockDownload(...a) }))
 
-function exportedCsv() {
+async function exportedCsv() {
+  await waitFor(() => expect(mockDownload).toHaveBeenCalled())
   const [fileName, text] = mockDownload.mock.calls[0] as [string, string]
   const [headers, ...rows] = parseCsv(text)
   return { fileName, headers, rows, cell: (row: number, header: string) => rows[row][headers.indexOf(header)] }
 }
 
 describe('AccountsClient — CSV で書き出す', () => {
-  it('いま出ている行（アーカイブを除いた 2 件）を、件数つきのボタンから書き出す。親取引先の名前も入る', () => {
+  it('いま出ている行（アーカイブを除いた 2 件）を、件数つきのボタンから書き出す。親取引先の名前も入る', async () => {
     setup({ accounts: [...ACCOUNTS, acc({ id: 'a4', name: '子会社', parent_id: 'a1' })] })
     const button = screen.getByRole('button', { name: 'CSV で書き出す' })
     expect(button).toHaveAttribute('title', expect.stringContaining('3 件'))
     fireEvent.click(button)
-    const { fileName, headers, rows, cell } = exportedCsv()
+    const { fileName, headers, rows, cell } = await exportedCsv()
     expect(fileName).toMatch(/^crm-account-\d{8}-\d{4}\.csv$/)
     expect(rows.map((_, i) => cell(i, 'Name')).sort()).toEqual(['子会社', '株式会社アルファ', 'ベータ商事'].sort())
     const child = rows.findIndex((_, i) => cell(i, 'Name') === '子会社')
@@ -630,11 +632,11 @@ describe('AccountsClient — CSV で書き出す', () => {
     expect(headers.indexOf('ParentId')).toBeLessThan(headers.indexOf('Parent.Name'))
   })
 
-  it('検索で絞った行だけを書き出す', () => {
+  it('検索で絞った行だけを書き出す', async () => {
     setup()
     fireEvent.change(screen.getByRole('searchbox', { name: '取引先を絞り込む' }), { target: { value: 'ベータ' } })
     fireEvent.click(screen.getByRole('button', { name: 'CSV で書き出す' }))
-    const { rows, cell } = exportedCsv()
+    const { rows, cell } = await exportedCsv()
     expect(rows.map((_, i) => cell(i, 'Name'))).toEqual(['ベータ商事'])
   })
 
