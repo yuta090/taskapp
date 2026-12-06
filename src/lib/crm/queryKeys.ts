@@ -5,6 +5,7 @@
  * 形が変わったら ACCOUNTS_KEY_VERSION を上げる（永続キャッシュ＝IndexedDB に古い形が残るため）。
  * 絞り込み（担当・検索語）はキーに入れない。手元の全件に useMemo で当てる（画面ごとに取り直さない）。
  */
+import type { SfObjectName } from '@/lib/crm/sf/schema'
 
 /** 取引先の一覧の形が変わったら上げる */
 export const ACCOUNTS_KEY_VERSION = 'v1'
@@ -73,4 +74,23 @@ export const crmQueryKeys = {
    */
   search: (kind: string, spaceId: string, query: string, scope = '') =>
     ['crm', 'search', kind, spaceId, SEARCH_KEY_VERSION, scope, query] as const,
+}
+
+/**
+ * CSV を取り込んだあとに古くする一覧のキー。種類ごとの一覧（リードは未変換と取引開始済みの両方、
+ * ToDo は全件と未完了だけ）。取り込みは行を足すだけで、ほかの一覧の形は変えない。
+ */
+export function crmImportInvalidateKeys(spaceId: string, sobject: SfObjectName): ReadonlyArray<readonly unknown[]> {
+  switch (sobject) {
+    case 'Account':
+      return [crmQueryKeys.accounts(spaceId)]
+    case 'Contact':
+      return [crmQueryKeys.contacts(spaceId)]
+    case 'Opportunity':
+      return [crmQueryKeys.opportunities(spaceId)]
+    case 'Lead':
+      return [crmQueryKeys.leadsAll(spaceId)]
+    case 'Task':
+      return [crmQueryKeys.activities(spaceId), crmQueryKeys.openActivities(spaceId)]
+  }
 }

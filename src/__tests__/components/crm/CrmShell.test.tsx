@@ -19,7 +19,8 @@ vi.mock('@/lib/hooks/useCrmAccess', () => ({
     return { canRead: !!r, canWrite: !!r?.can_write }
   },
 }))
-vi.mock('next/navigation', () => ({ usePathname: () => '/o1/project/s1/crm/accounts' }))
+const mockPathname = vi.fn()
+vi.mock('next/navigation', () => ({ usePathname: () => mockPathname() }))
 vi.mock('@/components/announcement/AnnouncementBell', () => ({ AnnouncementBell: () => null }))
 
 const MESSAGE = '権限がありません（組織の管理者に依頼してください）'
@@ -34,6 +35,7 @@ function setup() {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mockPathname.mockReturnValue('/o1/project/s1/crm/accounts')
   mockPerms.mockReturnValue({ enabledForOrg: true, canManage: false, meId: 'u1' })
   mockMine.mockReturnValue({ rows: [{ space_id: 's1', can_write: false }], isPending: false, isLoadingError: false })
 })
@@ -95,5 +97,58 @@ describe('CrmShell', () => {
     mockMine.mockReturnValue({ rows: [], isPending: false, isLoadingError: true })
     setup()
     expect(screen.getByTestId('child')).toBeInTheDocument()
+  })
+
+  describe('取り込みの入口', () => {
+    const canWrite = () =>
+      mockMine.mockReturnValue({ rows: [{ space_id: 's1', can_write: true }], isPending: false, isLoadingError: false })
+
+    it('編集のチェックが無い人には出さない', () => {
+      setup()
+      expect(screen.queryByRole('link', { name: '取り込み' })).toBeNull()
+    })
+
+    it('編集のチェックがある人には、タブの右端に「取り込み」を出す', () => {
+      canWrite()
+      setup()
+      const labels = within(screen.getByRole('navigation', { name: '営業のタブ' }))
+        .getAllByRole('link')
+        .map((a) => a.textContent)
+      expect(labels).toEqual(['ToDo', '商談', 'リード', '取引先', '責任者', '取り込み'])
+    })
+
+    it.each([
+      ['todos', 'Task'],
+      ['opportunities', 'Opportunity'],
+      ['leads', 'Lead'],
+      ['accounts', 'Account'],
+      ['contacts', 'Contact'],
+    ])('今のタブが %s なら ?object=%s を付ける', (tab, object) => {
+      canWrite()
+      mockPathname.mockReturnValue(`/o1/project/s1/crm/${tab}`)
+      setup()
+      expect(screen.getByRole('link', { name: '取り込み' })).toHaveAttribute('href', `/o1/project/s1/crm/import?object=${object}`)
+    })
+
+    it('タブ以外（営業の最初のページなど）では、?object= を付けない', () => {
+      canWrite()
+      mockPathname.mockReturnValue('/o1/project/s1/crm')
+      setup()
+      expect(screen.getByRole('link', { name: '取り込み' })).toHaveAttribute('href', '/o1/project/s1/crm/import')
+    })
+
+    it('取り込みのページを開いているときは、どのタブもアクティブにならない（取り込みがアクティブ）', () => {
+      canWrite()
+      mockPathname.mockReturnValue('/o1/project/s1/crm/import')
+      setup()
+      const nav = within(screen.getByRole('navigation', { name: '営業のタブ' }))
+      for (const name of ['ToDo', '商談', 'リード', '取引先', '責任者']) {
+        expect(nav.getByRole('link', { name })).not.toHaveAttribute('aria-current')
+      }
+      const link = nav.getByRole('link', { name: '取り込み' })
+      expect(link).toHaveAttribute('aria-current', 'page')
+      // 取り込みのページの中では、今開いている種類を引き継がず、?object= は付けない
+      expect(link).toHaveAttribute('href', '/o1/project/s1/crm/import')
+    })
   })
 })

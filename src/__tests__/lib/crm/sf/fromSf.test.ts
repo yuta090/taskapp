@@ -1,0 +1,335 @@
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { describe, expect, it } from 'vitest'
+import {
+  CUSTOM_TARGET,
+  SKIP_TARGET,
+  autoMapHeader,
+  autoMapHeaders,
+  convertRow,
+  convertRows,
+  fieldTarget,
+  normalizeBoolean,
+  normalizeDate,
+  normalizeDatetime,
+  normalizeNumber,
+  type MappingTarget,
+} from '@/lib/crm/sf/fromSf'
+import { SF_OBJECT_NAMES, SF_SCHEMAS } from '@/lib/crm/sf/schema'
+
+const UUID = '0b7a2c1e-5d34-4a52-9f0e-3c6a1d8e4b21'
+
+/** 見出しをそのまま自動判定の結果で変換する */
+function convertAuto(sobject: Parameters<typeof autoMapHeaders>[0], headers: string[], cells: string[]) {
+  return convertRow(sobject, headers, cells, autoMapHeaders(sobject, headers))
+}
+
+describe('normalizeDate', () => {
+  it.each([
+    ['2026/10/5', '2026-10-05'],
+    ['2026-10-05', '2026-10-05'],
+    ['2026年10月5日', '2026-10-05'],
+    ['2026年1月31日', '2026-01-31'],
+    ['２０２６／１０／５', '2026-10-05'],
+    ['2026.10.5', '2026-10-05'],
+    ['20261005', '2026-10-05'],
+    ['2026-10-05T09:00:00.000+0000', '2026-10-05'],
+    ['2026/10/05 9:30', '2026-10-05'],
+    [' 2026/10/5 ', '2026-10-05'],
+  ])('%s → %s', (input, expected) => {
+    expect(normalizeDate(input)).toBe(expected)
+  })
+
+  it('存在しない日付・読めない値は、そのまま返す（DB が「値の形が違います」で断る）', () => {
+    expect(normalizeDate('2026/02/30')).toBe('2026/02/30')
+    expect(normalizeDate('2026/13/01')).toBe('2026/13/01')
+    expect(normalizeDate('来月')).toBe('来月')
+  })
+
+  it('うるう年の 2/29 は通す', () => {
+    expect(normalizeDate('2028/2/29')).toBe('2028-02-29')
+    expect(normalizeDate('2027/2/29')).toBe('2027/2/29')
+  })
+})
+
+describe('normalizeDatetime', () => {
+  it('SF の形（+0000）は時差にコロンを付ける', () => {
+    expect(normalizeDatetime('2026-10-05T09:00:00.000+0000')).toBe('2026-10-05T09:00:00+00:00')
+    expect(normalizeDatetime('2026-10-05T09:00:00Z')).toBe('2026-10-05T09:00:00+00:00')
+    expect(normalizeDatetime('2026-10-05T09:00:00+09:00')).toBe('2026-10-05T09:00:00+09:00')
+  })
+  it('時差が無いものは日本時間として読む', () => {
+    expect(normalizeDatetime('2026/10/5 9:30')).toBe('2026-10-05T09:30:00+09:00')
+    expect(normalizeDatetime('2026年10月5日')).toBe('2026-10-05T00:00:00+09:00')
+  })
+  it('読めない値はそのまま返す', () => {
+    expect(normalizeDatetime('そのうち')).toBe('そのうち')
+    expect(normalizeDatetime('2026/10/5 25:00')).toBe('2026/10/5 25:00')
+  })
+})
+
+describe('normalizeNumber', () => {
+  it.each([
+    ['1,200,000', 1200000],
+    ['¥1,200,000', 1200000],
+    ['￥３００円', 300],
+    ['1200000円', 1200000],
+    ['１２３', 123],
+    ['-5', -5],
+    ['−5', -5],
+    ['12.5', 12.5],
+    ['50%', 50],
+    ['0', 0],
+  ])('%s → %s', (input, expected) => {
+    expect(normalizeNumber(input)).toBe(expected)
+  })
+  it('数に読めない値はそのまま返す', () => {
+    expect(normalizeNumber('未定')).toBe('未定')
+    expect(normalizeNumber('1.2.3')).toBe('1.2.3')
+  })
+})
+
+describe('normalizeBoolean', () => {
+  it.each(['true', 'TRUE', '1', 'はい', '○', '〇', 'yes'])('%s → true', (v) => {
+    expect(normalizeBoolean(v)).toBe(true)
+  })
+  it.each(['false', 'FALSE', '0', 'いいえ', '×', 'no'])('%s → false', (v) => {
+    expect(normalizeBoolean(v)).toBe(false)
+  })
+  it('読めない値はそのまま返す', () => {
+    expect(normalizeBoolean('たぶん')).toBe('たぶん')
+  })
+})
+
+describe('autoMapHeader（対応表の自動判定）', () => {
+  it('SF の項目名（大文字小文字は無視）で判定する', () => {
+    expect(autoMapHeader('Account', 'Name')).toEqual(fieldTarget('Name'))
+    expect(autoMapHeader('Account', 'name')).toEqual(fieldTarget('Name'))
+    expect(autoMapHeader('Account', 'BILLINGCITY')).toEqual(fieldTarget('BillingCity'))
+    expect(autoMapHeader('Opportunity', 'Account.Name')).toEqual(fieldTarget('Account.Name'))
+  })
+  it('日本語ラベルで判定する', () => {
+    expect(autoMapHeader('Account', '取引先名')).toEqual(fieldTarget('Name'))
+    expect(autoMapHeader('Contact', '姓（フリガナ）')).toEqual(fieldTarget('LastNameKana__c'))
+    expect(autoMapHeader('Opportunity', '完了予定日')).toEqual(fieldTarget('CloseDate'))
+    expect(autoMapHeader('Task', '件名')).toEqual(fieldTarget('Subject'))
+  })
+  it('前後の空白と BOM は無視する', () => {
+    expect(autoMapHeader('Account', ' Name ')).toEqual(fieldTarget('Name'))
+    expect(autoMapHeader('Account', '﻿Id')).toEqual(fieldTarget('Id'))
+  })
+  it('読み取り専用の項目は取り込まない', () => {
+    expect(autoMapHeader('Opportunity', 'IsClosed')).toEqual(SKIP_TARGET)
+    expect(autoMapHeader('Lead', 'ConvertedDate')).toEqual(SKIP_TARGET)
+    expect(autoMapHeader('Contact', 'Name')).toEqual(SKIP_TARGET)
+    expect(autoMapHeader('Account', 'CreatedDate')).toEqual(SKIP_TARGET)
+  })
+  it('知らない見出しで __c で終わるものは、カスタム項目として保存する', () => {
+    expect(autoMapHeader('Account', 'Region__c')).toEqual(CUSTOM_TARGET)
+    expect(autoMapHeader('Account', 'region__C')).toEqual(CUSTOM_TARGET)
+  })
+  it('それ以外の知らない見出しは取り込まない', () => {
+    expect(autoMapHeader('Account', 'Foo')).toEqual(SKIP_TARGET)
+    expect(autoMapHeader('Account', '')).toEqual(SKIP_TARGET)
+  })
+  it('ほかの種類の項目は判定しない（Account に Company は無い）', () => {
+    expect(autoMapHeader('Account', 'Company')).toEqual(SKIP_TARGET)
+    expect(autoMapHeader('Lead', 'Company')).toEqual(fieldTarget('Company'))
+  })
+  it('見出しの配列を順に判定する', () => {
+    expect(autoMapHeaders('Account', ['Id', 'Name', 'X__c', 'IsDeleted'])).toEqual([
+      fieldTarget('Id'),
+      fieldTarget('Name'),
+      CUSTOM_TARGET,
+      SKIP_TARGET,
+    ])
+  })
+})
+
+describe('convertRow: Id', () => {
+  it('uuid は id、それ以外の空でない値は sf_id', () => {
+    expect(convertAuto('Account', ['Id', 'Name'], [UUID, 'A'])).toEqual({ id: UUID, name: 'A' })
+    expect(convertAuto('Account', ['Id', 'Name'], [UUID.toUpperCase(), 'A'])).toEqual({ id: UUID, name: 'A' })
+    expect(convertAuto('Account', ['Id', 'Name'], ['0015g00000AbCdEAAV', 'A'])).toEqual({ sf_id: '0015g00000AbCdEAAV', name: 'A' })
+  })
+  it('空の Id は鍵ごと落とす', () => {
+    expect(convertAuto('Account', ['Id', 'Name'], ['', 'A'])).toEqual({ name: 'A' })
+  })
+})
+
+describe('convertRow: 空のセルと値の整え方', () => {
+  it('空のセル・空白だけのセルは、鍵ごと落とす（既存の値を上書きしない）', () => {
+    expect(convertAuto('Account', ['Name', 'Phone', 'Industry'], ['A', '', '  '])).toEqual({ name: 'A' })
+  })
+  it('文字は前後の空白を取る', () => {
+    expect(convertAuto('Account', ['Name'], ['  株式会社A　'])).toEqual({ name: '株式会社A' })
+  })
+  it('日付・数値・真偽・日時を型に合わせて整える', () => {
+    expect(
+      convertAuto(
+        'Opportunity',
+        ['Name', 'Amount', 'CloseDate', 'Probability'],
+        ['案件', '¥1,200,000', '2026/10/5', '50%']
+      )
+    ).toEqual({ name: '案件', amount: 1200000, close_date: '2026-10-05', probability: 50 })
+    expect(convertAuto('Task', ['Subject', 'IsReminderSet', 'ReminderDateTime'], ['電話', 'はい', '2026/10/5 9:30'])).toEqual({
+      subject: '電話',
+      is_reminder_set: true,
+      reminder_at: '2026-10-05T09:30:00+09:00',
+    })
+  })
+  it('読めない日付・数値はそのまま送る（DB が行ごとに断る）', () => {
+    expect(convertAuto('Opportunity', ['Name', 'Amount', 'CloseDate'], ['案件', '未定', '来月'])).toEqual({
+      name: '案件',
+      amount: '未定',
+      close_date: '来月',
+    })
+  })
+  it('全部空の行は空のオブジェクト', () => {
+    expect(convertAuto('Account', ['Name', 'Phone'], ['', ''])).toEqual({})
+  })
+  it('セルが足りない行も読める', () => {
+    expect(convertAuto('Account', ['Name', 'Phone'], ['A'])).toEqual({ name: 'A' })
+  })
+})
+
+describe('convertRow: 担当（OwnerId）', () => {
+  it('uuid なら owner_id', () => {
+    expect(convertAuto('Account', ['Name', 'OwnerId'], ['A', UUID])).toEqual({ name: 'A', owner_id: UUID })
+  })
+  it('uuid でなければ custom_fields.OwnerId__orig に残す', () => {
+    expect(convertAuto('Account', ['Name', 'OwnerId'], ['A', '0055g00000XyZ12AAB'])).toEqual({
+      name: 'A',
+      custom_fields: { OwnerId__orig: '0055g00000XyZ12AAB' },
+    })
+  })
+})
+
+describe('convertRow: 参照', () => {
+  it('取引先: ParentId / Parent.Name → parent_ref', () => {
+    expect(convertAuto('Account', ['Name', 'ParentId'], ['A', '0015g00000AbCdEAAV'])).toEqual({ name: 'A', parent_ref: '0015g00000AbCdEAAV' })
+    expect(convertAuto('Account', ['Name', 'Parent.Name'], ['A', '親社'])).toEqual({ name: 'A', parent_ref: '親社' })
+  })
+  it('責任者・商談: AccountId / Account.Name → account_ref', () => {
+    expect(convertAuto('Contact', ['LastName', 'AccountId'], ['山田', UUID])).toEqual({ last_name: '山田', account_ref: UUID })
+    expect(convertAuto('Contact', ['LastName', 'Account.Name'], ['山田', '株式会社A'])).toEqual({ last_name: '山田', account_ref: '株式会社A' })
+    expect(convertAuto('Opportunity', ['Name', 'AccountId'], ['案件', '0015g00000AbCdEAAV'])).toEqual({
+      name: '案件',
+      account_ref: '0015g00000AbCdEAAV',
+    })
+    expect(convertAuto('Opportunity', ['Name', 'Account.Name'], ['案件', '株式会社A'])).toEqual({ name: '案件', account_ref: '株式会社A' })
+  })
+  it('ToDo の WhatId: 先頭 006 は商談、それ以外は取引先', () => {
+    expect(convertAuto('Task', ['Subject', 'WhatId'], ['電話', '0065g00000OppAAAZ'])).toEqual({
+      subject: '電話',
+      what_opportunity_ref: '0065g00000OppAAAZ',
+    })
+    expect(convertAuto('Task', ['Subject', 'WhatId'], ['電話', '0015g00000AbCdEAAV'])).toEqual({
+      subject: '電話',
+      what_account_ref: '0015g00000AbCdEAAV',
+    })
+  })
+  it('ToDo の WhatId が uuid なら、先頭が 006 でも取引先として送る', () => {
+    expect(convertAuto('Task', ['Subject', 'WhatId'], ['電話', '006a2c1e-5d34-4a52-9f0e-3c6a1d8e4b21'])).toEqual({
+      subject: '電話',
+      what_account_ref: '006a2c1e-5d34-4a52-9f0e-3c6a1d8e4b21',
+    })
+  })
+  it('ToDo の WhoId: 先頭 00Q はリード、それ以外は責任者', () => {
+    expect(convertAuto('Task', ['Subject', 'WhoId'], ['電話', '00Q5g00000LeadAAA'])).toEqual({
+      subject: '電話',
+      who_lead_ref: '00Q5g00000LeadAAA',
+    })
+    expect(convertAuto('Task', ['Subject', 'WhoId'], ['電話', '0035g00000ConAAAZ'])).toEqual({
+      subject: '電話',
+      who_contact_ref: '0035g00000ConAAAZ',
+    })
+  })
+  it('ToDo の Account.Name / Opportunity.Name / Who.Email / Contact.Email', () => {
+    expect(convertAuto('Task', ['Subject', 'Account.Name'], ['電話', '株式会社A'])).toEqual({ subject: '電話', what_account_ref: '株式会社A' })
+    expect(convertAuto('Task', ['Subject', 'Opportunity.Name'], ['電話', '案件'])).toEqual({ subject: '電話', what_opportunity_ref: '案件' })
+    expect(convertAuto('Task', ['Subject', 'Who.Email'], ['電話', 'a@example.com'])).toEqual({ subject: '電話', who_contact_ref: 'a@example.com' })
+    expect(convertAuto('Task', ['Subject', 'Contact.Email'], ['電話', 'a@example.com'])).toEqual({ subject: '電話', who_contact_ref: 'a@example.com' })
+  })
+  it('同じ参照の鍵に当たる列が複数あるときは、先に出た空でない列を使う', () => {
+    expect(convertAuto('Contact', ['LastName', 'AccountId', 'Account.Name'], ['山田', '', '株式会社A'])).toEqual({
+      last_name: '山田',
+      account_ref: '株式会社A',
+    })
+    expect(convertAuto('Contact', ['LastName', 'AccountId', 'Account.Name'], ['山田', UUID, '株式会社A'])).toEqual({
+      last_name: '山田',
+      account_ref: UUID,
+    })
+  })
+})
+
+describe('convertRow: カスタム項目と取り込まない列', () => {
+  it('知らない __c の列は custom_fields へ（キーはそのまま）', () => {
+    expect(convertAuto('Account', ['Name', 'Region__c', 'Rank__c'], ['A', '関東', ''])).toEqual({
+      name: 'A',
+      custom_fields: { Region__c: '関東' },
+    })
+  })
+  it('画面で「カスタム項目として保存」を選んだ列も custom_fields へ', () => {
+    const targets: MappingTarget[] = [fieldTarget('Name'), CUSTOM_TARGET]
+    expect(convertRow('Account', ['Name', '地域'], ['A', '関東'], targets)).toEqual({
+      name: 'A',
+      custom_fields: { 地域: '関東' },
+    })
+  })
+  it('「取り込まない」は落とす', () => {
+    const targets: MappingTarget[] = [fieldTarget('Name'), SKIP_TARGET]
+    expect(convertRow('Account', ['Name', 'Phone'], ['A', '03-0000'], targets)).toEqual({ name: 'A' })
+  })
+  it('OwnerId__orig と custom_fields が同時にあっても 1 つのオブジェクトにまとめる', () => {
+    expect(convertAuto('Account', ['Name', 'OwnerId', 'Region__c'], ['A', '0055g00000XyZ12AAB', '関東'])).toEqual({
+      name: 'A',
+      custom_fields: { OwnerId__orig: '0055g00000XyZ12AAB', Region__c: '関東' },
+    })
+  })
+  it('画面で別の項目に割り当て直せる（見出しが SF 名でなくても）', () => {
+    const targets: MappingTarget[] = [fieldTarget('Name'), fieldTarget('Phone')]
+    expect(convertRow('Account', ['会社', 'TEL'], ['A', '03-1111-2222'], targets)).toEqual({ name: 'A', phone: '03-1111-2222' })
+  })
+})
+
+describe('convertRows', () => {
+  it('行ごとに変換する', () => {
+    const headers = ['Name', 'Phone']
+    const targets = autoMapHeaders('Account', headers)
+    expect(
+      convertRows('Account', headers, [['A', '1'], ['B', '2']], targets)
+    ).toEqual([
+      { name: 'A', phone: '1' },
+      { name: 'B', phone: '2' },
+    ])
+  })
+})
+
+describe('全項目: 出力の鍵が DB の許可リストに入る', () => {
+  function allowList(): Record<string, { cols: string[]; refs: string[] }> {
+    const sql = readFileSync(path.resolve(process.cwd(), 'supabase/migrations/20261206102008_crm_import.sql'), 'utf8')
+    const out: Record<string, { cols: string[]; refs: string[] }> = {}
+    const re = /when '(\w+)' then\s+v_table := '(\w+)';\s+v_cols := array\[([\s\S]*?)\];\s+v_refs := array\[([\s\S]*?)\]/g
+    const names = (s: string) => Array.from(s.matchAll(/'(\w+)'/g)).map((m) => m[1])
+    for (const m of sql.matchAll(re)) out[m[1]] = { cols: names(m[3]), refs: names(m[4]) }
+    return out
+  }
+  const sample: Record<string, string> = {
+    text: 'x',
+    number: '10',
+    date: '2026/10/5',
+    datetime: '2026/10/5 9:00',
+    boolean: 'はい',
+    ref: 'x',
+  }
+  it.each(SF_OBJECT_NAMES.map((n) => [n]))('%s', (name) => {
+    const allowed = new Set([...allowList()[name].cols, ...allowList()[name].refs, 'id', 'sf_id', 'custom_fields'])
+    for (const field of SF_SCHEMAS[name].fields) {
+      const value = field.sf === 'Id' || field.sf === 'OwnerId' ? UUID : sample[field.type]
+      const row = convertRow(name, [field.sf], [value], [fieldTarget(field.sf)])
+      expect(Object.keys(row).length, `${name}.${field.sf}`).toBeGreaterThan(0)
+      for (const key of Object.keys(row)) expect(allowed.has(key), `${name}.${field.sf} → ${key}`).toBe(true)
+    }
+  })
+})
