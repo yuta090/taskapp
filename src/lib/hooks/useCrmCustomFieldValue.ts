@@ -23,10 +23,14 @@ interface RowWithCustomFields {
   updated_at?: string
 }
 
-/** custom_fields の持ち主の行（一覧のキャッシュの 1 行）から、1 つのキーの今の値を引く */
+/**
+ * custom_fields の持ち主の行（一覧のキャッシュの 1 行）から、1 つのキーの今の値を引く。
+ * 画面（splitCustomFieldValues）と同じく、定義の名前のキーを先に読み、無ければ綴り違いのキーを読む
+ */
 function currentValueOf(row: RowWithCustomFields | undefined, key: string): unknown {
   const fields = row?.custom_fields
   if (fields === null || typeof fields !== 'object' || Array.isArray(fields)) return undefined
+  if (Object.prototype.hasOwnProperty.call(fields, key)) return (fields as Record<string, unknown>)[key]
   const lower = key.toLowerCase()
   for (const [k, v] of Object.entries(fields as Record<string, unknown>)) {
     if (k.toLowerCase() === lower) return v
@@ -44,6 +48,8 @@ interface SaveState {
   lastOkSeq: number
   /** 一番新しい保存が失敗して戻した（古い保存が遅れて成功したら、画面を合わせ直す） */
   rolledBack: boolean
+  /** 最後に出した保存の通信が終わると解ける（次の保存は、これを待ってから送る） */
+  tail: Promise<void>
 }
 const saveStates = new Map<string, SaveState>()
 
@@ -54,6 +60,8 @@ const saveStates = new Map<string, SaveState>()
  *   （通信中に直した別の項目は消さない）。行が無い・書けない（取引開始済みのリード）ときの null も失敗として扱う
  * - 同じ行・同じ項目の保存には、出した順に番号を付ける。戻すのは、その保存が一番新しいときだけ
  *   （A→B→C と続けて出し、C が先に成功してから B が失敗しても、値は C のまま）
+ * - 同じ行・同じ項目の通信は、出した順に 1 つずつ送る（前の保存の通信が終わるまで、次は送らない。
+ *   B→C と出したとき、C が B より先に DB へ着いて、あとから B で上書きされるのを防ぐ）。画面は待たずに先に反映する
  * - 書き終えたら一覧に「古い」印だけ付け、取り直しはしない
  */
 export function useCrmCustomFieldValue({ spaceId }: UseCrmCustomFieldValueOptions) {
@@ -84,7 +92,7 @@ export function useCrmCustomFieldValue({ spaceId }: UseCrmCustomFieldValueOption
       const stateKey = `${spaceId}:${sobject}:${id}:${apiName.toLowerCase()}`
       let state = saveStates.get(stateKey)
       if (!state) {
-        state = { seq: 0, inflight: 0, lastOk: readCurrent(), lastOkSeq: 0, rolledBack: false }
+        state = { seq: 0, inflight: 0, lastOk: readCurrent(), lastOkSeq: 0, rolledBack: false, tail: Promise.resolve() }
         saveStates.set(stateKey, state)
       }
       const mySeq = ++state.seq
@@ -92,10 +100,18 @@ export function useCrmCustomFieldValue({ spaceId }: UseCrmCustomFieldValueOption
       state.rolledBack = false
       const st = state
 
+      // 前の保存の通信が終わるのを待つ印（自分の通信が終わったら解く）。これも await の前に付ける
+      const previous = st.tail
+      let release!: () => void
+      st.tail = new Promise<void>((resolve) => {
+        release = resolve
+      })
+
       let finished = false
       const finish = () => {
         if (finished) return
         finished = true
+        release()
         st.inflight -= 1
         if (st.inflight === 0 && saveStates.get(stateKey) === st) saveStates.delete(stateKey)
       }
@@ -134,6 +150,7 @@ export function useCrmCustomFieldValue({ spaceId }: UseCrmCustomFieldValueOption
       }
 
       try {
+        await previous
         const { data, error } = await supabase.rpc('crm_merge_custom_fields', {
           p_space: spaceId,
           p_object: sobject,

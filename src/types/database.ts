@@ -2185,6 +2185,18 @@ export interface Database {
         /** 定義の型・選択肢に合わない値があれば 22023（custom_field_invalid: 項目名: 理由）。合えば何も返さない */
         Returns: undefined
       }
+      crm_update_record: {
+        Args: {
+          p_space: string
+          p_object: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          p_id: string
+          p_std?: Json | null
+          p_set?: Json | null
+          p_remove?: string[] | null
+        }
+        /** 標準の列（許可リストの列だけ）と独自の項目を 1 回で書く。更新後の行。行が無い・書けないときは null。独自の項目が外れたら 22023 で、列も書かない */
+        Returns: Json | null
+      }
       rpc_crm_custom_field_def_reorder: {
         Args: {
           p_space: string

@@ -9,7 +9,11 @@
  * - 読めない日付・数値・真偽は、そのまま送る。DB が行ごとに「値の形が違います」で断る
  * - 同じ鍵に当たる列が複数あるときは、先に出た空でない列を使う
  * - 時差の無い日時は日本時間として読む
+ * - 定義のあるカスタム項目の列（見出しが API 名と大文字小文字を除いて一致）は、定義の型にして送る
+ *   （数・通貨・割合 → 数／チェック → 真偽／日付・日時 → 受け付ける形）。変えられないセルは送る前に行のエラーにする。
+ *   定義の無い列は文字のまま
  */
+import { validateCustomFieldValue, type CustomFieldDefShape } from '@/lib/crm/customFields'
 import { findFieldByLabel, findFieldBySfName, findReadOnlyByName, type SfField, type SfObjectName } from '@/lib/crm/sf/schema'
 
 /** 列ごとの取り込み先 */
@@ -23,6 +27,27 @@ export const CUSTOM_TARGET: MappingTarget = { kind: 'custom' }
 export const fieldTarget = (sf: string): MappingTarget => ({ kind: 'field', sf })
 
 export type ImportRow = Record<string, unknown>
+
+/** 送る前に変えられなかったセル（見出しと理由） */
+export interface CellError {
+  header: string
+  message: string
+}
+
+/** 取り込み先の種類の、カスタム項目の定義（型に合わせて送るために使う） */
+export type CustomDefs = readonly CustomFieldDefShape[]
+
+// 行ごとに作り直さない（2,000 行 × 列の数だけ引くため）
+const defIndexCache = new WeakMap<CustomDefs, Map<string, CustomFieldDefShape>>()
+
+function defIndex(defs: CustomDefs): Map<string, CustomFieldDefShape> {
+  let index = defIndexCache.get(defs)
+  if (!index) {
+    index = new Map(defs.map((d) => [d.api_name.toLowerCase(), d]))
+    defIndexCache.set(defs, index)
+  }
+  return index
+}
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -118,6 +143,30 @@ function normalizeByType(field: SfField, raw: string): unknown {
   }
 }
 
+/** 定義のあるカスタム項目のセルを、定義の型の値にする。変えられなければ理由を返す（値は読めた形のまま） */
+function convertCustomCell(def: CustomFieldDefShape, raw: string): { value: unknown; error: string | null } {
+  let value: unknown = raw
+  switch (def.data_type) {
+    case 'number':
+    case 'currency':
+    case 'percent':
+      value = normalizeNumber(raw)
+      break
+    case 'checkbox':
+      value = normalizeBoolean(raw)
+      break
+    case 'date':
+      value = normalizeDate(raw)
+      break
+    case 'datetime':
+      value = normalizeDatetime(raw)
+      break
+    default:
+      break
+  }
+  return { value, error: validateCustomFieldValue(def, value) }
+}
+
 /** 対応表の初期値。見出しが SF 名（大文字小文字は無視）か日本語ラベルに一致した項目を選ぶ */
 export function autoMapHeader(sobject: SfObjectName, header: string): MappingTarget {
   const h = cleanHeader(header)
@@ -135,14 +184,28 @@ export function autoMapHeaders(sobject: SfObjectName, headers: readonly string[]
 
 /**
  * CSV の 1 行（見出しとセルを並びで対応させる）を、RPC の行にする。
- * targets は列ごとの取り込み先（headers と同じ並び）。
+ * targets は列ごとの取り込み先（headers と同じ並び）。defs を渡すと、定義のあるカスタム項目を定義の型にする。
  */
 export function convertRow(
   sobject: SfObjectName,
   headers: readonly string[],
   cells: readonly string[],
-  targets: readonly MappingTarget[]
+  targets: readonly MappingTarget[],
+  defs?: CustomDefs
 ): ImportRow {
+  return convertRowChecked(sobject, headers, cells, targets, defs).row
+}
+
+/** convertRow に加えて、定義の型に変えられなかったセルを返す（送る前に画面に出す） */
+export function convertRowChecked(
+  sobject: SfObjectName,
+  headers: readonly string[],
+  cells: readonly string[],
+  targets: readonly MappingTarget[],
+  defs?: CustomDefs
+): { row: ImportRow; errors: CellError[] } {
+  const errors: CellError[] = []
+  const index = defs && defs.length > 0 ? defIndex(defs) : null
   const out: ImportRow = {}
   const custom: Record<string, unknown> = {}
   const setOnce = (bag: Record<string, unknown>, key: string, value: unknown) => {
@@ -156,7 +219,15 @@ export function convertRow(
     if (target.kind === 'skip') continue
     if (target.kind === 'custom') {
       const key = cleanHeader(headers[i])
-      if (key !== '') setOnce(custom, key, raw)
+      if (key === '') continue
+      const def = index?.get(key.toLowerCase())
+      if (!def) {
+        setOnce(custom, key, raw)
+        continue
+      }
+      const cell = convertCustomCell(def, raw)
+      if (cell.error) errors.push({ header: key, message: cell.error })
+      setOnce(custom, def.api_name, cell.value)
       continue
     }
     const field = findFieldBySfName(sobject, target.sf)
@@ -179,14 +250,15 @@ export function convertRow(
   }
 
   if (Object.keys(custom).length > 0) out.custom_fields = custom
-  return out
+  return { row: out, errors }
 }
 
 export function convertRows(
   sobject: SfObjectName,
   headers: readonly string[],
   rows: readonly (readonly string[])[],
-  targets: readonly MappingTarget[]
+  targets: readonly MappingTarget[],
+  defs?: CustomDefs
 ): ImportRow[] {
-  return rows.map((cells) => convertRow(sobject, headers, cells, targets))
+  return rows.map((cells) => convertRow(sobject, headers, cells, targets, defs))
 }

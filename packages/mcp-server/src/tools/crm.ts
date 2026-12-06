@@ -514,12 +514,6 @@ async function resolveRef(spaceId: string, ref: CrmRefRequest): Promise<Record<s
   throw notFound('責任者・リード')
 }
 
-/** 独自の項目の値が、この space の定義の型・選択肢に合うかを DB で確かめる（合わなければ 400。何も書かない） */
-async function checkCustomFields(spaceId: string, object: CrmObjectName, set: Record<string, unknown>): Promise<void> {
-  const { error } = await getSupabaseClient().rpc('crm_check_custom_fields', { p_space: spaceId, p_object: object, p_set: set })
-  if (error) throw mapWriteError(error, 'crm_upsert (custom_fields check)')
-}
-
 export async function crmUpsert(input: z.infer<typeof crmUpsertSchema>): Promise<CrmUpsertResult> {
   const { ctx } = await checkAuth(input.spaceId, 'write', 'crm_upsert', 'crm')
   await assertCrmAccess(ctx, input.spaceId, 'write')
@@ -575,34 +569,20 @@ export async function crmUpsert(input: z.infer<typeof crmUpsertSchema>): Promise
     }
     const gone = () => new ToolUserError('レコードが見つかりません（直前に消された・取引開始済みになった可能性があります）', 404)
 
-    // 独自の項目の型・選択肢を、標準の項目を書く前に確かめる（あとで断られて、標準の項目だけ書き換わった状態にしない）
-    if (Object.keys(customSet).length > 0) await checkCustomFields(input.spaceId, plan.object, customSet)
-
-    let row: Record<string, unknown> | null = null
-    // 列の更新。独自の項目は今の値を読んで書き戻さず（同時の更新を消してしまう）、あとで DB が 1 回の更新で足し合わせる
-    if (Object.keys(payload).length > 0) {
-      let q = supabase.from(spec.table).update(payload).eq('id', existing.id).eq('space_id', input.spaceId)
-      if (isTask) q = q.eq('sobject', 'Task')
-      if (isLead) q = q.eq('is_converted', false)
-      const { data, error } = (await q.select('*').maybeSingle()) as DbResult
-      if (error) throw mapWriteError(error, 'crm_upsert (update)')
-      if (!data) throw gone()
-      row = data as Record<string, unknown>
-    }
-    if (hasCustom) {
-      const { data, error } = await supabase.rpc('crm_merge_custom_fields', {
-        p_space: input.spaceId,
-        p_object: plan.object,
-        p_id: existing.id,
-        p_set: customSet,
-        p_remove: customRemove,
-      })
-      if (error) throw mapWriteError(error, 'crm_upsert (custom_fields)')
-      if (!data) throw gone()
-      row = data as Record<string, unknown>
-    }
-    const result = row as Record<string, unknown>
-    return { success: true, operation: 'updated', Id: String(result.id), record: toSfRecord(plan.object, result) }
+    // 標準の列と独自の項目を、DB の 1 回の呼び出しで書く（独自の項目の型・選択肢が外れたら、標準の列も書かない）。
+    // 独自の項目は今の値を読んで書き戻さず（同時の更新を消してしまう）、DB が 1 回の更新で足し合わせる
+    const { data, error } = await supabase.rpc('crm_update_record', {
+      p_space: input.spaceId,
+      p_object: plan.object,
+      p_id: existing.id,
+      p_std: payload,
+      p_set: customSet,
+      p_remove: customRemove,
+    })
+    if (error) throw mapWriteError(error, 'crm_upsert (update)')
+    if (!data) throw gone()
+    const row = data as Record<string, unknown>
+    return { success: true, operation: 'updated', Id: String(row.id), record: toSfRecord(plan.object, row) }
   }
 
   const { data: space, error: spaceError } = (await supabase
@@ -632,10 +612,8 @@ export async function crmUpsert(input: z.infer<typeof crmUpsertSchema>): Promise
   if (insert.owner_id == null) insert.owner_id = ctx.userId
   if (plan.sfIdKey) insert.sf_id = plan.sfIdKey
   const custom = Object.fromEntries(Object.entries(plan.customFields).filter(([, v]) => v !== null))
-  if (Object.keys(custom).length > 0) {
-    await checkCustomFields(input.spaceId, plan.object, custom)
-    insert.custom_fields = custom
-  }
+  // 独自の項目の型・選択肢は、表の trigger が確かめる（外れたら custom_field_invalid の 400）
+  if (Object.keys(custom).length > 0) insert.custom_fields = custom
 
   const { data, error } = (await supabase.from(spec.table).insert(insert).select('*').single()) as DbResult
   if (error) throw mapWriteError(error, 'crm_upsert (insert)')

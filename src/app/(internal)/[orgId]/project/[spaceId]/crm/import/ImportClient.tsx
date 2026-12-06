@@ -6,6 +6,7 @@ import { useSearchParams } from 'next/navigation'
 import { replaceQuery } from '@/components/crm/replaceQuery'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmImport } from '@/lib/hooks/useCrmImport'
+import { useCrmCustomFieldDefs } from '@/lib/hooks/useCrmCustomFieldDefs'
 import { decodeCsvBytes, parseCsv } from '@/lib/crm/csv'
 import {
   SF_OBJECT_NAMES,
@@ -15,7 +16,7 @@ import {
 } from '@/lib/crm/sf/schema'
 import {
   autoMapHeaders,
-  convertRow,
+  convertRowChecked,
   CUSTOM_TARGET,
   fieldTarget,
   SKIP_TARGET,
@@ -97,6 +98,8 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
   const { rows: mineRows, isPending, isLoadingError } = useCrmAccessMine(orgId)
   const { canWrite } = selectMyAccess(mineRows, spaceId)
   const { run } = useCrmImport(spaceId)
+  // カスタム項目の定義。定義のある列は、定義の型にして送る（読み込めるまで送らない）
+  const { defsOf, isPending: defsPending, isLoadingError: defsError } = useCrmCustomFieldDefs({ spaceId })
 
   const initialObject = searchParams.get('object')
   const [sobject, setSobject] = useState<SfObjectName>(isSfObjectName(initialObject) ? initialObject : 'Account')
@@ -184,9 +187,13 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
   const prepared = useMemo(() => {
     const rows: ImportRow[] = []
     const rowNumbers: number[] = []
-    if (!file) return { rows, rowNumbers }
+    // 定義の型に変えられないセル（送る前に画面に出す。1 つでもあれば送らせない）
+    const cellErrors: Array<{ row: number; header: string; message: string }> = []
+    if (!file) return { rows, rowNumbers, cellErrors }
+    const defs = defsOf(sobject)
     file.rows.forEach((cells, index) => {
-      const row = convertRow(sobject, file.headers, cells, targets)
+      const { row, errors } = convertRowChecked(sobject, file.headers, cells, targets, defs)
+      for (const e of errors) cellErrors.push({ row: index + 1, ...e })
       // 「Id で照合」以外では Id を送らない（sf_id があると、DB は名前・メールでの照合に進まない）
       if (mode !== 'id') {
         delete row.id
@@ -196,11 +203,12 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
       rows.push(row)
       rowNumbers.push(index + 1)
     })
-    return { rows, rowNumbers }
-  }, [file, sobject, targets, mode])
+    return { rows, rowNumbers, cellErrors }
+  }, [file, sobject, targets, mode, defsOf])
 
   const tooMany = !!file?.truncated || prepared.rows.length > IMPORT_MAX_ROWS
-  const canRun = !!file && prepared.rows.length > 0 && !tooMany && !running
+  const canRun =
+    !!file && prepared.rows.length > 0 && !tooMany && !running && !defsPending && !defsError && prepared.cellErrors.length === 0
 
   const runImport = useCallback(
     async (commit: boolean) => {
@@ -413,6 +421,29 @@ export function ImportClient({ orgId, spaceId }: ImportClientProps) {
                 <p data-testid="crm-import-too-many" role="alert" className="text-xs text-red-600">
                   {`${file?.truncated ? `${READ_MAX_ROWS.toLocaleString('ja-JP')} 行を超えています` : `${prepared.rows.length.toLocaleString('ja-JP')} 行あります`}。1 回に取り込めるのは ${IMPORT_MAX_ROWS.toLocaleString('ja-JP')} 行までです。ファイルを分けて、1 つずつ取り込んでください。`}
                 </p>
+              )}
+              {defsError && (
+                <p role="alert" className="text-xs text-red-600">
+                  カスタム項目の定義を読めませんでした。画面を読み込み直してください。
+                </p>
+              )}
+              {prepared.cellErrors.length > 0 && (
+                <div className="space-y-1">
+                  <p className="text-xs text-gray-600">
+                    カスタム項目の型に合わないセルがあります。ファイルを直して選び直すか、その列を「取り込まない」にしてください。
+                  </p>
+                  <ul data-testid="crm-import-row-errors" className="max-h-64 overflow-y-auto divide-y divide-gray-100 border border-gray-100 rounded-md">
+                    {prepared.cellErrors.slice(0, ERROR_LIST_LIMIT).map((e, i) => (
+                      <li key={i} className="flex items-baseline gap-3 px-3 py-1.5 text-xs">
+                        <span className="w-16 flex-shrink-0 text-gray-500 tabular-nums">{`${e.row} 行目`}</span>
+                        <span className="text-gray-900">{`「${e.header}」: ${e.message}`}</span>
+                      </li>
+                    ))}
+                  </ul>
+                  {prepared.cellErrors.length > ERROR_LIST_LIMIT && (
+                    <p className="text-xs text-gray-500">先頭の {ERROR_LIST_LIMIT} 件だけを出しています。</p>
+                  )}
+                </div>
               )}
               {!tooMany && prepared.rows.length === 0 && (
                 <p className="text-xs text-gray-500">取り込む値がありません。取り込み先を選ぶと、予行を出せます。</p>

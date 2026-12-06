@@ -7,6 +7,7 @@ import {
   autoMapHeader,
   autoMapHeaders,
   convertRow,
+  convertRowChecked,
   convertRows,
   fieldTarget,
   normalizeBoolean,
@@ -290,6 +291,85 @@ describe('convertRow: カスタム項目と取り込まない列', () => {
   it('画面で別の項目に割り当て直せる（見出しが SF 名でなくても）', () => {
     const targets: MappingTarget[] = [fieldTarget('Name'), fieldTarget('Phone')]
     expect(convertRow('Account', ['会社', 'TEL'], ['A', '03-1111-2222'], targets)).toEqual({ name: 'A', phone: '03-1111-2222' })
+  })
+})
+
+describe('convertRow: 定義のあるカスタム項目は、定義の型にして送る', () => {
+  const def = (api_name: string, data_type: string, picklist_values: string[] = []) => ({
+    api_name,
+    label: api_name,
+    data_type: data_type as never,
+    picklist_values,
+    sort_order: 1,
+  })
+  const defs = [
+    def('Num__c', 'number'),
+    def('Cur__c', 'currency'),
+    def('Pct__c', 'percent'),
+    def('Flag__c', 'checkbox'),
+    def('Day__c', 'date'),
+    def('At__c', 'datetime'),
+    def('Pick__c', 'picklist', ['A', 'B 社']),
+    def('Txt__c', 'text'),
+  ]
+  const row = (headers: string[], cells: string[]) => convertRow('Account', headers, cells, autoMapHeaders('Account', headers), defs)
+
+  it('数の列の "42" は 42（数）で送る', () => {
+    expect(row(['Name', 'Num__c'], ['A', '42'])).toEqual({ name: 'A', custom_fields: { Num__c: 42 } })
+  })
+  it('通貨・割合は、カンマ・円・% を除いて数にする', () => {
+    expect(row(['Cur__c', 'Pct__c'], ['¥1,500,000', '33.3%'])).toEqual({ custom_fields: { Cur__c: 1500000, Pct__c: 33.3 } })
+  })
+  it('チェックは true / false / 1 / 0 を真偽にする', () => {
+    expect(row(['Flag__c'], ['true'])).toEqual({ custom_fields: { Flag__c: true } })
+    expect(row(['Flag__c'], ['0'])).toEqual({ custom_fields: { Flag__c: false } })
+    expect(row(['Flag__c'], ['1'])).toEqual({ custom_fields: { Flag__c: true } })
+  })
+  it('日付は YYYY-MM-DD、日時は時差つきにそろえる', () => {
+    expect(row(['Day__c', 'At__c'], ['2026/10/5', '2026-10-05T09:00:00.000+0000'])).toEqual({
+      custom_fields: { Day__c: '2026-10-05', At__c: '2026-10-05T09:00:00+00:00' },
+    })
+  })
+  it('文字・選択リストは文字のまま。見出しの大文字小文字が違っても、定義の API 名で送る', () => {
+    expect(row(['TXT__c', 'pick__C'], ['x', 'B 社'])).toEqual({ custom_fields: { Txt__c: 'x', Pick__c: 'B 社' } })
+  })
+  it('定義の無い列は文字のまま（数に見えても変えない）', () => {
+    expect(row(['Nodef__c'], ['42'])).toEqual({ custom_fields: { Nodef__c: '42' } })
+  })
+  it('定義を渡さなければ、今までどおり文字のまま', () => {
+    expect(convertAuto('Account', ['Num__c'], ['42'])).toEqual({ custom_fields: { Num__c: '42' } })
+  })
+})
+
+describe('convertRowChecked: 送る前に変えられないセルを行のエラーにする', () => {
+  const defs = [
+    { api_name: 'Num__c', label: '数', data_type: 'number' as const, picklist_values: [], sort_order: 1 },
+    { api_name: 'Flag__c', label: 'フラグ', data_type: 'checkbox' as const, picklist_values: [], sort_order: 2 },
+    { api_name: 'Day__c', label: '日', data_type: 'date' as const, picklist_values: [], sort_order: 3 },
+    { api_name: 'Pick__c', label: '選択', data_type: 'picklist' as const, picklist_values: ['A', 'B'], sort_order: 4 },
+  ]
+  const check = (headers: string[], cells: string[]) =>
+    convertRowChecked('Account', headers, cells, autoMapHeaders('Account', headers), defs)
+
+  it('変えられたら、エラーは無い', () => {
+    expect(check(['Num__c', 'Flag__c'], ['42', 'false'])).toEqual({ row: { custom_fields: { Num__c: 42, Flag__c: false } }, errors: [] })
+  })
+  it('数に読めないセルは、見出し・理由つきのエラー', () => {
+    const r = check(['Num__c'], ['abc'])
+    expect(r.errors).toEqual([{ header: 'Num__c', message: '数で渡してください' }])
+  })
+  it('真偽・日付・選択肢に合わないセルもエラー（複数あれば全部）', () => {
+    const r = check(['Flag__c', 'Day__c', 'Pick__c'], ['たぶん', '2026-02-30', 'C'])
+    expect(r.errors.map((e) => e.header)).toEqual(['Flag__c', 'Day__c', 'Pick__c'])
+    expect(r.errors[2].message).toContain('選択肢')
+  })
+  it('空のセルは落とすので、エラーにしない', () => {
+    expect(check(['Num__c'], ['']).errors).toEqual([])
+  })
+  it('定義の無い列・標準の項目の読めない値は、エラーにしない（今までどおり DB が断る）', () => {
+    const r = convertRowChecked('Account', ['Nodef__c', 'AnnualRevenue'], ['abc', 'abc'], autoMapHeaders('Account', ['Nodef__c', 'AnnualRevenue']), defs)
+    expect(r.errors).toEqual([])
+    expect(r.row).toMatchObject({ custom_fields: { Nodef__c: 'abc' }, annual_revenue: 'abc' })
   })
 })
 

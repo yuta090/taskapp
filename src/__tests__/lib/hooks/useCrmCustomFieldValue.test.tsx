@@ -100,30 +100,48 @@ describe('useCrmCustomFieldValue', () => {
     expect(shown()).toBe('A')
   })
 
-  it('A→B→C で、C が成功してから B が失敗しても、値は C のまま（古い失敗で戻さない）', async () => {
-    const { mock, save, shown } = setup('A0')
+  it('B→C と続けて保存しても、C は B の通信が終わるまで送らない（出した順に 1 つずつ）', async () => {
+    const { mock, save, shown } = setup('A')
     const pending = deferredRpc(mock)
-    const results: unknown[] = []
+    const results: Array<{ ok: boolean }> = []
     await act(async () => {
-      void save('Account', ID, 'Rank__c', 'A').then((r) => results.push(['A', r]))
-      void save('Account', ID, 'Rank__c', 'B').then((r) => results.push(['B', r]))
-      void save('Account', ID, 'Rank__c', 'C').then((r) => results.push(['C', r]))
+      void save('Account', ID, 'Rank__c', 'B').then((r) => results.push(r))
+      void save('Account', ID, 'Rank__c', 'C').then((r) => results.push(r))
       await Promise.resolve()
       await Promise.resolve()
     })
     await flush()
-    expect(pending.map((p) => p.value)).toEqual(['A', 'B', 'C'])
+    // 画面は先に C になるが、通信は B だけ
     expect(shown()).toBe('C')
-    await act(async () => { pending[0].settle(okRow('A', 't1')) })
-    await act(async () => { pending[2].settle(okRow('C', 't3')) })
+    expect(pending.map((p) => p.value)).toEqual(['B'])
+    await flush()
+    expect(pending).toHaveLength(1)
+    await act(async () => { pending[0].settle(okRow('B', 't1')) })
+    await flush()
+    expect(pending.map((p) => p.value)).toEqual(['B', 'C'])
+    await act(async () => { pending[1].settle(okRow('C', 't2')) })
+    expect(results).toEqual([{ ok: true }, { ok: true }])
     expect(shown()).toBe('C')
-    await act(async () => { pending[1].settle(ng()) })
+  })
+
+  it('B が失敗しても C は送られ、C が成功すれば値は C のまま（B の失敗は古い失敗）', async () => {
+    const { mock, save, shown } = setup('A0')
+    const pending = deferredRpc(mock)
+    const results: Array<{ ok: boolean; stale?: boolean }> = []
+    await act(async () => {
+      void save('Account', ID, 'Rank__c', 'B').then((r) => results.push(r))
+      void save('Account', ID, 'Rank__c', 'C').then((r) => results.push(r))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    await flush()
+    await act(async () => { pending[0].settle(ng()) })
+    await flush()
     expect(shown()).toBe('C')
-    const b = results.find((r) => (r as unknown[])[0] === 'B') as [string, { ok: boolean; stale?: boolean }]
-    expect(b[1].ok).toBe(false)
-    expect(b[1].stale).toBe(true)
-    const c = results.find((r) => (r as unknown[])[0] === 'C') as [string, { ok: boolean }]
-    expect(c[1].ok).toBe(true)
+    expect(pending.map((p) => p.value)).toEqual(['B', 'C'])
+    await act(async () => { pending[1].settle(okRow('C', 't2')) })
+    expect(shown()).toBe('C')
+    expect(results.map((r) => [r.ok, r.stale === true])).toEqual([[false, true], [true, false]])
   })
 
   it('最新の保存が失敗したら、最後に成功した値へ戻す（A 成功→B 失敗→C 失敗なら A）', async () => {
@@ -139,8 +157,11 @@ describe('useCrmCustomFieldValue', () => {
     })
     await flush()
     await act(async () => { pending[0].settle(okRow('A', 't1')) })
+    await flush()
     await act(async () => { pending[1].settle(ng()) })
+    await flush()
     expect(shown()).toBe('C')
+    expect(pending.map((p) => p.value)).toEqual(['A', 'B', 'C'])
     await act(async () => { pending[2].settle(ng()) })
     expect(shown()).toBe('A')
     expect(results.map((r) => [r.ok, r.stale === true])).toEqual([[true, false], [false, true], [false, false]])
@@ -156,13 +177,14 @@ describe('useCrmCustomFieldValue', () => {
       await Promise.resolve()
     })
     await flush()
-    await act(async () => { pending[1].settle(ng()) })
-    expect(shown()).toBe('A0')
     await act(async () => { pending[0].settle(ng()) })
+    await flush()
+    expect(shown()).toBe('C')
+    await act(async () => { pending[1].settle(ng()) })
     expect(shown()).toBe('A0')
   })
 
-  it('別の項目の保存は互いに巻き込まない', async () => {
+  it('別の項目の保存は互いに待たず、巻き込まない', async () => {
     const { mock, qc, save } = setup('A')
     qc.setQueryData(crmQueryKeys.accounts(SPACE), [{ id: ID, custom_fields: { Rank__c: 'A', Other__c: 'x' }, updated_at: 't0' }])
     const pending = deferredRpc(mock)
@@ -173,9 +195,23 @@ describe('useCrmCustomFieldValue', () => {
       await Promise.resolve()
     })
     await flush()
+    // 項目が違えば、どちらも先に送る
+    expect(pending).toHaveLength(2)
     await act(async () => { pending[1].settle(ng()) })
     const row = (qc.getQueryData<Row[]>(crmQueryKeys.accounts(SPACE)) ?? [])[0]
     expect(row.custom_fields).toEqual({ Rank__c: 'B', Other__c: 'x' })
+    await act(async () => { pending[0].settle(okRow('B', 't1')) })
+  })
+
+  it('戻す先は、画面と同じく定義の名前のキーを先に読む（綴り違いのキーが並んでいても）', async () => {
+    const { mock, qc, save } = setup('A')
+    qc.setQueryData(crmQueryKeys.accounts(SPACE), [{ id: ID, custom_fields: { rank__c: 'old', Rank__c: 'A' }, updated_at: 't0' }])
+    mock.setRpc(() => ng())
+    await act(async () => {
+      await save('Account', ID, 'Rank__c', 'B')
+    })
+    const row = (qc.getQueryData<Row[]>(crmQueryKeys.accounts(SPACE)) ?? [])[0]
+    expect(row.custom_fields).toEqual({ Rank__c: 'A' })
   })
 
   it('行が無い（null が返る）ときも失敗として戻す', async () => {
