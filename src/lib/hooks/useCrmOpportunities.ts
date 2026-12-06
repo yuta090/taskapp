@@ -65,6 +65,31 @@ function mergeStageDerived(
   return next
 }
 
+/**
+ * 同じ商談への更新を、操作した順に 1 件ずつ送るための待ち列（商談の id ごと）。
+ * 並べて送ると DB で処理の順が入れ替わることがある。たとえばフェーズ変更の保存中に直した確度が先に保存され、
+ * あとから処理されたフェーズ変更のトリガーが確度をフェーズの既定へ戻す。
+ * 一覧と右パネルなど、複数の画面がこのフックを使っても同じ列に並ぶよう、モジュールで 1 つだけ持つ。
+ */
+const updateQueues = new Map<string, Promise<unknown>>()
+
+/** テスト用: 前のテストで返事の来ない更新が列を塞がないよう空にする */
+export function resetOpportunityUpdateQueuesForTest(): void {
+  updateQueues.clear()
+}
+
+function enqueueUpdate<T>(id: string, send: () => PromiseLike<T>): Promise<T> {
+  const prev = updateQueues.get(id) ?? Promise.resolve()
+  // 前の更新が失敗しても、続く更新は送る
+  const run = prev.then(send, send)
+  const tail = run.then(() => undefined, () => undefined)
+  updateQueues.set(id, tail)
+  void tail.then(() => {
+    if (updateQueues.get(id) === tail) updateQueues.delete(id)
+  })
+  return run
+}
+
 /** 空欄を null にして保存する、任意の文字の項目（商談名 name は別に扱う） */
 const NULLABLE_TEXT_KEYS = ['type', 'lead_source', 'next_step'] as const
 
@@ -310,12 +335,9 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
         return [next, ...rows.filter((r) => r.id !== id)]
       })
 
-      const { data: updated, error: err } = await supabase
-        .from('crm_opportunities')
-        .update(patch)
-        .eq('id', id)
-        .select('*')
-        .single()
+      const { data: updated, error: err } = await enqueueUpdate(id, () =>
+        supabase.from('crm_opportunities').update(patch).eq('id', id).select('*').single()
+      )
 
       if (err) {
         patchList((rows) => rows.map((r) => (r.id === id ? ({ ...r, ...previous } as CrmOpportunity) : r)))

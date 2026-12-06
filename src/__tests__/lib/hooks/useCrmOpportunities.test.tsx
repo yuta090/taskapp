@@ -1,5 +1,5 @@
 import React from 'react'
-import { describe, it, expect, vi } from 'vitest'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderHook, waitFor, act } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
@@ -12,7 +12,9 @@ vi.mock('@/lib/supabase/client', () => ({
   createClient: () => mocks.client,
 }))
 
-import { useCrmOpportunities } from '@/lib/hooks/useCrmOpportunities'
+import { useCrmOpportunities, resetOpportunityUpdateQueuesForTest } from '@/lib/hooks/useCrmOpportunities'
+
+beforeEach(() => resetOpportunityUpdateQueuesForTest())
 
 const SPACE = 'space-1'
 const ORG = 'org-1'
@@ -420,6 +422,57 @@ describe('useCrmOpportunities — 直す・消す（楽観的）', () => {
     await waitFor(() => expect(result.current.opportunities[0]).toMatchObject({ probability: 75, forecast_category: 'Closed' }))
   })
 
+  it('同じ商談の更新は操作順に送る（フェーズ変更の保存中に直した確度を、DB でフェーズの既定へ戻させない）', async () => {
+    const resolvers: Array<(v: Result) => void> = []
+    const mock = setup((call) => {
+      if (hasOp(call, 'update')) return new Promise((resolve) => { resolvers.push(resolve) })
+      return { data: [opp({ id: 'a' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+    let p1: Promise<void> | undefined
+    let p2: Promise<void> | undefined
+    act(() => { p1 = result.current.updateOpportunity('a', { stage_name: '受注' }) })
+    await waitFor(() => expect(resolvers).toHaveLength(1))
+    act(() => { p2 = result.current.updateOpportunity('a', { probability: 75 }) })
+    await waitFor(() => expect(result.current.opportunities[0].probability).toBe(75))
+    // フェーズ変更の返事が来るまで、確度の更新は送らない
+    await new Promise((r) => setTimeout(r, 20))
+    expect(resolvers).toHaveLength(1)
+    resolvers[0]({ data: opp({ id: 'a', stage_name: '受注', is_closed: true, is_won: true, probability: 90, forecast_category: 'Closed' }), error: null })
+    await act(async () => { await p1 })
+    await waitFor(() => expect(resolvers).toHaveLength(2))
+    const updates = mock.calls.filter((c) => hasOp(c, 'update')).map((c) => opArgs(c, 'update')![0])
+    expect(updates).toEqual([{ stage_name: '受注' }, { probability: 75 }])
+    resolvers[1]({ data: opp({ id: 'a', stage_name: '受注', is_closed: true, is_won: true, probability: 75, forecast_category: 'Closed' }), error: null })
+    await act(async () => { await p2 })
+    expect(result.current.opportunities[0]).toMatchObject({ stage_name: '受注', probability: 75 })
+  })
+
+  it('前の更新が失敗しても、続く同じ商談の更新は送る', async () => {
+    const resolvers: Array<(v: Result) => void> = []
+    setup((call) => {
+      if (hasOp(call, 'update')) return new Promise((resolve) => { resolvers.push(resolve) })
+      return { data: [opp({ id: 'a' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+    let p1: Promise<void> | undefined
+    let p2: Promise<void> | undefined
+    act(() => {
+      p1 = result.current.updateOpportunity('a', { next_step: 'x' })
+      p1.catch(() => {})
+    })
+    await waitFor(() => expect(resolvers).toHaveLength(1))
+    act(() => { p2 = result.current.updateOpportunity('a', { probability: 75 }) })
+    resolvers[0]({ data: null, error: new Error('forbidden') })
+    await act(async () => { await expect(p1).rejects.toThrow('forbidden') })
+    await waitFor(() => expect(resolvers).toHaveLength(2))
+    resolvers[1]({ data: opp({ id: 'a', probability: 75 }), error: null })
+    await act(async () => { await p2 })
+    expect(result.current.opportunities[0].probability).toBe(75)
+  })
+
   it('フェーズをもう一度変えていたら、前の更新の返事の完了・受注・確度は取り込まない', async () => {
     const d1 = deferred()
     const d2 = deferred()
@@ -465,9 +518,11 @@ describe('useCrmOpportunities — 直す・消す（楽観的）', () => {
       p1 = result.current.updateOpportunity('a', { stage_name: '受注' })
       p2 = result.current.updateOpportunity('a', { next_step: '請求' })
     })
-    await waitFor(() => expect(resolvers).toHaveLength(2))
+    // 同じ商談の更新は操作順に 1 件ずつ送る。1 件目の返事が来るまで 2 件目は送らない
+    await waitFor(() => expect(resolvers).toHaveLength(1))
     resolvers[0]({ data: opp({ id: 'a', stage_name: '受注', is_closed: true, is_won: true, next_step: null, updated_at: '2031-01-01T00:00:00+09:00' }), error: null })
     await act(async () => { await p1 })
+    await waitFor(() => expect(resolvers).toHaveLength(2))
     await waitFor(() => expect(result.current.opportunities[0].updated_at).toBe('2031-01-01T00:00:00+09:00'))
     expect(result.current.opportunities[0]).toMatchObject({ next_step: '請求', is_closed: true, is_won: true })
     resolvers[1]({ data: opp({ id: 'a', next_step: '請求' }), error: null })
