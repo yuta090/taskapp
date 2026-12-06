@@ -696,6 +696,29 @@ select test.check('t6c_merge_trigger_rejects', test.setv('authenticated', :'wr',
 select test.check('t6c_merge_set_null_deletes', test.setv('authenticated', :'wr', 'Account', :'A4', '{"Vtext__c":null,"Nest__c":null}'), 'ok');
 select test.check('t6c_merge_set_null_result', test.cfk(:'A4'), '');
 select test.check('t6c_merge_set_scalar_shape', test.as('service_role', null, format('select public.crm_merge_custom_fields(%L::uuid, ''Account'', %L::uuid, ''"x"''::jsonb, null)::text', :'S1', :'A4')), 'error:22023');
+-- 綴りの違う同じ名前のキーが、もともと両方入っている行（trigger を止めて入れる）。同じ JSON を保存しても 1 つにそろう
+select test.check('t6c_dup_seed_off', test.pg('alter table public.crm_accounts disable trigger crm_custom_fields_guard'), 'rows:0');
+select test.check('t6c_dup_seed', test.pg(format($q$update public.crm_accounts set custom_fields = '{"Vtext__c":"100","vtext__c":"200"}'::jsonb where id = %L::uuid$q$, :'A4')), 'rows:1');
+select test.check('t6c_dup_seed_on', test.pg('alter table public.crm_accounts enable trigger crm_custom_fields_guard'), 'rows:0');
+select test.check('t6c_dup_seed_two_keys', test.cfk(:'A4'), 'vtext__c="200",Vtext__c="100"');
+select test.check('t6c_dup_merge_same_json', test.setv('authenticated', :'wr', 'Account', :'A4', '{"vtext__c":"200"}'), 'ok');
+select test.check('t6c_dup_merge_same_json_result', test.cfk(:'A4'), 'Vtext__c="200"');
+-- 同じ呼び出しで綴り違いを 2 つ渡したら、定義の名前のキーが残る。型の検査は定義の名前でされる
+select test.check('t6c_dup_set_both', test.setv('authenticated', :'wr', 'Account', :'A4', '{"vtext__c":"lower","Vtext__c":"exact"}'), 'ok');
+select test.check('t6c_dup_set_both_result', test.cfk(:'A4'), 'Vtext__c="exact"');
+select test.check('t6c_dup_set_type_checked', test.setv('authenticated', :'wr', 'Account', :'A4', '{"vnumber__c":"x"}'), 'error:22023');
+select test.check('t6c_dup_set_other_keys_kept', test.setv('authenticated', :'wr', 'Account', :'A4', '{"vnumber__c":3,"Keep__c":"k"}'), 'ok');
+select test.check('t6c_dup_set_other_keys_result', test.cfk(:'A4'), 'Keep__c="k",Vnumber__c=3,Vtext__c="exact"');
+select test.check('t6c_dup_set_null_deletes_all_spellings', test.setv('authenticated', :'wr', 'Account', :'A4', '{"vtext__c":null}'), 'ok');
+select test.check('t6c_dup_set_null_result', test.cfk(:'A4'), 'Keep__c="k",Vnumber__c=3');
+-- 活動: Event → Task に変えるとき、custom_fields が変わっていなくても形（オブジェクト）を確かめる
+select test.check('t6c_ev2_off', test.pg('alter table public.crm_activities disable trigger crm_custom_fields_guard'), 'rows:0');
+select test.check('t6c_ev2_insert', test.pg(format($q$insert into public.crm_activities (id, space_id, org_id, sobject, subject, start_at, end_at, custom_fields) values (%L,%L,%L,'Event',%L, now(), now() + interval '1 hour', '[1]'::jsonb)$q$,
+  '93500000-0000-0000-0000-0000000000e2', :'S1', :'O1', '形が不正な予定')), 'rows:1');
+select test.check('t6c_ev2_on', test.pg('alter table public.crm_activities enable trigger crm_custom_fields_guard'), 'rows:0');
+select test.check('t6c_ev2_other_column_ok', test.pg($q$update public.crm_activities set subject = '形が不正な予定 2' where id = '93500000-0000-0000-0000-0000000000e2'::uuid$q$), 'rows:1');
+select test.check('t6c_ev2_to_task_shape_rejected', test.pg($q$update public.crm_activities set sobject = 'Task', status = '未着手' where id = '93500000-0000-0000-0000-0000000000e2'::uuid$q$), 'error:22023');
+select test.check('t6c_ev2_still_event', test.pg($q$select sobject from public.crm_activities where id = '93500000-0000-0000-0000-0000000000e2'::uuid$q$), 'Event');
 
 -- -----------------------------------------------------------------------------
 -- 6d) crm_update_record（標準の列と独自の項目を 1 回の呼び出しで書く）
@@ -786,6 +809,12 @@ select test.check('ur_priv_anon', test.fn_priv('anon', 'public.crm_update_record
 select test.check('ur_priv_public', test.fn_public('public.crm_update_record(uuid,text,uuid,jsonb,jsonb,text[])'), 'false');
 select test.check('ur_not_definer', (select p.prosecdef::text from pg_proc p where p.oid = to_regprocedure('public.crm_update_record(uuid,text,uuid,jsonb,jsonb,text[])')), 'false');
 select test.check('ur_search_path', (select p.proconfig::text from pg_proc p where p.oid = to_regprocedure('public.crm_update_record(uuid,text,uuid,jsonb,jsonb,text[])')), '{"search_path=pg_catalog, public"}');
+-- 綴りの違う同じ名前のキーが両方入っている行へ、同じ JSON を保存しても 1 つにそろう（crm_update_record 経由）
+select test.check('t6c_dup_seed_again_off', test.pg('alter table public.crm_accounts disable trigger crm_custom_fields_guard'), 'rows:0');
+select test.check('t6c_dup_seed_again', test.pg(format($q$update public.crm_accounts set custom_fields = '{"Vtext__c":"100","vtext__c":"200"}'::jsonb where id = %L::uuid$q$, :'A4')), 'rows:1');
+select test.check('t6c_dup_seed_again_on', test.pg('alter table public.crm_accounts enable trigger crm_custom_fields_guard'), 'rows:0');
+select test.check('t6c_dup_update_record', test.upd('authenticated', :'wr', 'Account', :'A4', '{}', '{"vtext__c":"200"}'), 'ok');
+select test.check('t6c_dup_update_record_result', test.cfk(:'A4'), 'Vtext__c="200"');
 
 -- 並べ替え（rpc_crm_custom_field_def_reorder）: 渡した順に sort_order を 1, 2, ... にする。その space・種類の id を 1 回ずつ全部
 select test.defids(:'S1', 'Contact', false) as cfwd \gset

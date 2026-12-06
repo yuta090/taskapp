@@ -560,6 +560,8 @@ declare
   v_drop  text[] := array[]::text[];   -- 消す定義のあるキー（小文字。綴りの違う古いキーも全部消す）
   v_gone  text[] := array[]::text[];   -- 消すと渡した定義の無いキー（綴りどおり）
   v_key   text;
+  v_val   jsonb;
+  v_set   jsonb := '{}'::jsonb;        -- 足すキー（定義のあるキーは定義の API 名にそろえたもの）
   v_def   public.crm_custom_field_defs;
 begin
   if p_space is null or p_id is null then
@@ -592,19 +594,38 @@ begin
     end if;
   end loop;
 
-  -- 消すを先に当て、そのあと足す（同じキーなら足す側が残る）。型の検査・綴りの正規化・null を消す扱いは、表の trigger（crm_custom_fields_guard）が行う
+  -- 足すキーのうち定義のあるものは、定義の API 名にそろえ、行にある綴り違いのキーを先に全部消す
+  -- （綴り違いが両方入っている行へ同じ JSON を書いても、trigger が「変わっていない」と見て飛ばさないように）。
+  -- 同じ呼び出しに綴り違いが並んだら、定義の API 名のキーが残る
+  for v_key, v_val in
+    select e.key, e.value from jsonb_each(coalesce(p_set, '{}'::jsonb)) e
+     order by coalesce((select d.api_name = e.key from public.crm_custom_field_defs d
+                         where d.space_id = p_space and d.sobject = p_object and lower(d.api_name) = lower(e.key)), false),
+              e.key
+  loop
+    select d.* into v_def from public.crm_custom_field_defs d
+     where d.space_id = p_space and d.sobject = p_object and lower(d.api_name) = lower(v_key);
+    if found then
+      v_drop := v_drop || lower(v_def.api_name);
+      v_set := v_set || jsonb_build_object(v_def.api_name, v_val);
+    else
+      v_set := v_set || jsonb_build_object(v_key, v_val);
+    end if;
+  end loop;
+
+  -- 消すを先に当て、そのあと足す（同じキーなら足す側が残る）。型の検査・null を消す扱いは、表の trigger（crm_custom_fields_guard）が行う
   execute format(
     'update public.%I t set custom_fields = ((coalesce((select jsonb_object_agg(e.key, e.value)
                                                          from jsonb_each(coalesce(t.custom_fields, ''{}''::jsonb)) e
                                                         where lower(e.key) <> all ($1)), ''{}''::jsonb) - $2) || $3)
       where t.id = $4 and t.space_id = $5%s returning to_jsonb(t)', v_table, v_extra)
-    into v_row using v_drop, v_gone, coalesce(p_set, '{}'::jsonb), p_id, p_space;
+    into v_row using v_drop, v_gone, v_set, p_id, p_space;
   return v_row;
 end;
 $$;
 
 comment on function public.crm_merge_custom_fields(uuid, text, uuid, jsonb, text[]) is
-  '独自の項目を今の値に足す・消す（DB の中の 1 回の UPDATE）。消すを先に当ててから足す。型の検査・綴りの正規化・null を消す扱いは表の trigger（crm_custom_fields_guard）が行い、外れは 22023（custom_field_invalid）で何も書かない。定義のあるキーを消すときは大文字小文字だけ違うキーも消す。同じ space の行だけ。更新後の行を返し、無ければ null。authenticated（本人の権限）と service_role';
+  '独自の項目を今の値に足す・消す（DB の中の 1 回の UPDATE）。消すを先に当ててから足す。足すキーのうち定義のあるものは定義の API 名にそろえ、行にある綴り違いのキーも消す（両方入っている行へ同じ JSON を書いても 1 つにそろう）。型の検査・null を消す扱いは表の trigger（crm_custom_fields_guard）が行い、外れは 22023（custom_field_invalid）で何も書かない。定義のあるキーを消すときは大文字小文字だけ違うキーも消す。同じ space の行だけ。更新後の行を返し、無ければ null。authenticated（本人の権限）と service_role';
 
 revoke all on function public.crm_merge_custom_fields(uuid, text, uuid, jsonb, text[]) from public, anon, authenticated, service_role;
 grant execute on function public.crm_merge_custom_fields(uuid, text, uuid, jsonb, text[]) to authenticated, service_role;
@@ -627,10 +648,17 @@ declare
   v_def     public.crm_custom_field_defs;
 begin
   -- JSON のオブジェクトでなければ断る。ただし、更新で値が変わっていなければ通す（ほかの列の更新を止めない）
+  -- （活動の種類 sobject が変わるときは、値が同じでも通さない。Event から Task になると、中身を Task として確かめるため）
   if new.custom_fields is null or jsonb_typeof(new.custom_fields) <> 'object' then
     if tg_op = 'UPDATE' then
       if new.custom_fields is not distinct from old.custom_fields then
-        return new;
+        v_all := false;   -- v_all を「種類が変わった」の印に使う（sobject の列は活動の表にしか無いので、式の外で見る）
+        if tg_table_name = 'crm_activities' then
+          v_all := old.sobject is distinct from new.sobject;
+        end if;
+        if not v_all then
+          return new;
+        end if;
       end if;
     end if;
     raise exception 'custom_fields must be a json object' using errcode = '22023';

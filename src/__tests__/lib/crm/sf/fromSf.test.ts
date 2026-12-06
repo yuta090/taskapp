@@ -10,6 +10,7 @@ import {
   convertRowChecked,
   convertRows,
   fieldTarget,
+  losesNumberPrecision,
   normalizeBoolean,
   normalizeDate,
   normalizeDatetime,
@@ -59,6 +60,12 @@ describe('normalizeDatetime', () => {
     expect(normalizeDatetime('2026-10-05T09:00:00Z')).toBe('2026-10-05T09:00:00+00:00')
     expect(normalizeDatetime('2026-10-05T09:00:00+09:00')).toBe('2026-10-05T09:00:00+09:00')
   })
+  it('小数秒は残す（.123Z を落とさない）。全部 0 の .000 は値が変わらないので落とす', () => {
+    expect(normalizeDatetime('2026-10-05T09:00:00.123Z')).toBe('2026-10-05T09:00:00.123+00:00')
+    expect(normalizeDatetime('2026-10-05T09:00:00.120+0900')).toBe('2026-10-05T09:00:00.120+09:00')
+    expect(normalizeDatetime('2026-10-05T09:00:00.000000Z')).toBe('2026-10-05T09:00:00+00:00')
+    expect(normalizeDatetime('2026-10-05 09:00:00.5')).toBe('2026-10-05T09:00:00.5+09:00')
+  })
   it('時差が無いものは日本時間として読む', () => {
     expect(normalizeDatetime('2026/10/5 9:30')).toBe('2026-10-05T09:30:00+09:00')
     expect(normalizeDatetime('2026年10月5日')).toBe('2026-10-05T00:00:00+09:00')
@@ -66,6 +73,28 @@ describe('normalizeDatetime', () => {
   it('読めない値はそのまま返す', () => {
     expect(normalizeDatetime('そのうち')).toBe('そのうち')
     expect(normalizeDatetime('2026/10/5 25:00')).toBe('2026/10/5 25:00')
+  })
+})
+
+describe('losesNumberPrecision', () => {
+  it.each([
+    ['9007199254740993', true],
+    ['9007199254740992', true],
+    ['9007199254740991', false],
+    ['-9007199254740993', true],
+    ['12345678901234567890', true],
+    ['1,000,000', false],
+    ['１２３', false],
+    ['0.1', false],
+    ['123456789012.345', false],
+    ['1234567890.123456', true],
+    ['0.1234567890123456', true],
+    ['0.123456789012345', false],
+    ['1.50000000000000000000', false],
+    ['abc', false],
+    ['', false],
+  ])('%s → %s', (value, expected) => {
+    expect(losesNumberPrecision(value)).toBe(expected)
   })
 })
 
@@ -365,6 +394,18 @@ describe('convertRowChecked: 送る前に変えられないセルを行のエラ
   })
   it('空のセルは落とすので、エラーにしない', () => {
     expect(check(['Num__c'], ['']).errors).toEqual([])
+  })
+  it('数にすると桁が落ちる値は、行のエラーにする（9007199254740993 は 9007199254740992 になる）', () => {
+    const r = check(['Num__c'], ['9007199254740993'])
+    expect(r.errors).toHaveLength(1)
+    expect(r.errors[0]).toMatchObject({ header: 'Num__c' })
+    expect(r.errors[0].message).toContain('15')
+    expect(check(['Num__c'], ['1234567890.123456']).errors).toHaveLength(1)
+  })
+  it('桁が落ちない値は、そのまま数にする', () => {
+    expect(check(['Num__c'], ['9007199254740991'])).toEqual({ row: { custom_fields: { Num__c: 9007199254740991 } }, errors: [] })
+    expect(check(['Num__c'], ['123456789012.345']).errors).toEqual([])
+    expect(check(['Num__c'], ['1,234,567.50']).row).toEqual({ custom_fields: { Num__c: 1234567.5 } })
   })
   it('定義の無い列・標準の項目の読めない値は、エラーにしない（今までどおり DB が断る）', () => {
     const r = convertRowChecked('Account', ['Nodef__c', 'AnnualRevenue'], ['abc', 'abc'], autoMapHeaders('Account', ['Nodef__c', 'AnnualRevenue']), defs)

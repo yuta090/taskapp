@@ -4,6 +4,7 @@ import { renderHook, act } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { makeSupabaseMock, type MockResult } from './crmSupabaseMock'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { pickCustomFieldValue } from '@/lib/crm/customFields'
 
 const mocks = vi.hoisted(() => ({ client: null as unknown }))
 
@@ -212,6 +213,18 @@ describe('useCrmCustomFieldValue', () => {
     })
     const row = (qc.getQueryData<Row[]>(crmQueryKeys.accounts(SPACE)) ?? [])[0]
     expect(row.custom_fields).toEqual({ Rank__c: 'A' })
+  })
+
+  it('定義の名前のキーが無く綴り違いが複数あるときも、戻す先は画面（pickCustomFieldValue）と同じ値', async () => {
+    const { mock, qc, save } = setup('A')
+    const fields = { rank__c: 'low', RANK__C: 'up' }
+    qc.setQueryData(crmQueryKeys.accounts(SPACE), [{ id: ID, custom_fields: fields, updated_at: 't0' }])
+    mock.setRpc(() => ng())
+    await act(async () => {
+      await save('Account', ID, 'Rank__c', 'B')
+    })
+    const row = (qc.getQueryData<Row[]>(crmQueryKeys.accounts(SPACE)) ?? [])[0]
+    expect(row.custom_fields).toEqual({ Rank__c: pickCustomFieldValue(fields, 'Rank__c') })
   })
 
   it('行が無い（null が返る）ときも失敗として戻す', async () => {

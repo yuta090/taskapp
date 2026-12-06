@@ -88,33 +88,49 @@ export function normalizeDate(value: string): string {
   return parseDatePart(value)?.ymd ?? value
 }
 
-/** 日時: `2026-10-05T09:00:00.000+0000` → `2026-10-05T09:00:00+00:00`。読めなければそのまま返す */
+/** 日時: `2026-10-05T09:00:00.000+0000` → `2026-10-05T09:00:00+00:00`（小数秒は残す: `.123Z` → `:00.123+00:00`）。読めなければそのまま返す */
 export function normalizeDatetime(value: string): string {
   const parsed = parseDatePart(value)
   if (!parsed) return value
   const { ymd, rest } = parsed
   if (rest === '') return `${ymd}T00:00:00+09:00`
-  const t = /^[T\s]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?$/i.exec(rest)
+  const t = /^[T\s]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?$/i.exec(rest)
   if (!t) return value
   const h = Number(t[1])
   const mi = Number(t[2])
   const s = t[3] == null ? 0 : Number(t[3])
   if (h > 23 || mi > 59 || s > 59) return value
   let tz = '+09:00'
-  if (t[4]) {
-    if (t[4].toUpperCase() === 'Z') tz = '+00:00'
+  if (t[5]) {
+    if (t[5].toUpperCase() === 'Z') tz = '+00:00'
     else {
-      const digits = t[4].slice(1).replace(':', '')
-      tz = `${t[4][0]}${digits.slice(0, 2)}:${digits.slice(2, 4) || '00'}`
+      const digits = t[5].slice(1).replace(':', '')
+      tz = `${t[5][0]}${digits.slice(0, 2)}:${digits.slice(2, 4) || '00'}`
     }
   }
-  return `${ymd}T${pad2(h)}:${t[2]}:${pad2(s)}${tz}`
+  // 小数秒は残す（全部 0 の .000 だけは値が変わらないので落とす）
+  const fraction = t[4] && /[1-9]/.test(t[4]) ? `.${t[4]}` : ''
+  return `${ymd}T${pad2(h)}:${t[2]}:${pad2(s)}${fraction}${tz}`
 }
 
 /** 数値: `,` `¥` `円` `%` と空白を除き、全角数字を半角にして数にする。読めなければそのまま返す */
 export function normalizeNumber(value: string): number | string {
   const cleaned = fold(value).replace(/[,¥円%\s]/g, '')
   return /^[+-]?(\d+(\.\d+)?|\.\d+)$/.test(cleaned) ? Number(cleaned) : value
+}
+
+/**
+ * 数にすると桁が落ちるセルか（落ちるなら、取り込まずに行のエラーにする）。
+ * 整数は Number.isSafeInteger で確かめる。小数は有効桁（先頭の 0 と、小数の末尾の 0 を除いた桁）が 15 桁までなら落ちない。
+ */
+export function losesNumberPrecision(value: string): boolean {
+  const cleaned = fold(value).replace(/[,¥円%\s]/g, '')
+  const m = /^[+-]?(\d*)(?:\.(\d+))?$/.exec(cleaned)
+  if (!m || (m[1] === '' && m[2] === undefined)) return false
+  const frac = (m[2] ?? '').replace(/0+$/, '')
+  if (frac === '') return !Number.isSafeInteger(Number(cleaned))
+  const significant = `${m[1]}${frac}`.replace(/^0+/, '')
+  return significant.length > 15
 }
 
 const TRUE_WORDS = new Set(['true', '1', 'はい', '○', '〇', 'yes', 'y'])
@@ -150,6 +166,9 @@ function convertCustomCell(def: CustomFieldDefShape, raw: string): { value: unkn
     case 'number':
     case 'currency':
     case 'percent':
+      if (losesNumberPrecision(raw)) {
+        return { value: raw, error: '桁数が多く、数にすると値が変わります（有効桁は 15 桁までです）' }
+      }
       value = normalizeNumber(raw)
       break
     case 'checkbox':

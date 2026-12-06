@@ -5,7 +5,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { crmCustomFieldListKeys } from '@/lib/crm/queryKeys'
-import { applyCustomFieldChange, customFieldErrorMessage, type CustomFieldSobject } from '@/lib/crm/customFields'
+import { applyCustomFieldChange, customFieldErrorMessage, pickCustomFieldValue, type CustomFieldSobject } from '@/lib/crm/customFields'
 import { localTimestamp } from '@/lib/crm/time'
 
 export type CustomFieldSaveValue = string | number | boolean | null
@@ -23,19 +23,9 @@ interface RowWithCustomFields {
   updated_at?: string
 }
 
-/**
- * custom_fields の持ち主の行（一覧のキャッシュの 1 行）から、1 つのキーの今の値を引く。
- * 画面（splitCustomFieldValues）と同じく、定義の名前のキーを先に読み、無ければ綴り違いのキーを読む
- */
+/** 行（一覧のキャッシュの 1 行）から、1 つのキーの今の値を引く。選び方は画面の表示と同じ（pickCustomFieldValue） */
 function currentValueOf(row: RowWithCustomFields | undefined, key: string): unknown {
-  const fields = row?.custom_fields
-  if (fields === null || typeof fields !== 'object' || Array.isArray(fields)) return undefined
-  if (Object.prototype.hasOwnProperty.call(fields, key)) return (fields as Record<string, unknown>)[key]
-  const lower = key.toLowerCase()
-  for (const [k, v] of Object.entries(fields as Record<string, unknown>)) {
-    if (k.toLowerCase() === lower) return v
-  }
-  return undefined
+  return pickCustomFieldValue(row?.custom_fields, key)
 }
 
 /** 同じ行・同じ項目の保存の記録（保存が 1 つも通信中でなくなったら捨てる） */

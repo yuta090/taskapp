@@ -13,6 +13,7 @@ import {
   formatCustomFieldValue,
   parseCustomFieldInput,
   parsePicklistText,
+  pickCustomFieldValue,
   picklistText,
   sortCustomFieldDefs,
   splitCustomFieldValues,
@@ -330,6 +331,14 @@ describe('定義と値の突き合わせ', () => {
     expect(splitCustomFieldValues(one, { RANK__C: 'x', rank__C: 'old', Rank__c: 'A' }).defined[0].value).toBe('A')
   })
 
+  it('定義の名前が無く、綴り違いが複数あるときは、キーの並びに左右されず同じ値を読む', () => {
+    const one = [def({ api_name: 'Rank__c' })]
+    const a = splitCustomFieldValues(one, { rank__c: 'low', RANK__C: 'up' }).defined[0].value
+    const b = splitCustomFieldValues(one, { RANK__C: 'up', rank__c: 'low' }).defined[0].value
+    expect(a).toBe(b)
+    expect(a).toBe(pickCustomFieldValue({ rank__c: 'low', RANK__C: 'up' }, 'Rank__c'))
+  })
+
   it('定義の名前のキーが無いときは、綴りの違うキーを読む', () => {
     const one = [def({ api_name: 'Rank__c' })]
     expect(splitCustomFieldValues(one, { rank__C: 'old' }).defined[0].value).toBe('old')
@@ -381,3 +390,20 @@ function offsetOf(d: Date): string {
   const abs = Math.abs(min)
   return `${sign}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`
 }
+
+describe('pickCustomFieldValue（表示と巻き戻しで共通の、値の選び方）', () => {
+  it('定義の名前のキーを先に読む', () => {
+    expect(pickCustomFieldValue({ rank__C: 'old', Rank__c: 'A' }, 'Rank__c')).toBe('A')
+    expect(pickCustomFieldValue({ Rank__c: null, rank__C: 'old' }, 'Rank__c')).toBeNull()
+  })
+  it('無ければ、綴りの違うキーを読む。複数あるときはキーの並びに関係なく、並べ替えた先頭のキー', () => {
+    expect(pickCustomFieldValue({ rank__C: 'x' }, 'Rank__c')).toBe('x')
+    expect(pickCustomFieldValue({ rank__c: 'low', RANK__C: 'up' }, 'Rank__c')).toBe('up')
+    expect(pickCustomFieldValue({ RANK__C: 'up', rank__c: 'low' }, 'Rank__c')).toBe('up')
+  })
+  it('どれも無い・オブジェクトでないときは undefined', () => {
+    expect(pickCustomFieldValue({ Other__c: 1 }, 'Rank__c')).toBeUndefined()
+    expect(pickCustomFieldValue(null, 'Rank__c')).toBeUndefined()
+    expect(pickCustomFieldValue([1], 'Rank__c')).toBeUndefined()
+  })
+})

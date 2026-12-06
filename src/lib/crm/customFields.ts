@@ -305,19 +305,29 @@ function asRecord(values: unknown): Record<string, unknown> {
   return values !== null && typeof values === 'object' && !Array.isArray(values) ? (values as Record<string, unknown>) : {}
 }
 
+/**
+ * custom_fields から、定義の API 名の項目の値を 1 つ選ぶ（表示と、保存失敗時の巻き戻しで共通）。
+ * 定義の名前のキーを先に読み、無ければ綴りだけ違うキーを読む。綴り違いが複数あるときは、キーを並べ替えた先頭
+ * （キーの並び順に左右されない）。どれも無ければ undefined。
+ */
+export function pickCustomFieldValue(values: unknown, apiName: string): unknown {
+  const record = asRecord(values)
+  if (Object.prototype.hasOwnProperty.call(record, apiName)) return record[apiName]
+  const lower = apiName.toLowerCase()
+  const key = Object.keys(record)
+    .filter((k) => k.toLowerCase() === lower)
+    .sort()[0]
+  return key === undefined ? undefined : record[key]
+}
+
 export function splitCustomFieldValues<T extends CustomFieldDefShape>(
   defs: readonly T[],
   values: unknown
 ): SplitCustomFieldValues<T> {
   const record = asRecord(values)
-  const byLower = new Map<string, string>()
-  for (const key of Object.keys(record)) byLower.set(key.toLowerCase(), key)
 
-  const defined = sortCustomFieldDefs(defs).map((def) => {
-    // 綴りだけ違うキーが複数あるときは、定義の名前のキーを先に読む
-    const key = Object.prototype.hasOwnProperty.call(record, def.api_name) ? def.api_name : byLower.get(def.api_name.toLowerCase())
-    return { def, value: key === undefined ? undefined : record[key] }
-  })
+  // 綴りだけ違うキーが複数あるときの選び方は pickCustomFieldValue（保存失敗時の巻き戻しと共通）
+  const defined = sortCustomFieldDefs(defs).map((def) => ({ def, value: pickCustomFieldValue(record, def.api_name) }))
 
   const known = new Set(defs.map((d) => d.api_name.toLowerCase()))
   const orphans = Object.keys(record)
