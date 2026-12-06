@@ -122,13 +122,13 @@ const OPPS = [{ id: 'p1', name: '基幹刷新', account_id: 'a1', stage_name: 'q
 
 // 今日は日本の 2026-12-04
 const ACTIVITIES: CrmActivity[] = [
-  todo({ id: 'over', subject: '期限切れの件', activity_date: '2026-12-01', owner_id: ME, what_opportunity_id: 'p1', who_contact_id: 'c1' }),
-  todo({ id: 'today', subject: '今日の件', activity_date: '2026-12-04', owner_id: ME, what_opportunity_id: null, what_account_id: 'a1', who_contact_id: null }),
-  todo({ id: 'later', subject: '来週の件', activity_date: '2026-12-10', owner_id: ME, status: 'in_progress' }),
-  todo({ id: 'none', subject: '期日なしの件', activity_date: null, owner_id: ME }),
-  todo({ id: 'other', subject: '山田さんの件', activity_date: '2026-12-02', owner_id: 'u-yamada' }),
-  todo({ id: 'done', subject: '終わった件', activity_date: '2026-11-30', owner_id: ME, is_closed: true, status: 'completed', completed_at: '2026-12-02T01:00:00Z' }),
-  todo({ id: 'old-done', subject: '昔に終わった件', owner_id: ME, is_closed: true, status: 'completed', completed_at: '2026-09-01T01:00:00Z' }),
+  todo({ id: 'over', subject: '期限切れの件', activity_date: '2026-12-01', owner_id: ME, what_opportunity_id: 'p1', account_id: null, who_contact_id: 'c1' }),
+  todo({ id: 'today', subject: '今日の件', activity_date: '2026-12-04', owner_id: ME, what_opportunity_id: null, what_account_id: 'a1', account_id: 'a1', who_contact_id: null }),
+  todo({ id: 'later', subject: '来週の件', activity_date: '2026-12-10', owner_id: ME, status: 'in_progress', account_id: null }),
+  todo({ id: 'none', subject: '期日なしの件', activity_date: null, owner_id: ME, account_id: null }),
+  todo({ id: 'other', subject: '山田さんの件', activity_date: '2026-12-02', owner_id: 'u-yamada', account_id: null }),
+  todo({ id: 'done', subject: '終わった件', activity_date: '2026-11-30', owner_id: ME, is_closed: true, status: 'completed', completed_at: '2026-12-02T01:00:00Z', account_id: null }),
+  todo({ id: 'old-done', subject: '昔に終わった件', owner_id: ME, is_closed: true, status: 'completed', completed_at: '2026-09-01T01:00:00Z', account_id: null }),
 ]
 
 function setup(
@@ -378,8 +378,9 @@ describe('TodosClient — 完了のあとの「次の ToDo を作る」', () => 
   })
 
   it('同じ商談に未完了の ToDo が他にあれば出さない', async () => {
-    setup()
-    fireEvent.click(screen.getByRole('button', { name: '「来週の件」を完了にする' }))
+    const twin = todo({ id: 'twin', subject: '同じ商談の別件', owner_id: 'u-yamada', what_opportunity_id: 'p1', account_id: null })
+    setup({ activities: [...ACTIVITIES, twin] })
+    fireEvent.click(screen.getByRole('button', { name: '「期限切れの件」を完了にする' }))
     await waitFor(() => expect(updateActivity).toHaveBeenCalled())
     expect(nextAction()).toBeUndefined()
   })
@@ -402,6 +403,20 @@ describe('TodosClient — 完了のあとの「次の ToDo を作る」', () => 
 
   it('未完了の一覧が打ち切られているときは、判定できないので出さない', async () => {
     setup({ openTruncated: true })
+    fireEvent.click(screen.getByRole('button', { name: '「今日の件」を完了にする' }))
+    await waitFor(() => expect(updateActivity).toHaveBeenCalled())
+    expect(nextAction()).toBeUndefined()
+  })
+
+  it('未完了の一覧がまだ読み込み中のときは、判定できないので出さない', async () => {
+    setup({ openPending: true, pending: false })
+    fireEvent.click(screen.getByRole('button', { name: '「今日の件」を完了にする' }))
+    await waitFor(() => expect(updateActivity).toHaveBeenCalled())
+    expect(nextAction()).toBeUndefined()
+  })
+
+  it('未完了の一覧の取得に失敗しているときは、判定できないので出さない', async () => {
+    setup({ openLoadingError: true })
     fireEvent.click(screen.getByRole('button', { name: '「今日の件」を完了にする' }))
     await waitFor(() => expect(updateActivity).toHaveBeenCalled())
     expect(nextAction()).toBeUndefined()

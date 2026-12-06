@@ -240,7 +240,7 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
           offerNextTodo({
             completed: { ...activity, is_closed: true },
             open: openActivities,
-            truncated: openTruncated,
+            openReady: !openPending && !openLoadingError && !openTruncated,
             onCreate: (relation) => {
               createTodo({ subject: NEXT_TODO_SUBJECT, owner_id: meId, ...relation })
                 .then((created) => select(created.id))
@@ -252,7 +252,7 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
           toast.error(errorText(err, '状況を変えられませんでした'))
         })
     },
-    [defaultStatus, closedStatus, canWrite, updateActivity, openActivities, openTruncated, createTodo, meId, select]
+    [defaultStatus, closedStatus, canWrite, updateActivity, openActivities, openPending, openLoadingError, openTruncated, createTodo, meId, select]
   )
 
   const submitCreate = useCallback(() => {

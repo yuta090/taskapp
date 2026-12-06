@@ -25,7 +25,7 @@ describe('offerNextTodo', () => {
   it('同じ関連先に他の未完了が無ければ、押すと関連先と相手を渡す提案を出す', () => {
     const onCreate = vi.fn()
     const done = row({ id: 'a', is_closed: true, what_opportunity_id: 'o1', who_contact_id: 'c1' })
-    offerNextTodo({ completed: done, open: [], truncated: false, onCreate })
+    offerNextTodo({ completed: done, open: [], openReady: true, onCreate })
     expect(toastMock).toHaveBeenCalledTimes(1)
     expect(onCreate).not.toHaveBeenCalled()
     const options = toastMock.mock.calls[0][1] as { action: { label: string; onClick: () => void } }
@@ -34,10 +34,15 @@ describe('offerNextTodo', () => {
     expect(onCreate).toHaveBeenCalledWith({ what_opportunity_id: 'o1', who_contact_id: 'c1' })
   })
 
-  it('他の未完了があるとき・未完了の一覧が上限で切れているときは出さない', () => {
+  it('他の未完了があるときは出さない', () => {
     const done = row({ id: 'a', is_closed: true, what_opportunity_id: 'o1' })
-    offerNextTodo({ completed: done, open: [row({ id: 'b', what_opportunity_id: 'o1' })], truncated: false, onCreate: vi.fn() })
-    offerNextTodo({ completed: done, open: [], truncated: true, onCreate: vi.fn() })
+    offerNextTodo({ completed: done, open: [row({ id: 'b', what_opportunity_id: 'o1' })], openReady: true, onCreate: vi.fn() })
+    expect(toastMock).not.toHaveBeenCalled()
+  })
+
+  it('未完了の一覧が読み込み中・取得失敗・上限で切れているときは、判定できないので出さない', () => {
+    const done = row({ id: 'a', is_closed: true, what_opportunity_id: 'o1' })
+    offerNextTodo({ completed: done, open: [], openReady: false, onCreate: vi.fn() })
     expect(toastMock).not.toHaveBeenCalled()
   })
 })
