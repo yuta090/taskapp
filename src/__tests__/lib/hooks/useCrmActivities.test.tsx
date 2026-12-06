@@ -488,6 +488,20 @@ describe('useCrmActivities — 未完了の ToDo の別の読み込み', () => {
     expect(result.current.openTruncated).toBe(true)
   })
 
+  it('ページの境目で 1 件重なって、重複を除くと 9,999 件になっても、10,000 件読んだので openTruncated を立てる', async () => {
+    setup((call) => {
+      const range = opArgs(call, 'range') as [number, number]
+      if (!isOpenQuery(call)) return { data: [], error: null }
+      // 2 ページ目の先頭は 1 ページ目の最後と同じ行（取得中に先頭側へ 1 件増えた）
+      const start = range[0] === 0 ? 0 : range[0] - 1
+      return { data: makeRows(1000, start), error: null }
+    })
+    const { result } = renderWithOpen(newClient())
+    await waitFor(() => expect(result.current.openActivities.length).toBeGreaterThan(9000))
+    expect(result.current.openActivities).toHaveLength(CRM_OPEN_ACTIVITIES_MAX_ROWS - 1)
+    expect(result.current.openTruncated).toBe(true)
+  })
+
   it('上限で切れた一覧から 1 件を完了にしても（件数が 9,999 になっても）、openTruncated は true のまま。取り直したときだけ変わる', async () => {
     let refetched = false
     setup((call) => {

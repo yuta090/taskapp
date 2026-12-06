@@ -114,10 +114,21 @@ async function fetchOpenActivities(supabase: SupabaseClient, spaceId: string): P
           .range(from, to)
           .then((res) => ({ data: (res.data ?? null) as CrmActivity[] | null, error: res.error }))
 
-  const first = await fetchPage(0, PAGE_SIZE - 1)
+  // 上限に達したかは、ページ間の重複を除く前の件数で決める
+  // （取得中に行が増えてページ境界で重複すると、除いた後は上限未満に見える）
+  let fetchedCount = 0
+  const countingFetch = async (from: number, to: number) => {
+    const res = await fetchPage(from, to)
+    fetchedCount += res.data?.length ?? 0
+    return res
+  }
+  const first = await countingFetch(0, PAGE_SIZE - 1)
   if (first.error) throw first.error
-  const rows = await collectRemainingPages<CrmActivity>(first.data ?? [], fetchPage, PAGE_SIZE)
-  return { rows: rows.slice(0, CRM_OPEN_ACTIVITIES_MAX_ROWS), truncated: rows.length >= CRM_OPEN_ACTIVITIES_MAX_ROWS }
+  const rows = await collectRemainingPages<CrmActivity>(first.data ?? [], countingFetch, PAGE_SIZE)
+  return {
+    rows: rows.slice(0, CRM_OPEN_ACTIVITIES_MAX_ROWS),
+    truncated: fetchedCount >= CRM_OPEN_ACTIVITIES_MAX_ROWS,
+  }
 }
 
 export interface CreateTodoInput extends Partial<Omit<CrmActivityInsert, 'id' | 'space_id' | 'org_id' | 'subject' | 'sobject'>> {
