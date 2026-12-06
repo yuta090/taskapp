@@ -7,9 +7,9 @@
  * /api/tools・/api/mcp の利用記録（cli_usage_logs.error_detail・運営画面専用）にだけ使う。
  */
 export class ToolUserError extends Error {
-  readonly status: 400 | 403 | 404 | 409
+  readonly status: 400 | 403 | 404 | 409 | 429
 
-  constructor(message: string, status: 400 | 403 | 404 | 409 = 400, options?: { cause?: unknown }) {
+  constructor(message: string, status: 400 | 403 | 404 | 409 | 429 = 400, options?: { cause?: unknown }) {
     super(message, options)
     this.name = 'ToolUserError'
     this.status = status

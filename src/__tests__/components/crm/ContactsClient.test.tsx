@@ -81,6 +81,7 @@ vi.mock('@/lib/hooks/useCrmActivities', () => ({
     error: null,
     truncated: false,
     createTodo: vi.fn(),
+    createEvent: vi.fn(),
     updateActivity: vi.fn(),
     deleteActivity: vi.fn(),
   }),
@@ -94,6 +95,19 @@ vi.mock('@/lib/hooks/useCrmTaskStatuses', () => ({
     isPending: false,
     isLoadingError: false,
     error: null,
+  }),
+}))
+// 商談の責任者（商談の Inspector だけが使う。この画面の対象ではないので空で足りる）
+vi.mock('@/lib/hooks/useCrmOpportunityContactRoles', () => ({
+  useCrmOpportunityContactRoles: () => ({
+    roles: [],
+    isPending: false,
+    isLoadingError: false,
+    error: null,
+    addRole: vi.fn(),
+    setRole: vi.fn(),
+    setPrimary: vi.fn(),
+    removeRole: vi.fn(),
   }),
 }))
 vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({

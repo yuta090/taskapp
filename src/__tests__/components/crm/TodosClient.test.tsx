@@ -2,7 +2,7 @@ import React from 'react'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, within } from '@testing-library/react'
 import { TodosClient } from '@/app/(internal)/[orgId]/project/[spaceId]/crm/todos/TodosClient'
-import { todo } from './activityFixtures'
+import { event, todo } from './activityFixtures'
 import type { CrmAccount, CrmActivity, CrmContact, CrmOpportunity, CrmTaskStatus } from '@/types/database'
 
 /**
@@ -46,6 +46,19 @@ vi.mock('@/lib/hooks/useCrmTaskStatuses', () => ({ useCrmTaskStatuses: (...a: un
 vi.mock('@/lib/hooks/useCrmAccounts', () => ({ useCrmAccounts: (...a: unknown[]) => mockAccounts(...a) }))
 vi.mock('@/lib/hooks/useCrmContacts', () => ({ useCrmContacts: (...a: unknown[]) => mockContacts(...a) }))
 vi.mock('@/lib/hooks/useCrmOpportunities', () => ({ useCrmOpportunities: (...a: unknown[]) => mockOpps(...a) }))
+// 商談の責任者（商談の Inspector だけが使う。この画面の対象ではないので空で足りる）
+vi.mock('@/lib/hooks/useCrmOpportunityContactRoles', () => ({
+  useCrmOpportunityContactRoles: () => ({
+    roles: [],
+    isPending: false,
+    isLoadingError: false,
+    error: null,
+    addRole: vi.fn(),
+    setRole: vi.fn(),
+    setPrimary: vi.fn(),
+    removeRole: vi.fn(),
+  }),
+}))
 vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({ useCrmOpportunityStages: (...a: unknown[]) => mockStages(...a) }))
 // リード（Inspector がリードのパネルを出すときだけ使う。この画面の対象ではないので空で足りる）
 vi.mock('@/lib/hooks/useCrmLeads', () => ({
@@ -200,6 +213,14 @@ describe('TodosClient — 一覧', () => {
     setup()
     expect(headings()).toEqual(['期限切れ（1 件）', '今日（1 件）', '今後（1 件）', '期日なし（1 件）'])
     expect(rowIds()).toEqual(['over', 'today', 'later', 'none'])
+  })
+
+  it('行動（Event）は ToDo タブに出さず、件数にも入れない', () => {
+    setup({ activities: [...ACTIVITIES, event({ id: 'ev', subject: '打ち合わせ', owner_id: ME })] })
+    expect(screen.queryByTestId('crm-todo-row-ev')).toBeNull()
+    expect(headings()).toEqual(['期限切れ（1 件）', '今日（1 件）', '今後（1 件）', '期日なし（1 件）'])
+    fireEvent.click(screen.getByRole('button', { name: '全員' }))
+    expect(screen.queryByTestId('crm-todo-row-ev')).toBeNull()
   })
 
   it('空のグループには「ありません」を出す', () => {

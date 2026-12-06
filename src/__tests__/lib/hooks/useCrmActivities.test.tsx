@@ -239,6 +239,79 @@ describe('useCrmActivities — 作る（楽観的）', () => {
   })
 })
 
+describe('useCrmActivities — 行動（Event）を作る（楽観的）', () => {
+  const START = '2026-12-08T14:00:00+09:00'
+  const END = '2026-12-08T15:00:00+09:00'
+
+  it('通信の前に先頭へ出る。状況の既定は入れず、完了にもならない。未完了の一覧には入らない', async () => {
+    let release: (v: Result) => void = () => {}
+    const mock = setup((call) => {
+      if (hasOp(call, 'insert')) return new Promise((resolve) => { release = resolve })
+      return { data: [act1({ id: 'old', subject: '既存' })], error: null }
+    })
+    const qc = newClient()
+    qc.setQueryData(crmQueryKeys.openActivities(SPACE), [act1({ id: 'old' })])
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.activities).toHaveLength(1))
+
+    let promise: Promise<CrmActivity> | undefined
+    act(() => {
+      promise = result.current.createEvent({ subject: '打ち合わせ', start_at: START, end_at: END, what_opportunity_id: 'opp-1', owner_id: 'user-me' })
+    })
+    await waitFor(() => expect(result.current.activities.map((c) => c.subject)).toEqual(['打ち合わせ', '既存']))
+    const created = result.current.activities[0]
+    expect(created).toMatchObject({
+      sobject: 'Event',
+      status: null,
+      is_closed: false,
+      completed_at: null,
+      start_at: START,
+      end_at: END,
+      is_all_day: false,
+      created_by: 'user-me',
+    })
+    expect(qc.getQueryData<CrmActivity[]>(crmQueryKeys.openActivities(SPACE))?.map((r) => r.id)).toEqual(['old'])
+
+    await waitFor(() => expect(mock.calls.some((c) => hasOp(c, 'insert'))).toBe(true))
+    const payload = opArgs(mock.calls.find((c) => hasOp(c, 'insert'))!, 'insert')![0] as Record<string, unknown>
+    expect(payload).toMatchObject({ id: created.id, space_id: SPACE, org_id: ORG, sobject: 'Event', subject: '打ち合わせ', start_at: START, end_at: END })
+    expect(payload.status ?? null).toBeNull()
+    for (const key of ['account_id', 'is_closed', 'completed_at', 'created_by', 'updated_at']) expect(payload).not.toHaveProperty(key)
+
+    release({ data: { ...created, updated_at: '2030-01-01T00:00:00+09:00' }, error: null })
+    await act(async () => { await promise })
+    await waitFor(() => expect(result.current.activities[0]).toMatchObject({ id: created.id, updated_at: '2030-01-01T00:00:00+09:00' }))
+  })
+
+  it('状況の表を読めていなくても作れる（状況を要らない）', async () => {
+    const mock = setup((call) => (hasOp(call, 'insert') ? { data: act1({ id: 'x', sobject: 'Event' }), error: null } : { data: [], error: null }))
+    const { result } = render(newClient(false))
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    await act(async () => { await result.current.createEvent({ subject: '訪問', start_at: START, end_at: END }) })
+    expect(mock.calls.some((c) => hasOp(c, 'insert'))).toBe(true)
+  })
+
+  it('失敗したら一覧から取り除き、エラーを投げる', async () => {
+    setup((call) => (hasOp(call, 'insert') ? { data: null, error: new Error('rls') } : { data: [act1({ id: 'old' })], error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.activities).toHaveLength(1))
+    await act(async () => {
+      await expect(result.current.createEvent({ subject: 'だめ', start_at: START, end_at: END })).rejects.toThrow('rls')
+    })
+    expect(result.current.activities.map((c) => c.id)).toEqual(['old'])
+  })
+
+  it('件名が空・開始か終了が無いときは、通信せず断る', async () => {
+    const mock = setup(() => ({ data: [], error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    await act(async () => { await expect(result.current.createEvent({ subject: '  ', start_at: START, end_at: END })).rejects.toThrow() })
+    await act(async () => { await expect(result.current.createEvent({ subject: 'a', start_at: '', end_at: END })).rejects.toThrow() })
+    await act(async () => { await expect(result.current.createEvent({ subject: 'a', start_at: START, end_at: '' })).rejects.toThrow() })
+    expect(mock.calls.some((c) => hasOp(c, 'insert'))).toBe(false)
+  })
+})
+
 describe('useCrmActivities — 直す・消す（楽観的）', () => {
   it('完了にすると、完了・完了した時刻が通信の前に変わる。失敗したら状況ごと戻る', async () => {
     const d = deferred()

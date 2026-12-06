@@ -232,6 +232,35 @@ export const SF_SCHEMAS: Readonly<Record<SfObjectName, SfObjectSchema>> = {
   Task: TASK,
 }
 
+/**
+ * 商談の責任者（SF の OpportunityContactRole）の対応。
+ *
+ * CSV の取り込み（SF_OBJECT_NAMES・rpc_crm_import）には含めない。取り込みは後の PR。
+ * そのため SfObjectName には足さず、別の定数で持つ。column は表の列名そのもの
+ * （OpportunityId / ContactId は同じ space の uuid）。
+ */
+export interface SfRelatedObjectSchema {
+  sobject: 'OpportunityContactRole'
+  label: string
+  table: string
+  fields: readonly SfField[]
+  readOnly: readonly SfReadOnlyField[]
+}
+
+export const OPPORTUNITY_CONTACT_ROLE_SCHEMA: SfRelatedObjectSchema = {
+  sobject: 'OpportunityContactRole',
+  label: '商談の責任者',
+  table: 'crm_opportunity_contact_roles',
+  fields: [
+    ID,
+    f('OpportunityId', 'opportunity_id', '商談', 'ref'),
+    f('ContactId', 'contact_id', '責任者', 'ref'),
+    f('Role', 'role', '役割'),
+    f('IsPrimary', 'is_primary', '主', 'boolean'),
+  ],
+  readOnly: COMMON_READ_ONLY.filter((x) => x.sf !== 'LastActivityDate'),
+}
+
 export function isSfObjectName(value: unknown): value is SfObjectName {
   return typeof value === 'string' && (SF_OBJECT_NAMES as readonly string[]).includes(value)
 }
@@ -254,4 +283,37 @@ export function findFieldByLabel(sobject: SfObjectName, label: string): SfField 
 export function findReadOnlyByName(sobject: SfObjectName, nameOrLabel: string): SfReadOnlyField | undefined {
   const key = norm(nameOrLabel)
   return SF_SCHEMAS[sobject].readOnly.find((x) => norm(x.sf) === key || norm(x.label) === key)
+}
+
+/**
+ * 行動（SF の Event）の対応。表は ToDo と同じ crm_activities（sobject = 'Event'）。
+ *
+ * CSV の取り込み（SF_OBJECT_NAMES・rpc_crm_import）には含めない。取り込みは後の PR。
+ * そのため SfObjectName には足さず、別の定数で持つ。column は表の列名そのもの。
+ */
+export interface SfEventSchema {
+  sobject: 'Event'
+  label: string
+  table: string
+  fields: readonly SfField[]
+  readOnly: readonly SfReadOnlyField[]
+}
+
+export const EVENT_SCHEMA: SfEventSchema = {
+  sobject: 'Event',
+  label: '行動',
+  table: 'crm_activities',
+  fields: [
+    ID,
+    f('Subject', 'subject', '件名'),
+    f('StartDateTime', 'start_at', '開始', 'datetime'),
+    f('EndDateTime', 'end_at', '終了', 'datetime'),
+    f('IsAllDayEvent', 'is_all_day', '終日', 'boolean'),
+    f('Location', 'location', '場所'),
+    OWNER,
+    f('WhatId', 'what_ref', '関連先（Id）', 'ref'),
+    f('WhoId', 'who_ref', '責任者・リード（Id）', 'ref'),
+    f('Description', 'description', '説明'),
+  ],
+  readOnly: [ro('AccountId', '取引先（関連先から決まります）'), ...COMMON_READ_ONLY.filter((x) => x.sf !== 'LastActivityDate')],
 }

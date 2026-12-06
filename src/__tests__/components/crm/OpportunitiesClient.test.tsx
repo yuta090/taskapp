@@ -3,7 +3,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, within, waitFor, act, cleanup } from '@testing-library/react'
 import { OpportunitiesClient } from '@/app/(internal)/[orgId]/project/[spaceId]/crm/opportunities/OpportunitiesClient'
 import { todo } from './activityFixtures'
-import type { CrmAccount, CrmActivity, CrmOpportunity, CrmOpportunityStage } from '@/types/database'
+import { toast } from 'sonner'
+import type { CrmAccount, CrmActivity, CrmContact, CrmOpportunity, CrmOpportunityContactRole, CrmOpportunityStage } from '@/types/database'
 
 /**
  * 商談タブ（一覧 + Inspector）。
@@ -19,6 +20,7 @@ const mockMine = vi.fn()
 const mockAccounts = vi.fn()
 const mockContacts = vi.fn()
 const mockOpps = vi.fn()
+const mockRoles = vi.fn()
 const mockStages = vi.fn()
 const mockActivities = vi.fn()
 const mockTaskStatuses = vi.fn()
@@ -29,6 +31,8 @@ const createOpportunity = vi.fn()
 const updateOpportunity = vi.fn()
 const deleteOpportunity = vi.fn()
 const createTodo = vi.fn()
+const createEvent = vi.fn()
+const roleOps = { addRole: vi.fn(), setRole: vi.fn(), setPrimary: vi.fn(), removeRole: vi.fn() }
 const searchParamsRef = { current: new URLSearchParams() }
 
 vi.mock('@/lib/hooks/useCrmPermissions', () => ({ useCrmPermissions: (...a: unknown[]) => mockPerms(...a) }))
@@ -49,6 +53,7 @@ vi.mock('@/lib/hooks/useCrmOpportunities', () => ({
   useCrmOpportunities: (...a: unknown[]) => mockOpps(...a),
   CRM_OPPORTUNITIES_MAX_ROWS: 10000,
 }))
+vi.mock('@/lib/hooks/useCrmOpportunityContactRoles', () => ({ useCrmOpportunityContactRoles: (...a: unknown[]) => mockRoles(...a) }))
 vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({ useCrmOpportunityStages: (...a: unknown[]) => mockStages(...a) }))
 // 上限を超えた space のサーバー検索（通信はしない。呼ばれ方と、返す結果をテストが決める）
 const searchCalls: Array<{ kind: string; query: string; enabled: boolean; accountIds?: readonly string[] }> = []
@@ -227,6 +232,8 @@ function setup(
     openPending?: boolean
     openLoadingError?: boolean
     openTruncated?: boolean
+    contacts?: CrmContact[]
+    roles?: CrmOpportunityContactRole[]
   } = {}
 ) {
   const { canWrite = true, canManage = false, opps = OPPS, accounts = ACCOUNTS, pending = false, truncated = false, activities = [] } = opts
@@ -250,7 +257,7 @@ function setup(
     deleteAccount: vi.fn(),
   })
   mockContacts.mockReturnValue({
-    contacts: [],
+    contacts: opts.contacts ?? [],
     isPending: false,
     isLoadingError: false,
     error: null,
@@ -258,6 +265,13 @@ function setup(
     createContact: vi.fn(),
     updateContact: vi.fn(),
     deleteContact: vi.fn(),
+  })
+  mockRoles.mockReturnValue({
+    roles: opts.roles ?? [],
+    isPending: false,
+    isLoadingError: false,
+    error: null,
+    ...roleOps,
   })
   mockOpps.mockReturnValue({
     opportunities: opps,
@@ -280,6 +294,7 @@ function setup(
     openLoadingError,
     openTruncated,
     createTodo,
+    createEvent,
     updateActivity: vi.fn(),
     deleteActivity: vi.fn(),
   })
@@ -329,6 +344,7 @@ beforeEach(() => {
   updateOpportunity.mockResolvedValue(undefined)
   deleteOpportunity.mockResolvedValue(undefined)
   createTodo.mockImplementation(async (input: { subject: string }) => todo({ id: 'new-todo', subject: input.subject }))
+  for (const fn of Object.values(roleOps)) fn.mockResolvedValue(undefined)
 })
 
 afterEach(() => {
@@ -702,10 +718,33 @@ describe('OpportunitiesClient — 抜け漏れ（要対応）', () => {
     render(<>{lastInspector()}</>)
     expect(screen.getByRole('region', { name: '活動' })).toHaveTextContent('見積もりを送る')
     fireEvent.click(screen.getByRole('button', { name: '活動を記録' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'ToDo' }))
     const input = screen.getByLabelText('ToDo の件名')
     fireEvent.change(input, { target: { value: '電話する' } })
     fireEvent.keyDown(input, { key: 'Enter' })
     expect(createTodo).toHaveBeenCalledWith({ subject: '電話する', owner_id: ME, what_opportunity_id: 'p1' })
+    expect(createEvent).not.toHaveBeenCalled()
+  })
+
+  it('「活動を記録」→「行動」で、商談につけた行動を作る（開始は次の正時・終了は 1 時間後）', async () => {
+    setupFollowUp()
+    createEvent.mockResolvedValue(todo({ id: 'new-event', sobject: 'Event' }))
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+    render(<>{lastInspector()}</>)
+    fireEvent.click(screen.getByRole('button', { name: '活動を記録' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '行動' }))
+    const input = screen.getByLabelText('行動の件名')
+    fireEvent.change(input, { target: { value: '訪問する' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(createTodo).not.toHaveBeenCalled()
+    expect(createEvent).toHaveBeenCalledTimes(1)
+    const arg = createEvent.mock.calls[0][0] as { subject: string; owner_id: string; what_opportunity_id: string; start_at: string; end_at: string }
+    expect(arg).toMatchObject({ subject: '訪問する', owner_id: ME, what_opportunity_id: 'p1' })
+    const start = new Date(arg.start_at)
+    expect(start.getMinutes()).toBe(0)
+    expect(new Date(arg.end_at).getTime() - start.getTime()).toBe(3_600_000)
+    expect(start.getTime()).toBeGreaterThan(Date.now())
+    expect(start.getTime() - Date.now()).toBeLessThanOrEqual(3_600_000)
   })
 
   it('活動の行を押すと Inspector が ToDo に替わり、「← 基幹刷新」で戻れる', () => {
@@ -790,5 +829,97 @@ describe('OpportunitiesClient — 上限を超えた space のサーバー検索
       vi.advanceTimersByTime(600)
     })
     expect(screen.getByTestId('crm-server-search-has-more')).toHaveTextContent('検索語を足してください')
+  })
+})
+
+describe('OpportunitiesClient — 責任者の節', () => {
+  function con(over: Partial<CrmContact> & { id: string; name: string }): CrmContact {
+    return {
+      space_id: 's1', org_id: 'o1', sf_id: null, custom_fields: {}, created_by: ME, updated_by: null,
+      created_at: '2026-11-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z', account_id: 'a1',
+      last_name: over.name, first_name: null, last_name_kana: null, first_name_kana: null, title: null, department: null,
+      email: null, phone: null, mobile_phone: null, phone_digits: ' ', lead_source: null, description: '', owner_id: null,
+      ...over,
+    }
+  }
+  const CONTACTS = [
+    con({ id: 'c1', name: '田中 太郎' }),
+    con({ id: 'c2', name: '鈴木 花子' }),
+    con({ id: 'c3', name: '別会社 一郎', account_id: 'a2' }),
+  ]
+  const ROLES: CrmOpportunityContactRole[] = [
+    {
+      id: 'r1', space_id: 's1', org_id: 'o1', sf_id: null, custom_fields: {}, created_by: ME, updated_by: null,
+      created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
+      opportunity_id: 'p1', contact_id: 'c1', role: 'Decision Maker', is_primary: true,
+    },
+  ]
+
+  function open(opts: Parameters<typeof setup>[0] = {}) {
+    setup({ contacts: CONTACTS, roles: ROLES, ...opts })
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+    return render(<>{lastInspector()}</>)
+  }
+
+  it('商談を開くまでは責任者を読まず、開いた商談の id で読む', () => {
+    setup({ contacts: CONTACTS, roles: ROLES })
+    expect(mockRoles).toHaveBeenLastCalledWith(expect.objectContaining({ spaceId: 's1', orgId: 'o1', opportunityId: '', enabled: false }))
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+    expect(mockRoles).toHaveBeenLastCalledWith(expect.objectContaining({ spaceId: 's1', orgId: 'o1', opportunityId: 'p1', enabled: true }))
+  })
+
+  it('Inspector に「責任者」の節を出し、付いている責任者を氏名・役割・主で見せる', () => {
+    open()
+    const region = screen.getByRole('region', { name: '責任者' })
+    expect(within(region).getByRole('heading', { name: '責任者 (1)' })).toBeInTheDocument()
+    expect(within(region).getByLabelText('田中 太郎の役割')).toHaveValue('Decision Maker')
+    expect(within(region).getByRole('button', { name: '田中 太郎の主を外す' })).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('「＋」で商談の取引先の責任者を選ぶと addRole を呼ぶ。役割・主・外すもそれぞれのフックの関数を呼ぶ', () => {
+    open()
+    fireEvent.click(screen.getByRole('button', { name: '責任者を追加' }))
+    const picker = screen.getByLabelText('追加する責任者')
+    expect(within(picker).getAllByRole('option').map((o) => o.textContent)).toEqual(['選んでください', '鈴木 花子'])
+    fireEvent.change(picker, { target: { value: 'c2' } })
+    expect(roleOps.addRole).toHaveBeenCalledWith('c2')
+    fireEvent.change(screen.getByLabelText('田中 太郎の役割'), { target: { value: 'Evaluator' } })
+    expect(roleOps.setRole).toHaveBeenCalledWith('r1', 'Evaluator')
+    fireEvent.click(screen.getByRole('button', { name: '田中 太郎の主を外す' }))
+    expect(roleOps.setPrimary).toHaveBeenCalledWith('r1', false)
+    fireEvent.click(screen.getByRole('button', { name: '田中 太郎を外す' }))
+    expect(roleOps.removeRole).toHaveBeenCalledWith('r1')
+  })
+
+  it('保存に失敗したら、トーストで知らせる', async () => {
+    roleOps.addRole.mockRejectedValue(new Error('追加できませんでした'))
+    roleOps.removeRole.mockRejectedValue(new Error('外せませんでした'))
+    open()
+    fireEvent.click(screen.getByRole('button', { name: '責任者を追加' }))
+    fireEvent.change(screen.getByLabelText('追加する責任者'), { target: { value: 'c2' } })
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('追加できませんでした'))
+    fireEvent.click(screen.getByRole('button', { name: '田中 太郎を外す' }))
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('外せませんでした'))
+  })
+
+  it('名前を押すと、Inspector が責任者に替わり、「← 基幹刷新」で戻れる', () => {
+    const view = open()
+    fireEvent.click(screen.getByRole('button', { name: '田中 太郎' }))
+    view.unmount()
+    const contactView = render(<>{lastInspector()}</>)
+    expect(screen.getByTestId('crm-contact-inspector')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '← 基幹刷新' }))
+    contactView.unmount()
+    render(<>{lastInspector()}</>)
+    expect(screen.getByTestId('crm-opportunity-inspector')).toBeInTheDocument()
+  })
+
+  it('見るだけの人には、追加・役割の選択・外すを出さない', () => {
+    open({ canWrite: false })
+    const region = screen.getByRole('region', { name: '責任者' })
+    expect(within(region).getByText('決裁者')).toBeInTheDocument()
+    expect(within(region).queryByRole('button', { name: '責任者を追加' })).toBeNull()
+    expect(within(region).queryByRole('combobox')).toBeNull()
+    expect(within(region).queryByRole('button', { name: '田中 太郎を外す' })).toBeNull()
   })
 })

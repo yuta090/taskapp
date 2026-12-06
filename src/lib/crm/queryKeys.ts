@@ -16,6 +16,9 @@ export const CONTACTS_KEY_VERSION = 'v1'
 /** 商談の一覧の形が変わったら上げる */
 export const OPPORTUNITIES_KEY_VERSION = 'v1'
 
+/** 商談の責任者の一覧の形が変わったら上げる */
+export const OPPORTUNITY_CONTACT_ROLES_KEY_VERSION = 'v1'
+
 /** 商談のフェーズの一覧の形が変わったら上げる */
 export const OPPORTUNITY_STAGES_KEY_VERSION = 'v1'
 
@@ -47,6 +50,11 @@ export const crmQueryKeys = {
   contacts: (spaceId: string) => ['crm', 'contacts', spaceId, CONTACTS_KEY_VERSION] as const,
   /** space の商談（全件）。取引先の Inspector の「商談」の節もここから絞る（取引先ごとに取り直さない） */
   opportunities: (spaceId: string) => ['crm', 'opportunities', spaceId, OPPORTUNITIES_KEY_VERSION] as const,
+  /** space の商談の責任者のキーの先頭（商談ごとのキーをまとめて無効にするとき。責任者を消したときなど） */
+  opportunityContactRolesAll: (spaceId: string) => ['crm', 'opportunity-contact-roles', spaceId] as const,
+  /** 1 つの商談の責任者（商談を開いたときだけ読む。商談ごとに別のキー） */
+  opportunityContactRoles: (spaceId: string, opportunityId: string) =>
+    ['crm', 'opportunity-contact-roles', spaceId, opportunityId, OPPORTUNITY_CONTACT_ROLES_KEY_VERSION] as const,
   /** space の商談のフェーズ（全件・無効なものも含む。数は 10 前後なのでページ分けしない） */
   opportunityStages: (spaceId: string) => ['crm', 'opportunity-stages', spaceId, OPPORTUNITY_STAGES_KEY_VERSION] as const,
   /** space の活動（ToDo・全件）。商談・取引先・責任者の Inspector の「活動」の節もここから絞る（画面ごとに取り直さない） */
@@ -74,6 +82,11 @@ export const crmQueryKeys = {
    */
   search: (kind: string, spaceId: string, query: string, scope = '') =>
     ['crm', 'search', kind, spaceId, SEARCH_KEY_VERSION, scope, query] as const,
+  /**
+   * 横断検索（rpc_crm_search。取引先・責任者・リード・商談を 1 回で探す）の結果。query は前後の空白を除いた検索語。
+   * 先頭の 'search' のあとが spaceId なので、上の search（kind が続く）とは重ならない
+   */
+  globalSearch: (spaceId: string, query: string) => ['crm', 'search', spaceId, query] as const,
 }
 
 /**

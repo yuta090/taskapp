@@ -10,8 +10,10 @@ import { generateApiKey, STALE_CLIENT_KEY_MESSAGE } from '@/lib/api-keys/generat
 // 一覧（GET）と発行直後の応答（POST）は同じ列だけを返す。key_hash など画面が使わない列は返さない。
 // space_id: プロジェクト設定で作った鍵（scope=space）も持ち主が入ってここに並ぶ。
 // allowed_space_ids が空なので、どのプロジェクトの鍵かを返さないと「全スペース」と誤表示される
+// crm_enabled: 営業データ（CRM）を扱う鍵かどうか（画面のスイッチの表示用。切り替えは rpc_api_key_set_crm_enabled）
+// issued_via: manual=画面で発行 / oauth=外部チャットの接続で作られた鍵（oauth の鍵にはスイッチを出さない）
 const USER_KEY_COLUMNS =
-  'id, name, key_prefix, created_at, last_used_at, expires_at, is_active, scope, space_id, allowed_space_ids, allowed_actions'
+  'id, name, key_prefix, created_at, last_used_at, expires_at, is_active, scope, space_id, allowed_space_ids, allowed_actions, crm_enabled, issued_via'
 
 // Get current user from session（二要素認証で弾く場合は blocked にレスポンスを入れて返す）
 async function getCurrentUser(): Promise<{ user: User; blocked?: undefined } | { user?: undefined; blocked: NextResponse } | null> {

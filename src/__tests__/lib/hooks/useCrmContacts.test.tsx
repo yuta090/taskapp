@@ -337,6 +337,31 @@ describe('useCrmContacts — 取得中に書いたとき、遅れて届いた取
     expect(mock.calls.length).toBe(before + 1)
     expect(qc.getQueryState(crmQueryKeys.contacts(SPACE))?.isInvalidated).toBe(true)
   })
+
+  it('消すと DB が商談の責任者の行も連鎖で消すので、手元の商談の責任者の一覧に「古い」印を付ける（取り直しは開いたときだけ）', async () => {
+    const mock = setup((call) => (hasOp(call, 'delete') ? { data: null, error: null } : { data: [contact({ id: 'a' }), contact({ id: 'b' })], error: null }))
+    const qc = newClient()
+    const rolesKey = crmQueryKeys.opportunityContactRoles(SPACE, 'opp-1')
+    qc.setQueryData(rolesKey, [{ id: 'r1', contact_id: 'b' }])
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.contacts).toHaveLength(2))
+    const before = mock.calls.length
+    await act(async () => { await result.current.deleteContact('b') })
+    expect(qc.getQueryState(rolesKey)?.isInvalidated).toBe(true)
+    // 開いていない商談の責任者は、その場で取りに行かない
+    expect(mock.calls.length).toBe(before + 1)
+  })
+
+  it('消すのに失敗したときは、商談の責任者の一覧に触らない', async () => {
+    setup((call) => (hasOp(call, 'delete') ? { data: null, error: { message: 'ng' } } : { data: [contact({ id: 'a' }), contact({ id: 'b' })], error: null }))
+    const qc = newClient()
+    const rolesKey = crmQueryKeys.opportunityContactRoles(SPACE, 'opp-1')
+    qc.setQueryData(rolesKey, [{ id: 'r1', contact_id: 'b' }])
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.contacts).toHaveLength(2))
+    await act(async () => { await result.current.deleteContact('b').catch(() => {}) })
+    expect(qc.getQueryState(rolesKey)?.isInvalidated).toBe(false)
+  })
 })
 
 describe('useCrmContacts — 最初の読み込み中に作ったとき', () => {
