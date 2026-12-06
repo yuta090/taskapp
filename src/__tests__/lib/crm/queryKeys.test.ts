@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { crmImportInvalidateKeys, crmQueryKeys } from '@/lib/crm/queryKeys'
+import { crmCustomFieldListKeys, crmImportInvalidateKeys, crmQueryKeys } from '@/lib/crm/queryKeys'
 
 describe('crmImportInvalidateKeys（取り込み後に古くする一覧）', () => {
   const S = 'space-1'
@@ -31,5 +31,25 @@ describe('商談の責任者のキー', () => {
   })
   it('全件の一覧のキー（商談など）と重ならない', () => {
     expect(crmQueryKeys.opportunityContactRoles('space-1', 'opp-a')[1]).not.toBe(crmQueryKeys.opportunities('space-1')[1])
+  })
+})
+
+describe('カスタム項目のキー', () => {
+  const S = 'space-1'
+  it('定義の一覧は space ごとで、ほかの一覧のキーと重ならない', () => {
+    const k = crmQueryKeys.customFieldDefs(S)
+    expect(k[0]).toBe('crm')
+    expect(k).toContain(S)
+    expect(crmQueryKeys.customFieldDefs('space-2')).not.toEqual(k)
+    for (const other of [crmQueryKeys.accounts(S), crmQueryKeys.taskStatuses(S), crmQueryKeys.leadsAll(S)]) {
+      expect(other[1]).not.toBe(k[1])
+    }
+  })
+  it('値を書いたとき書き換える一覧（種類ごと）', () => {
+    expect(crmCustomFieldListKeys(S, 'Account')).toEqual([crmQueryKeys.accounts(S)])
+    expect(crmCustomFieldListKeys(S, 'Contact')).toEqual([crmQueryKeys.contacts(S)])
+    expect(crmCustomFieldListKeys(S, 'Opportunity')).toEqual([crmQueryKeys.opportunities(S)])
+    expect(crmCustomFieldListKeys(S, 'Lead')).toEqual([crmQueryKeys.leads(S)])
+    expect(crmCustomFieldListKeys(S, 'Task')).toEqual([crmQueryKeys.activities(S), crmQueryKeys.openActivities(S)])
   })
 })

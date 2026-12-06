@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, within } from '@testing-library/react'
 import { OpportunityInspector } from '@/components/crm/OpportunityInspector'
 import { todo } from './activityFixtures'
+import type { CustomFieldsSectionData } from '@/components/crm/CustomFieldsSection'
 import type { CrmOpportunity, CrmOpportunityStage } from '@/types/database'
 
 /**
@@ -405,5 +406,23 @@ describe('OpportunityInspector — 責任者の節', () => {
     expect(within(region).queryByRole('button', { name: '責任者を追加' })).toBeNull()
     expect(within(region).queryByRole('combobox')).toBeNull()
     expect(within(region).queryByRole('button', { name: '田中 太郎を外す' })).toBeNull()
+  })
+})
+
+const customFieldsSection = (): CustomFieldsSectionData => ({
+  defs: [{ id: 'd1', api_name: 'Rank__c', label: 'ランク', data_type: 'text', picklist_values: [], sort_order: 1 }],
+  values: { Rank__c: 'A' },
+  canManage: false,
+  settingsHref: '/o1/project/s1/settings',
+  onSave: vi.fn().mockResolvedValue(null),
+})
+
+describe('OpportunityInspector — その他の項目', () => {
+  it('渡すと、カスタム項目を入力欄で出す。渡さなければ出さない', () => {
+    const { unmount } = setup({ customFieldsSection: customFieldsSection() })
+    expect(screen.getByLabelText('ランク')).toHaveValue('A')
+    unmount()
+    setup()
+    expect(screen.queryByRole('region', { name: 'その他の項目' })).toBeNull()
   })
 })

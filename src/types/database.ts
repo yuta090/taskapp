@@ -1939,6 +1939,56 @@ export interface Database {
           is_closed?: boolean
         }
       }
+      crm_custom_field_defs: {
+        Row: {
+          id: string
+          space_id: string
+          org_id: string
+          created_by: string | null
+          updated_by: string | null
+          created_at: string
+          updated_at: string
+          /** 付ける種類（Account / Contact / Opportunity / Lead / Task） */
+          sobject: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          /** custom_fields のキー（英数字と _ で最後が __c） */
+          api_name: string
+          /** 表示名。画面には必ずこちらを出す */
+          label: string
+          data_type:
+            | 'text'
+            | 'textarea'
+            | 'number'
+            | 'currency'
+            | 'percent'
+            | 'date'
+            | 'datetime'
+            | 'checkbox'
+            | 'picklist'
+            | 'email'
+            | 'phone'
+            | 'url'
+          /** 選択リストの選択肢（ほかの型は空の配列） */
+          picklist_values: string[]
+          sort_order: number
+        }
+        // クライアントは読むだけ。書くのは rpc_crm_custom_field_def_create / update / delete
+        Insert: {
+          id?: string
+          space_id: string
+          org_id: string
+          sobject: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          api_name: string
+          label: string
+          data_type: string
+          picklist_values?: string[]
+          sort_order?: number
+        }
+        Update: {
+          label?: string
+          picklist_values?: string[]
+          sort_order?: number
+        }
+      }
       crm_activities: {
         Row: {
           id: string
@@ -2099,6 +2149,74 @@ export interface Database {
           subtitle: string
           extra: string
         }>
+      }
+      rpc_crm_custom_field_def_create: {
+        Args: {
+          p_space: string
+          p_sobject: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          p_api_name: string
+          p_label: string
+          p_data_type: string
+          p_picklist_values?: string[] | null
+        }
+        Returns: Tables['crm_custom_field_defs']['Row']
+      }
+      rpc_crm_custom_field_def_update: {
+        Args: {
+          p_id: string
+          p_label?: string | null
+          p_picklist_values?: string[] | null
+          p_sort_order?: number | null
+        }
+        Returns: Tables['crm_custom_field_defs']['Row']
+      }
+      rpc_crm_custom_field_def_delete: {
+        Args: {
+          p_id: string
+        }
+        Returns: undefined
+      }
+      crm_check_custom_fields: {
+        Args: {
+          p_space: string
+          p_object: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          p_set?: Json | null
+        }
+        /** 定義の型・選択肢に合わない値があれば 22023（custom_field_invalid: 項目名: 理由）。合えば何も返さない */
+        Returns: undefined
+      }
+      crm_update_record: {
+        Args: {
+          p_space: string
+          p_object: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          p_id: string
+          p_std?: Json | null
+          p_set?: Json | null
+          p_remove?: string[] | null
+        }
+        /** 標準の列（許可リストの列だけ）と独自の項目を 1 回で書く。更新後の行。行が無い・書けないときは null。独自の項目が外れたら 22023 で、列も書かない */
+        Returns: Json | null
+      }
+      rpc_crm_custom_field_def_reorder: {
+        Args: {
+          p_space: string
+          p_sobject: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          /** その種類の定義の id を、新しい順にすべて渡す（過不足があると 22023） */
+          p_ids: string[]
+        }
+        /** 並べ替えたあとの、その種類の定義（sort_order 順） */
+        Returns: Tables['crm_custom_field_defs']['Row'][]
+      }
+      crm_merge_custom_fields: {
+        Args: {
+          p_space: string
+          p_object: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          p_id: string
+          p_set?: Json | null
+          p_remove?: string[] | null
+        }
+        /** 更新後の行（その表の 1 行ぶん）。行が無い・書けない行（取引開始済みのリード）は null */
+        Returns: Json | null
       }
       rpc_crm_lead_convert: {
         Args: {
@@ -2267,6 +2385,7 @@ export type CrmOpportunityContactRole = Tables['crm_opportunity_contact_roles'][
 export type CrmOpportunityContactRoleInsert = Tables['crm_opportunity_contact_roles']['Insert']
 export type CrmOpportunityContactRoleUpdate = Tables['crm_opportunity_contact_roles']['Update']
 export type CrmTaskStatus = Tables['crm_task_statuses']['Row']
+export type CrmCustomFieldDef = Tables['crm_custom_field_defs']['Row']
 export type CrmActivity = Tables['crm_activities']['Row']
 export type CrmActivityInsert = Tables['crm_activities']['Insert']
 export type CrmActivityUpdate = Tables['crm_activities']['Update']

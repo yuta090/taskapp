@@ -660,7 +660,7 @@ select test.check('fp_authenticated_crm_functions', (
   select coalesce(string_agg(p.proname, ',' order by p.proname), '') from pg_proc p
    where p.pronamespace = 'public'::regnamespace and p.proname like '%crm%'
      and p.proname not like 'app\_can\_%'
-     and has_function_privilege('authenticated', p.oid, 'execute')), 'app_list_readable_crm_spaces,rpc_api_key_set_crm_enabled,rpc_crm_enable_space,rpc_crm_import,rpc_crm_lead_convert,rpc_crm_search');
+     and has_function_privilege('authenticated', p.oid, 'execute')), 'app_list_readable_crm_spaces,crm_check_custom_fields,crm_merge_custom_fields,crm_update_record,rpc_api_key_set_crm_enabled,rpc_crm_custom_field_def_create,rpc_crm_custom_field_def_delete,rpc_crm_custom_field_def_reorder,rpc_crm_custom_field_def_update,rpc_crm_enable_space,rpc_crm_import,rpc_crm_lead_convert,rpc_crm_search');
 select test.check('fp_trigger_fn_invoker', (select format('definer=%s lang=%s config=%s', p.prosecdef, l.lanname, array_to_string(p.proconfig, ';'))
   from pg_proc p join pg_language l on l.oid = p.prolang
   where p.oid = to_regprocedure('public.crm_opportunities_sync_stage()')), 'definer=f lang=plpgsql config=search_path=pg_catalog, public');
@@ -706,7 +706,7 @@ select test.check('tp_stage_service_role_writes', test.tbl_priv('service_role', 
 select test.check('cat_crm_tables', (
   select coalesce(string_agg(relname, ',' order by relname), '') from pg_class
    where relnamespace = 'public'::regnamespace and relkind in ('r', 'p') and relname like 'crm\_%'),
-  'crm_accounts,crm_activities,crm_contacts,crm_lead_statuses,crm_leads,crm_opportunities,crm_opportunity_contact_roles,crm_opportunity_stages,crm_space_access,crm_task_statuses');
+  'crm_accounts,crm_activities,crm_contacts,crm_custom_field_defs,crm_lead_statuses,crm_leads,crm_opportunities,crm_opportunity_contact_roles,crm_opportunity_stages,crm_space_access,crm_task_statuses');
 select test.check('cat_opp_policies', (select coalesce(string_agg(policyname || '/' || permissive, ',' order by policyname), '')
   from pg_policies where tablename = 'crm_opportunities'),
   'crm_opportunities_delete/PERMISSIVE,crm_opportunities_insert/PERMISSIVE,crm_opportunities_select/PERMISSIVE,crm_opportunities_update/PERMISSIVE,mfa_required_when_enrolled/RESTRICTIVE');
@@ -725,7 +725,7 @@ select test.check('cat_stage_delete_policy_manage', (select (pg_get_expr(polqual
 -- トリガー: 商談は crm_touch・change_log・取引先の追従・フェーズの同期と、確度・売上予測分類を明示した印の 2 つ
 select test.check('cat_opp_triggers', (select coalesce(string_agg(tgname, ',' order by tgname), '') from pg_trigger
   where tgrelid = to_regclass('public.crm_opportunities') and not tgisinternal),
-  'change_log_capture,crm_activities_follow_account,crm_opportunities_explicit_forecast,crm_opportunities_explicit_probability,crm_opportunities_sync_stage,crm_touch');
+  'change_log_capture,crm_activities_follow_account,crm_custom_fields_guard,crm_opportunities_explicit_forecast,crm_opportunities_explicit_probability,crm_opportunities_sync_stage,crm_touch');
 -- 外部キー: 取引先は on delete なし（no action）・フェーズは on update cascade
 select test.check('cat_account_fk_no_action', (select confdeltype::text from pg_constraint
   where conrelid = to_regclass('public.crm_opportunities') and conname = 'crm_opportunities_account_fkey'), 'a');

@@ -1461,25 +1461,25 @@ export declare const allTools: ({
         object: string;
         spaceId: string;
         limit?: number | undefined;
+        order?: string | undefined;
         fields?: string[] | undefined;
         conditions?: {
             field: string;
             value: string | number | boolean | null;
             operator: string;
         }[] | undefined;
-        order?: string | undefined;
         cursor?: string | undefined;
     }, {
         object: string;
         spaceId: string;
         limit?: number | undefined;
+        order?: string | undefined;
         fields?: string[] | undefined;
         conditions?: {
             field: string;
             value: string | number | boolean | null;
             operator: string;
         }[] | undefined;
-        order?: string | undefined;
         cursor?: string | undefined;
     }>;
     handler: typeof import("./crm.js").crmQuery;

@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
+import { CustomFieldDefsSettings } from '@/components/crm/CustomFieldDefsSettings'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useSpaceMembers } from '@/lib/hooks/useSpaceMembers'
 import { useOrgMembers } from '@/lib/hooks/useOrgMembers'
@@ -263,6 +264,8 @@ function CrmAccessPanel({ orgId, spaceId, meId }: { orgId: string; spaceId: stri
               </ul>
             </div>
           )}
+
+          <CustomFieldDefsSettings spaceId={spaceId} canRead={meId != null && (levelByUser.get(meId) ?? 'none') !== 'none'} />
         </>
       )}
     </div>

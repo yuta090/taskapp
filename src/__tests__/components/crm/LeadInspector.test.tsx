@@ -2,6 +2,7 @@ import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import { LeadInspector } from '@/components/crm/LeadInspector'
+import type { CustomFieldsSectionData } from '@/components/crm/CustomFieldsSection'
 import type { CrmLead, CrmLeadStatus } from '@/types/database'
 
 /**
@@ -273,5 +274,25 @@ describe('LeadInspector — 削除・閉じる', () => {
     expect(handlers.onClose).toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button', { name: '← 株式会社アルファ' }))
     expect(onBack).toHaveBeenCalled()
+  })
+})
+
+const customFieldsSection = (): CustomFieldsSectionData => ({
+  defs: [{ id: 'd1', api_name: 'Rank__c', label: 'ランク', data_type: 'text', picklist_values: [], sort_order: 1 }],
+  values: { Rank__c: 'A' },
+  canManage: false,
+  settingsHref: '/o1/project/s1/settings',
+  onSave: vi.fn().mockResolvedValue(null),
+})
+
+describe('LeadInspector — その他の項目', () => {
+  it('渡すと、カスタム項目を入力欄で出す', () => {
+    setup({ customFieldsSection: customFieldsSection() })
+    expect(screen.getByLabelText('ランク')).toHaveValue('A')
+  })
+  it('取引開始済みのリードは、編集できる人でも読むだけ（DB も断る）', () => {
+    setup({ customFieldsSection: customFieldsSection(), lead: { ...lead, is_converted: true } })
+    expect(screen.queryByLabelText('ランク')).toBeNull()
+    expect(screen.getByRole('region', { name: 'その他の項目' })).toHaveTextContent('A')
   })
 })

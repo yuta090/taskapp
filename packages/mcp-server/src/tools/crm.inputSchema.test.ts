@@ -40,6 +40,12 @@ describe('crm 道具の入力の形', () => {
     expect(Object.keys(crmQuerySchema.shape).sort()).toEqual(['conditions', 'cursor', 'fields', 'limit', 'object', 'order', 'spaceId'])
   })
 
+  it('crm_query の説明に、カスタム項目は fields に名前を書いたときだけ返すことを書く', () => {
+    const tool = allTools.find((t) => t.name === 'crm_query')
+    expect(tool?.description).toContain('カスタム項目は fields に名前を書いたときだけ返す')
+    expect(crmQuerySchema.shape.fields.description).toContain('カスタム項目は fields に名前を書いたときだけ返す')
+  })
+
   it('spaceId は必須（省略できない）', () => {
     expect(crmDescribeSchema.safeParse({}).success).toBe(false)
     expect(crmQuerySchema.safeParse({ object: 'Account' }).success).toBe(false)

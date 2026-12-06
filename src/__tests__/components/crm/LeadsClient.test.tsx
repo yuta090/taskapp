@@ -40,6 +40,10 @@ vi.mock('@/lib/hooks/useCrmLeads', () => ({
   useCrmLeads: (...a: unknown[]) => mockLeads(...a),
   CRM_LEADS_MAX_ROWS: 5000,
 }))
+vi.mock('@/lib/hooks/useCrmCustomFieldDefs', () => ({
+  useCrmCustomFieldDefs: () => ({ defs: [], defsOf: () => [], isPending: false, isLoadingError: false, error: null }),
+}))
+vi.mock('@/lib/hooks/useCrmCustomFieldValue', () => ({ useCrmCustomFieldValue: () => vi.fn() }))
 vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({ useCrmLeadStatuses: (...a: unknown[]) => mockLeadStatuses(...a) }))
 // 上限を超えた space のサーバー検索（通信はしない。呼ばれ方と、返す結果をテストが決める）
 const searchCalls: Array<{ kind: string; query: string; enabled: boolean; includeConverted?: boolean }> = []

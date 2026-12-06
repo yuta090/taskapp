@@ -19,6 +19,11 @@ vi.mock('@/lib/hooks/useCrmPermissions', () => ({ useCrmPermissions: (...a: unkn
 vi.mock('@/lib/hooks/useSpaceMembers', () => ({ useSpaceMembers: (...a: unknown[]) => mockSpaceMembers(...a) }))
 vi.mock('@/lib/hooks/useOrgMembers', () => ({ useOrgMembers: (...a: unknown[]) => mockOrgMembers(...a) }))
 vi.mock('@/lib/hooks/useCrmAccess', () => ({ useCrmSpaceAccess: (...a: unknown[]) => mockSpaceAccess(...a) }))
+vi.mock('@/components/crm/CustomFieldDefsSettings', () => ({
+  CustomFieldDefsSettings: ({ canRead }: { canRead: boolean }) => (
+    <div data-testid="custom-field-defs-stub" data-can-read={String(canRead)} />
+  ),
+}))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 
 const ME = 'user-me'
@@ -94,6 +99,18 @@ describe('CrmAccessSettings — 出す・出さない', () => {
     setup({ rows: [{ user_id: ME, can_write: true }] })
     expect(screen.getByText(/相手先（クライアント・外注先）には表示されません/)).toBeInTheDocument()
     expect(screen.getByText(/管理者にする人は、営業データを任せられる人/)).toBeInTheDocument()
+  })
+})
+
+describe('CrmAccessSettings — 項目の設定に渡す閲覧権限', () => {
+  it('自分にチェック（見る以上）があれば canRead=true', () => {
+    setup({ rows: [{ user_id: ME, can_write: false }] })
+    expect(screen.getByTestId('custom-field-defs-stub')).toHaveAttribute('data-can-read', 'true')
+  })
+
+  it('自分にチェックが無い管理者は canRead=false', () => {
+    setup({ rows: [{ user_id: 'u-yamada', can_write: true }] })
+    expect(screen.getByTestId('custom-field-defs-stub')).toHaveAttribute('data-can-read', 'false')
   })
 })
 

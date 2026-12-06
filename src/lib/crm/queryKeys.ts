@@ -34,6 +34,9 @@ export const LEADS_KEY_VERSION = 'v1'
 /** リード状況の一覧の形が変わったら上げる */
 export const LEAD_STATUSES_KEY_VERSION = 'v1'
 
+/** カスタム項目の定義の一覧の形が変わったら上げる */
+export const CUSTOM_FIELD_DEFS_KEY_VERSION = 'v1'
+
 /** 上限を超えた space のサーバー検索の結果の形が変わったら上げる */
 export const SEARCH_KEY_VERSION = 'v1'
 
@@ -67,6 +70,8 @@ export const crmQueryKeys = {
   openActivities: (spaceId: string) => ['crm', 'activities-open', spaceId, ACTIVITIES_KEY_VERSION] as const,
   /** space の ToDo の状況（全件。数は 5 前後なのでページ分けしない） */
   taskStatuses: (spaceId: string) => ['crm', 'task-statuses', spaceId, TASK_STATUSES_KEY_VERSION] as const,
+  /** space のカスタム項目の定義（全種類・全件。数は種類ごとに 100 個まで） */
+  customFieldDefs: (spaceId: string) => ['crm', 'custom-field-defs', spaceId, CUSTOM_FIELD_DEFS_KEY_VERSION] as const,
   /** space のリード（すべて）のキーの先頭。未変換と取引開始済みの両方をまとめて無効にするときに使う */
   leadsAll: (spaceId: string) => ['crm', 'leads', spaceId] as const,
   /** space の未変換のリード（全件）。一覧の既定。Inspector もここから引く */
@@ -103,6 +108,25 @@ export function crmImportInvalidateKeys(spaceId: string, sobject: SfObjectName):
       return [crmQueryKeys.opportunities(spaceId)]
     case 'Lead':
       return [crmQueryKeys.leadsAll(spaceId)]
+    case 'Task':
+      return [crmQueryKeys.activities(spaceId), crmQueryKeys.openActivities(spaceId)]
+  }
+}
+
+/**
+ * カスタム項目の値を書いたとき、手元の行を書き換える一覧のキー（種類ごと）。
+ * 取引開始済みのリードは書けない（DB が弾く）ので、リードは未変換の一覧だけ。
+ */
+export function crmCustomFieldListKeys(spaceId: string, sobject: SfObjectName): ReadonlyArray<readonly unknown[]> {
+  switch (sobject) {
+    case 'Account':
+      return [crmQueryKeys.accounts(spaceId)]
+    case 'Contact':
+      return [crmQueryKeys.contacts(spaceId)]
+    case 'Opportunity':
+      return [crmQueryKeys.opportunities(spaceId)]
+    case 'Lead':
+      return [crmQueryKeys.leads(spaceId)]
     case 'Task':
       return [crmQueryKeys.activities(spaceId), crmQueryKeys.openActivities(spaceId)]
   }

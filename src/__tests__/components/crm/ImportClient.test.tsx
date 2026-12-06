@@ -10,6 +10,7 @@ import { ImportClient } from '@/app/(internal)/[orgId]/project/[spaceId]/crm/imp
 
 const mockMine = vi.fn()
 const mockRun = vi.fn()
+const mockDefs = vi.fn()
 let searchParams = new URLSearchParams()
 
 vi.mock('@/lib/hooks/useCrmAccess', () => ({
@@ -20,6 +21,7 @@ vi.mock('@/lib/hooks/useCrmAccess', () => ({
   },
 }))
 vi.mock('@/lib/hooks/useCrmImport', () => ({ useCrmImport: () => ({ run: (...a: unknown[]) => mockRun(...a) }) }))
+vi.mock('@/lib/hooks/useCrmCustomFieldDefs', () => ({ useCrmCustomFieldDefs: (...a: unknown[]) => mockDefs(...a) }))
 vi.mock('next/navigation', () => ({ useSearchParams: () => searchParams }))
 
 const ORG = 'o1'
@@ -39,6 +41,20 @@ async function choose(file: File) {
   await screen.findByTestId('crm-import-mapping')
 }
 
+/** カスタム項目の定義（Account の分）。読み込み中・失敗も作れる */
+function setDefs(
+  defs: Array<{ api_name: string; data_type: string; picklist_values?: string[] }>,
+  state: { isPending?: boolean; isLoadingError?: boolean } = {}
+) {
+  const all = defs.map((d, i) => ({ sobject: 'Account', label: d.api_name, picklist_values: [], sort_order: i + 1, ...d }))
+  mockDefs.mockReturnValue({
+    defs: all,
+    defsOf: (sobject: string) => all.filter((d) => d.sobject === sobject),
+    isPending: state.isPending ?? false,
+    isLoadingError: state.isLoadingError ?? false,
+  })
+}
+
 const okPreview = { inserted: 2, updated: 0, errors: [], committed: false }
 
 beforeEach(() => {
@@ -46,6 +62,7 @@ beforeEach(() => {
   searchParams = new URLSearchParams()
   mockMine.mockReturnValue({ rows: [{ space_id: SPACE, can_write: true }], isPending: false, isLoadingError: false })
   mockRun.mockResolvedValue(okPreview)
+  setDefs([])
 })
 
 describe('権限', () => {
@@ -341,5 +358,64 @@ describe('ファイルの問題', () => {
     fireEvent.change(screen.getByLabelText('CSV ファイルを選ぶ'), { target: { files: [csvFile('Name\n')] } })
     expect(await screen.findByText('データの行がありません')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '予行' })).toBeNull()
+  })
+})
+
+describe('定義のあるカスタム項目', () => {
+  it('数の定義の列の "42" は 42（数）で送る。見出しは大文字小文字が違ってもよい', async () => {
+    setDefs([{ api_name: 'Num__c', data_type: 'number' }])
+    setup()
+    await choose(csvFile('Name,num__C\nA,42\n'))
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    await waitFor(() => expect(mockRun).toHaveBeenCalled())
+    expect(mockRun.mock.calls[0][0].rows).toEqual([{ name: 'A', custom_fields: { Num__c: 42 } }])
+  })
+
+  it('定義の型に変えられないセルは、送る前に行番号つきで出し、予行を押せない', async () => {
+    setDefs([{ api_name: 'Num__c', data_type: 'number' }])
+    setup()
+    await choose(csvFile('Name,Num__c\nA,1\nB,abc\nC,3\n'))
+    const list = await screen.findByTestId('crm-import-row-errors')
+    expect(within(list).getByText('2 行目')).toBeInTheDocument()
+    expect(within(list).getByText(/Num__c/)).toBeInTheDocument()
+    expect(within(list).getByText(/数で渡してください/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '予行' })).toBeDisabled()
+    expect(mockRun).not.toHaveBeenCalled()
+  })
+
+  it('直せば（列を「取り込まない」にすれば）予行を押せる', async () => {
+    setDefs([{ api_name: 'Num__c', data_type: 'number' }])
+    setup()
+    await choose(csvFile('Name,Num__c\nA,abc\n'))
+    await screen.findByTestId('crm-import-row-errors')
+    fireEvent.change(screen.getByLabelText('「Num__c」の取り込み先'), { target: { value: 'skip' } })
+    expect(screen.queryByTestId('crm-import-row-errors')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    await waitFor(() => expect(mockRun).toHaveBeenCalled())
+  })
+
+  it('定義の無い列は文字のまま送る', async () => {
+    setDefs([{ api_name: 'Num__c', data_type: 'number' }])
+    setup()
+    await choose(csvFile('Name,Other__c\nA,42\n'))
+    fireEvent.click(screen.getByRole('button', { name: '予行' }))
+    await waitFor(() => expect(mockRun).toHaveBeenCalled())
+    expect(mockRun.mock.calls[0][0].rows).toEqual([{ name: 'A', custom_fields: { Other__c: '42' } }])
+  })
+
+  it('定義を読み込んでいる間は、予行を押せない（型に合わせられないので）', async () => {
+    setDefs([], { isPending: true })
+    setup()
+    await choose(csvFile('Name,Num__c\nA,42\n'))
+    expect(screen.getByRole('button', { name: '予行' })).toBeDisabled()
+  })
+
+  it('定義を読めなかったときは、理由を出して予行を押せない', async () => {
+    setDefs([], { isLoadingError: true })
+    setup()
+    await choose(csvFile('Name,Num__c\nA,42\n'))
+    expect(screen.getByRole('alert', { name: '' })).toBeDefined()
+    expect(screen.getByText(/カスタム項目の定義を読めませんでした/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '予行' })).toBeDisabled()
   })
 })
