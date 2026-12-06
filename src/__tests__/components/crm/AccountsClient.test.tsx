@@ -79,6 +79,7 @@ vi.mock('@/lib/hooks/useCrmActivities', () => ({
     error: null,
     truncated: false,
     createTodo: vi.fn(),
+    createEvent: vi.fn(),
     updateActivity: vi.fn(),
     deleteActivity: vi.fn(),
   }),

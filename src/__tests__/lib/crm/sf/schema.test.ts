@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  EVENT_SCHEMA,
   OPPORTUNITY_CONTACT_ROLE_SCHEMA,
   SF_OBJECT_NAMES,
   SF_SCHEMAS,
@@ -170,6 +171,30 @@ describe('SF_SCHEMAS', () => {
     expect(SF_SCHEMAS.Opportunity.label).toBe('商談')
     expect(SF_SCHEMAS.Lead.label).toBe('リード')
     expect(SF_SCHEMAS.Task.label).toBe('ToDo')
+  })
+})
+
+describe('EVENT_SCHEMA（行動。取り込みには含めない）', () => {
+  it('開始・終了・終日・場所が crm_activities の列に対応する', () => {
+    expect(EVENT_SCHEMA.sobject).toBe('Event')
+    expect(EVENT_SCHEMA.table).toBe('crm_activities')
+    const map = Object.fromEntries(EVENT_SCHEMA.fields.map((x) => [x.sf, [x.column, x.type]]))
+    expect(map.StartDateTime).toEqual(['start_at', 'datetime'])
+    expect(map.EndDateTime).toEqual(['end_at', 'datetime'])
+    expect(map.IsAllDayEvent).toEqual(['is_all_day', 'boolean'])
+    expect(map.Location).toEqual(['location', 'text'])
+  })
+
+  it('取り込みの種類（SF_OBJECT_NAMES・SF_SCHEMAS）には入っていない', () => {
+    expect(isSfObjectName('Event')).toBe(false)
+    expect(Object.keys(SF_SCHEMAS)).not.toContain('Event')
+  })
+
+  it('SF 名・ラベルは重ならない', () => {
+    const names = [...EVENT_SCHEMA.fields.map((x) => x.sf), ...EVENT_SCHEMA.readOnly.map((x) => x.sf)].map((x) => x.toLowerCase())
+    expect(new Set(names).size).toBe(names.length)
+    const labels = [...EVENT_SCHEMA.fields.map((x) => x.label), ...EVENT_SCHEMA.readOnly.map((x) => x.label)]
+    expect(new Set(labels).size).toBe(labels.length)
   })
 })
 

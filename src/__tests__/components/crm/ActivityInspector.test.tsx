@@ -2,7 +2,7 @@ import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent } from '@testing-library/react'
 import { ActivityInspector } from '@/components/crm/ActivityInspector'
-import { todo } from './activityFixtures'
+import { event, todo } from './activityFixtures'
 import type { CrmActivity, CrmTaskStatus } from '@/types/database'
 
 /**
@@ -111,5 +111,121 @@ describe('ActivityInspector', () => {
     expect(onBack).toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button', { name: '閉じる' }))
     expect(handlers.onClose).toHaveBeenCalled()
+  })
+})
+
+describe('ActivityInspector（行動 Event）', () => {
+  const ev = (over: Partial<CrmActivity> = {}) => event({ id: 'e1', location: '本社 3 階', description: '要件確認', ...over })
+
+  it('見出しは「行動」。件名・開始・終了・終日・場所・説明・担当・関連先を出し、状況・優先度・期日は出さない', () => {
+    setup({}, ev())
+    expect(screen.getByText('行動', { selector: 'span' })).toBeInTheDocument()
+    expect(screen.queryByText('ToDo', { selector: 'span' })).toBeNull()
+    expect(screen.getByLabelText('件名')).toHaveValue('打ち合わせ')
+    expect(screen.getByLabelText('開始')).toHaveValue('2026-12-08T14:00')
+    expect(screen.getByLabelText('終了')).toHaveValue('2026-12-08T15:00')
+    expect(screen.getByLabelText('終日')).not.toBeChecked()
+    expect(screen.getByLabelText('場所')).toHaveValue('本社 3 階')
+    expect(screen.getByLabelText('説明')).toHaveValue('要件確認')
+    expect(screen.getByLabelText('担当')).toHaveValue('u1')
+    expect(screen.getByRole('button', { name: /基幹刷新/ })).toBeInTheDocument()
+    for (const name of ['状況', '優先度', '期日']) expect(screen.queryByLabelText(name)).toBeNull()
+  })
+
+  it('ToDo のときは開始・終了・終日・場所を出さない', () => {
+    setup()
+    for (const name of ['開始', '終了', '終日', '場所']) expect(screen.queryByLabelText(name)).toBeNull()
+  })
+
+  it('開始を動かして外れると、終了も同じ幅だけずらして保存する（保存ボタンは無い）', () => {
+    setup({}, ev())
+    const start = screen.getByLabelText('開始')
+    fireEvent.change(start, { target: { value: '2026-12-08T15:30' } })
+    expect(handlers.onUpdate).not.toHaveBeenCalled()
+    fireEvent.blur(start)
+    expect(handlers.onUpdate).toHaveBeenCalledWith({ start_at: '2026-12-08T15:30:00+09:00', end_at: '2026-12-08T16:30:00+09:00' })
+    expect(screen.queryByRole('button', { name: /保存/ })).toBeNull()
+  })
+
+  it('開始を日をまたいで動かすと、終了も日をまたぐ', () => {
+    setup({}, ev())
+    const start = screen.getByLabelText('開始')
+    fireEvent.change(start, { target: { value: '2026-12-10T14:00' } })
+    fireEvent.blur(start)
+    expect(handlers.onUpdate).toHaveBeenCalledWith({ start_at: '2026-12-10T14:00:00+09:00', end_at: '2026-12-10T15:00:00+09:00' })
+  })
+
+  it('Enter でも保存する。値が変わらなければ保存しない', () => {
+    setup({}, ev())
+    const start = screen.getByLabelText('開始')
+    fireEvent.blur(start)
+    expect(handlers.onUpdate).not.toHaveBeenCalled()
+    fireEvent.change(start, { target: { value: '2026-12-08T13:00' } })
+    fireEvent.keyDown(start, { key: 'Enter' })
+    expect(handlers.onUpdate).toHaveBeenCalledWith({ start_at: '2026-12-08T13:00:00+09:00', end_at: '2026-12-08T14:00:00+09:00' })
+  })
+
+  it('終了だけを直して保存する。開始より前の終了は保存せず、元に戻して知らせる', () => {
+    setup({}, ev())
+    const end = screen.getByLabelText('終了')
+    fireEvent.change(end, { target: { value: '2026-12-08T17:00' } })
+    fireEvent.blur(end)
+    expect(handlers.onUpdate).toHaveBeenLastCalledWith({ end_at: '2026-12-08T17:00:00+09:00' })
+
+    handlers.onUpdate.mockClear()
+    fireEvent.change(end, { target: { value: '2026-12-08T13:00' } })
+    fireEvent.blur(end)
+    expect(handlers.onUpdate).not.toHaveBeenCalled()
+    expect(screen.getByRole('alert')).toHaveTextContent('終了は開始より後にしてください')
+    expect(end).toHaveValue('2026-12-08T15:00')
+  })
+
+  it('空にして外れても保存しない（開始・終了は必須）', () => {
+    setup({}, ev())
+    const start = screen.getByLabelText('開始')
+    fireEvent.change(start, { target: { value: '' } })
+    fireEvent.blur(start)
+    expect(handlers.onUpdate).not.toHaveBeenCalled()
+    expect(start).toHaveValue('2026-12-08T14:00')
+  })
+
+  it('終日にすると、開始・終了は日付だけ（0:00）で保存する', () => {
+    setup({}, ev())
+    fireEvent.click(screen.getByLabelText('終日'))
+    expect(handlers.onUpdate).toHaveBeenCalledWith({ is_all_day: true, start_at: '2026-12-08T00:00:00+09:00', end_at: '2026-12-08T00:00:00+09:00' })
+  })
+
+  it('終日の行動は date の入力。終日を外すと、終了が開始以前なら 1 時間後にする', () => {
+    setup({}, ev({ is_all_day: true, start_at: '2026-12-08T00:00:00+09:00', end_at: '2026-12-08T00:00:00+09:00' }))
+    const start = screen.getByLabelText('開始') as HTMLInputElement
+    expect(start.type).toBe('date')
+    expect(start).toHaveValue('2026-12-08')
+    fireEvent.click(screen.getByLabelText('終日'))
+    expect(handlers.onUpdate).toHaveBeenCalledWith({ is_all_day: false, end_at: '2026-12-08T01:00:00+09:00' })
+  })
+
+  it('場所・担当をその場で保存', () => {
+    setup({}, ev())
+    const place = screen.getByLabelText('場所')
+    fireEvent.change(place, { target: { value: 'オンライン' } })
+    fireEvent.blur(place)
+    expect(handlers.onUpdate).toHaveBeenLastCalledWith({ location: 'オンライン' })
+    fireEvent.change(screen.getByLabelText('担当'), { target: { value: 'u2' } })
+    expect(handlers.onUpdate).toHaveBeenLastCalledWith({ owner_id: 'u2' })
+  })
+
+  it('見るだけの人には入力欄を出さず、日時を文字で見せる', () => {
+    setup({ canEdit: false, canDelete: false }, ev())
+    expect(screen.queryByLabelText('開始')).toBeNull()
+    expect(screen.queryByLabelText('終日')).toBeNull()
+    expect(screen.getByText('2026/12/08 14:00')).toBeInTheDocument()
+    expect(screen.getByText('2026/12/08 15:00')).toBeInTheDocument()
+    expect(screen.getByText('本社 3 階')).toBeInTheDocument()
+  })
+
+  it('削除の確認は「この行動を削除します」', () => {
+    setup({}, ev())
+    fireEvent.click(screen.getByRole('button', { name: '削除' }))
+    expect(screen.getByText('この行動を削除します。元に戻せません。')).toBeInTheDocument()
   })
 })

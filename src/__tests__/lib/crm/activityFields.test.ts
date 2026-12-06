@@ -4,12 +4,19 @@ import {
   activityAccountId,
   TODO_GROUPS,
   closedStatusOf,
+  defaultEventRange,
   defaultTodoStatusOf,
   formatDueMonthDay,
+  formatEventStart,
+  fromJstInputValue,
+  plusHours,
   groupTodosByDue,
+  shiftEnd,
   sortedStatuses,
   sortDoneActivities,
   sortOpenTodos,
+  splitActivityTimeline,
+  toJstInputValue,
   withDerivedActivity,
   type TodoGroupRow,
 } from '@/lib/crm/activityFields'
@@ -212,5 +219,168 @@ describe('activityAccountId（DB の crm_activity_account と同じ順）', () =
   it('商談も取引先も無いときだけ、責任者の取引先を使う', () => {
     expect(activityAccountId(row({ who_contact_id: 'c1' }), opportunities, contacts)).toBe('acc-con')
     expect(activityAccountId(row({}), opportunities, contacts)).toBeNull()
+  })
+})
+
+describe('splitActivityTimeline（今後の予定と期限切れ / 過去の活動）', () => {
+  // 日本の 2026-12-08 12:00
+  const NOW = new Date('2026-12-08T03:00:00Z')
+  type R = Parameters<typeof splitActivityTimeline>[0][number] & { id: string }
+  const t = (id: string, over: Partial<R> = {}): R => ({
+    id,
+    sobject: 'Task',
+    is_closed: false,
+    activity_date: '2026-12-10',
+    start_at: null,
+    completed_at: null,
+    created_at: '2026-12-01T00:00:00+09:00',
+    ...over,
+  })
+  const e = (id: string, start: string, over: Partial<R> = {}): R => t(id, { sobject: 'Event', activity_date: null, start_at: start, ...over })
+  const ids = (rows: readonly { id: string }[]) => rows.map((r) => r.id)
+
+  it('未完了の ToDo と開始が今以降の行動を、日付の昇順で「今後の予定と期限切れ」に並べる', () => {
+    const { upcoming, past } = splitActivityTimeline(
+      [t('later', { activity_date: '2026-12-20' }), e('ev', '2026-12-09T14:00:00+09:00'), t('over', { activity_date: '2026-12-01' }), t('soon', { activity_date: '2026-12-08' })],
+      NOW
+    )
+    expect(ids(upcoming)).toEqual(['over', 'soon', 'ev', 'later'])
+    expect(past).toEqual([])
+  })
+
+  it('期日なしの ToDo は予定の最後（同じ並びの中では作った新しい順）', () => {
+    const { upcoming } = splitActivityTimeline(
+      [t('n-old', { activity_date: null, created_at: '2026-12-01T00:00:00+09:00' }), t('n-new', { activity_date: null, created_at: '2026-12-05T00:00:00+09:00' }), e('ev', '2026-12-30T10:00:00+09:00')],
+      NOW
+    )
+    expect(ids(upcoming)).toEqual(['ev', 'n-new', 'n-old'])
+  })
+
+  it('同じ日なら、時刻のない ToDo が行動より先。行動は開始の早い順', () => {
+    const { upcoming } = splitActivityTimeline(
+      [e('ev-late', '2026-12-10T15:00:00+09:00'), e('ev-early', '2026-12-10T09:00:00+09:00'), t('todo', { activity_date: '2026-12-10' })],
+      NOW
+    )
+    expect(ids(upcoming)).toEqual(['todo', 'ev-early', 'ev-late'])
+  })
+
+  it('開始が今より前の行動と、完了した ToDo は「過去の活動」。新しい順', () => {
+    const { upcoming, past } = splitActivityTimeline(
+      [
+        t('done-old', { is_closed: true, activity_date: '2026-11-01' }),
+        e('ev-past', '2026-12-08T10:00:00+09:00'),
+        t('done-new', { is_closed: true, activity_date: '2026-12-05' }),
+        e('ev-older', '2026-11-20T10:00:00+09:00'),
+      ],
+      NOW
+    )
+    expect(upcoming).toEqual([])
+    expect(ids(past)).toEqual(['ev-past', 'done-new', 'ev-older', 'done-old'])
+  })
+
+  it('完了した ToDo は、期日がなければ完了した日（日本時間）で並べる', () => {
+    const { past } = splitActivityTimeline(
+      [
+        t('a', { is_closed: true, activity_date: null, completed_at: '2026-12-02T00:00:00Z' }), // 日本の 12/02
+        t('b', { is_closed: true, activity_date: null, completed_at: '2026-12-03T00:00:00Z' }), // 日本の 12/03
+      ],
+      NOW
+    )
+    expect(ids(past)).toEqual(['b', 'a'])
+  })
+
+  it('開始がちょうど今の行動は「今後」。1 ミリ秒前は「過去」', () => {
+    const now = new Date('2026-12-08T05:00:00.000Z')
+    expect(ids(splitActivityTimeline([e('x', '2026-12-08T05:00:00.000Z')], now).upcoming)).toEqual(['x'])
+    expect(ids(splitActivityTimeline([e('x', '2026-12-08T04:59:59.999Z')], now).past)).toEqual(['x'])
+  })
+
+  it('日本の日付の境目: UTC では前日でも、日本の日付で同じ日に並べる', () => {
+    // 日本の 12/10 00:30 = UTC の 12/09 15:30。ToDo（12/10）と同じ日になり、時刻のない ToDo が先
+    const { upcoming } = splitActivityTimeline([e('ev', '2026-12-09T15:30:00Z'), t('todo', { activity_date: '2026-12-10' }), t('prev', { activity_date: '2026-12-09' })], NOW)
+    expect(ids(upcoming)).toEqual(['prev', 'todo', 'ev'])
+  })
+
+  it('開始が読めない行動は、過去の活動の最後', () => {
+    const { past } = splitActivityTimeline([e('bad', 'xx', { created_at: '2026-12-02T00:00:00+09:00' }), e('ok', '2026-12-01T10:00:00+09:00')], NOW)
+    expect(ids(past)).toEqual(['ok', 'bad'])
+  })
+
+  it('元の配列は変えない', () => {
+    const rows = [t('b', { activity_date: '2026-12-20' }), t('a', { activity_date: '2026-12-09' })]
+    splitActivityTimeline(rows, NOW)
+    expect(ids(rows)).toEqual(['b', 'a'])
+  })
+})
+
+describe('行動の日時の表示と入力', () => {
+  it('formatEventStart: 「12/8 14:00」（日本時間・月日は 0 埋めしない）', () => {
+    expect(formatEventStart('2026-12-08T14:00:00+09:00', false)).toBe('12/8 14:00')
+    expect(formatEventStart('2026-12-08T05:05:00Z', false)).toBe('12/8 14:05')
+  })
+  it('formatEventStart: UTC の前日 15 時は日本の翌日 0 時', () => {
+    expect(formatEventStart('2026-12-07T15:00:00Z', false)).toBe('12/8 00:00')
+  })
+  it('formatEventStart: 終日は日付だけ。読めない・空は空', () => {
+    expect(formatEventStart('2026-12-08T00:00:00+09:00', true)).toBe('12/8')
+    expect(formatEventStart(null, false)).toBe('')
+    expect(formatEventStart('xx', false)).toBe('')
+  })
+
+  it('toJstInputValue: datetime-local は分まで、終日は日付だけ（日本時間）', () => {
+    expect(toJstInputValue('2026-12-08T05:30:00Z', false)).toBe('2026-12-08T14:30')
+    expect(toJstInputValue('2026-12-08T05:30:00Z', true)).toBe('2026-12-08')
+    expect(toJstInputValue(null, false)).toBe('')
+    expect(toJstInputValue('xx', false)).toBe('')
+  })
+
+  it('fromJstInputValue: 日本時間の時差つきにする。日付だけなら 0:00。読めなければ null', () => {
+    expect(fromJstInputValue('2026-12-08T14:30')).toBe('2026-12-08T14:30:00+09:00')
+    expect(fromJstInputValue('2026-12-08')).toBe('2026-12-08T00:00:00+09:00')
+    expect(fromJstInputValue('')).toBeNull()
+    expect(fromJstInputValue('2026-13-45')).toBeNull()
+  })
+
+  it('shiftEnd: 開始を動かした幅だけ、終了もずらす', () => {
+    expect(shiftEnd('2026-12-08T14:00:00+09:00', '2026-12-08T15:30:00+09:00', '2026-12-08T15:00:00+09:00')).toBe('2026-12-08T16:30:00+09:00')
+    // 日をまたぐ
+    expect(shiftEnd('2026-12-08T23:00:00+09:00', '2026-12-09T09:00:00+09:00', '2026-12-09T00:00:00+09:00')).toBe('2026-12-09T10:00:00+09:00')
+    // 前へ動かす
+    expect(shiftEnd('2026-12-08T14:00:00+09:00', '2026-12-08T13:00:00+09:00', '2026-12-08T15:00:00+09:00')).toBe('2026-12-08T14:00:00+09:00')
+  })
+  it('shiftEnd: 読めない値のときは終了をそのまま返す', () => {
+    expect(shiftEnd('xx', '2026-12-08T13:00:00+09:00', '2026-12-08T15:00:00+09:00')).toBe('2026-12-08T15:00:00+09:00')
+  })
+})
+
+describe('plusHours', () => {
+  it('日本時間の時差つきで、時間を足す（日をまたぐ）', () => {
+    expect(plusHours('2026-12-08T23:30:00+09:00', 1)).toBe('2026-12-09T00:30:00+09:00')
+    expect(plusHours('2026-12-08T00:00:00Z', 1)).toBe('2026-12-08T10:00:00+09:00')
+  })
+  it('読めない値はそのまま', () => {
+    expect(plusHours('xx', 1)).toBe('xx')
+  })
+})
+
+describe('defaultEventRange（新しい行動の既定の時間）', () => {
+  it('開始は次の正時、終了は開始の 1 時間後（端末の時刻）', () => {
+    const { start_at, end_at } = defaultEventRange(new Date(2026, 11, 8, 13, 30, 15, 200))
+    expect(new Date(start_at).getTime()).toBe(new Date(2026, 11, 8, 14, 0, 0, 0).getTime())
+    expect(new Date(end_at).getTime()).toBe(new Date(2026, 11, 8, 15, 0, 0, 0).getTime())
+  })
+  it('ちょうど正時のときは、次の時間の頭', () => {
+    const { start_at } = defaultEventRange(new Date(2026, 11, 8, 14, 0, 0, 0))
+    expect(new Date(start_at).getTime()).toBe(new Date(2026, 11, 8, 15, 0, 0, 0).getTime())
+  })
+  it('日をまたぐ（23:30 → 翌日 0:00〜1:00）', () => {
+    const { start_at, end_at } = defaultEventRange(new Date(2026, 11, 31, 23, 30))
+    expect(new Date(start_at).getTime()).toBe(new Date(2027, 0, 1, 0, 0).getTime())
+    expect(new Date(end_at).getTime()).toBe(new Date(2027, 0, 1, 1, 0).getTime())
+  })
+  it('UTC に変換せず、端末の時刻に時差を付けた文字列で返す', () => {
+    const { start_at } = defaultEventRange(new Date(2026, 11, 8, 13, 30))
+    expect(start_at.startsWith('2026-12-08T14:00:00')).toBe(true)
+    expect(start_at).toMatch(/[+-]\d{2}:\d{2}$/)
   })
 })

@@ -123,6 +123,15 @@ export interface CreateTodoInput extends Partial<Omit<CrmActivityInsert, 'id' | 
   subject: string
 }
 
+/** 行動（Event）を作る入力。開始と終了は必須（DB の check 制約）。状況・期日などは持たない */
+export interface CreateEventInput
+  extends Partial<Omit<CrmActivityInsert, 'id' | 'space_id' | 'org_id' | 'subject' | 'sobject' | 'start_at' | 'end_at' | 'status'>> {
+  subject: string
+  /** 開始（時差つきの文字列。UTC に変換しない） */
+  start_at: string
+  end_at: string
+}
+
 export interface UseCrmActivitiesOptions {
   spaceId: string
   orgId: string
@@ -153,6 +162,7 @@ export interface UseCrmActivitiesResult {
   /** 未完了の一覧が上限（10,000 件）まで読んで、まだ続きがありうる。true の間は抜け漏れの判定を出さない */
   openTruncated: boolean
   createTodo: (input: CreateTodoInput) => Promise<CrmActivity>
+  createEvent: (input: CreateEventInput) => Promise<CrmActivity>
   updateActivity: (id: string, patch: CrmActivityUpdate) => Promise<void>
   deleteActivity: (id: string) => Promise<void>
 }
@@ -288,13 +298,20 @@ export function useCrmActivities({
     [queryClient, spaceId]
   )
 
-  const createTodo = useCallback(
-    async (input: CreateTodoInput): Promise<CrmActivity> => {
+  // ToDo と行動の作成の共通部分。行動は状況を持たず（既定も入れない）、完了にもならず、未完了の一覧にも入らない
+  const createActivity = useCallback(
+    async (sobject: 'Task' | 'Event', input: CreateTodoInput | CreateEventInput): Promise<CrmActivity> => {
       const subject = input.subject.trim()
       if (subject === '') throw new Error('件名を入力してください')
 
-      const statusName = input.status ?? defaultTodoStatusOf(statusesNow())?.api_name
-      if (!statusName) throw new Error('状況を読み込めていません。少し待ってからもう一度お試しください')
+      let statusName: string | null = null
+      if (sobject === 'Task') {
+        statusName = (input as CreateTodoInput).status ?? defaultTodoStatusOf(statusesNow())?.api_name ?? null
+        if (!statusName) throw new Error('状況を読み込めていません。少し待ってからもう一度お試しください')
+      } else {
+        const event = input as CreateEventInput
+        if (!event.start_at || !event.end_at) throw new Error('開始と終了を入力してください')
+      }
 
       const id = crypto.randomUUID()
       const now = localTimestamp()
@@ -304,11 +321,11 @@ export function useCrmActivities({
         id,
         space_id: spaceId,
         org_id: orgId,
-        sobject: 'Task',
-        status: statusName,
+        sobject,
+        ...(sobject === 'Task' ? { status: statusName } : {}),
       }
 
-      const closed = statusesNow().find((s) => s.api_name === statusName)?.is_closed ?? false
+      const closed = sobject === 'Task' ? (statusesNow().find((s) => s.api_name === statusName)?.is_closed ?? false) : false
       const optimistic: CrmActivity = {
         sf_id: null,
         custom_fields: {},
@@ -319,6 +336,7 @@ export function useCrmActivities({
         what_account_id: null,
         what_opportunity_id: null,
         activity_date: null,
+        status: null,
         priority: null,
         task_subtype: null,
         call_type: null,
@@ -331,7 +349,6 @@ export function useCrmActivities({
         ...payload,
         id,
         subject,
-        status: statusName,
         account_id: accountOf({
           what_account_id: payload.what_account_id ?? null,
           what_opportunity_id: payload.what_opportunity_id ?? null,
@@ -358,7 +375,8 @@ export function useCrmActivities({
       if (err) {
         patchList((rows) => rows.filter((r) => r.id !== id))
         patchOpen(id, null)
-        throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? 'ToDo を作れませんでした')
+        const fallback = sobject === 'Task' ? 'ToDo を作れませんでした' : '行動を作れませんでした'
+        throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? fallback)
       }
 
       const serverOwned = pickServerOwned(created as CrmActivity)
@@ -368,6 +386,9 @@ export function useCrmActivities({
     },
     [spaceId, orgId, meId, supabase, statusesNow, accountOf, patchList, patchOpen, replaceRow, cancelInFlightList, markListStale]
   )
+
+  const createTodo = useCallback((input: CreateTodoInput) => createActivity('Task', input), [createActivity])
+  const createEvent = useCallback((input: CreateEventInput) => createActivity('Event', input), [createActivity])
 
   const updateActivity = useCallback(
     async (id: string, rawPatch: CrmActivityUpdate): Promise<void> => {
@@ -469,6 +490,7 @@ export function useCrmActivities({
     openLoadingError,
     openTruncated: openActivities.length >= CRM_OPEN_ACTIVITIES_MAX_ROWS,
     createTodo,
+    createEvent,
     updateActivity,
     deleteActivity,
   }
