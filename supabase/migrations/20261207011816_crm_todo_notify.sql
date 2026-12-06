@@ -4,7 +4,7 @@
 --
 -- 中身:
 --   節 1: 探すための部分索引 2 本（アラーム・期日）
---   節 1b: 送った記録の表 crm_todo_notify_sent（受信者が通知を消しても、同じ通知を作り直さないため）
+--   節 1b: 送った記録の表 todo_notify_sent（受信者が通知を消しても、同じ通知を作り直さないため）
 --   節 2: public.app_crm_notify_todos(p_now) … 送った記録に入れた行だけ notifications に INSERT
 --   節 3: pg_cron に 5 分ごとで登録（ジョブ名 crm-todo-notify。HTTP・vault は使わない）
 --
@@ -33,7 +33,7 @@
 --   drop function if exists public.app_crm_notify_todos(timestamptz);
 --   drop index if exists public.crm_activities_reminder_notify_idx;
 --   drop index if exists public.crm_activities_due_notify_idx;
---   drop table if exists public.crm_todo_notify_sent;
+--   drop table if exists public.todo_notify_sent;
 --   （作った通知も消すなら）delete from public.notifications where type in ('crm_todo_reminder', 'crm_todo_due');
 -- =============================================================================
 
@@ -59,28 +59,30 @@ create index if not exists crm_activities_due_notify_idx
 -- 節 1b: 送った記録
 --   notifications の unique は行が残っている間しか効かない。受信者は自分宛ての通知を消せるので、
 --   消したあとの 5 分後に同じ通知がまた作られてしまう。送ったことをこの表に残し、ここに入った行だけ通知を作る。
+--   名前を crm_ で始めないのは、CRM の表の型（space ごとの RLS・crm_attach）に当たらないため（space を持たない記録だけの表）。
+--   payload.message に件名を入れるのは、新しい種類を知らない古い版のスマホアプリでも本文に件名が出るようにするため。
 --   関数（security definer）だけが読み書きする。利用者からは見えない（ポリシー無し＋権限を外す）。
 --   2 日より古い行は関数が消す（アラームは 24 時間、期日は当日しか見ないので、それより古い記録は要らない）。
 -- =============================================================================
 
-create table if not exists public.crm_todo_notify_sent (
+create table if not exists public.todo_notify_sent (
   to_user_id uuid        not null,
   dedupe_key text        not null,
   created_at timestamptz not null default now(),
   primary key (to_user_id, dedupe_key)
 );
 
-create index if not exists crm_todo_notify_sent_created_idx on public.crm_todo_notify_sent (created_at);
+create index if not exists todo_notify_sent_created_idx on public.todo_notify_sent (created_at);
 
-alter table public.crm_todo_notify_sent enable row level security;
-revoke all on table public.crm_todo_notify_sent from public, anon, authenticated;
+alter table public.todo_notify_sent enable row level security;
+revoke all on table public.todo_notify_sent from public, anon, authenticated, service_role;
 
 -- 全 RLS 表に付ける二要素認証の RESTRICTIVE ポリシー（scripts/verify-migrations-from-scratch.sh が確かめる）
-drop policy if exists mfa_required_when_enrolled on public.crm_todo_notify_sent;
-create policy mfa_required_when_enrolled on public.crm_todo_notify_sent as restrictive for all to authenticated
+drop policy if exists mfa_required_when_enrolled on public.todo_notify_sent;
+create policy mfa_required_when_enrolled on public.todo_notify_sent as restrictive for all to authenticated
   using ((select public.mfa_satisfied())) with check ((select public.mfa_satisfied()));
 
-comment on table public.crm_todo_notify_sent is
+comment on table public.todo_notify_sent is
   'CRM の ToDo の通知を送った記録。受信者が通知を消しても作り直さないため。app_crm_notify_todos だけが読み書きする';
 
 
@@ -124,7 +126,7 @@ begin
                       where sm.space_id = c.space_id and sm.user_id = c.owner_id), 'editor')
            not in ('client', 'vendor')
   ), sent as (
-    insert into public.crm_todo_notify_sent (to_user_id, dedupe_key, created_at)
+    insert into public.todo_notify_sent (to_user_id, dedupe_key, created_at)
     select owner_id, k, p_now from ok
     on conflict (to_user_id, dedupe_key) do nothing
     returning to_user_id, dedupe_key
@@ -134,6 +136,7 @@ begin
            jsonb_build_object(
              'link', '/' || c.org_id::text || '/project/' || c.space_id::text || '/crm/todos?todo=' || c.id::text,
              'subject', c.subject,
+             'message', coalesce(c.subject, ''),
              'activity_date', to_char(c.activity_date, 'YYYY-MM-DD'),
              'reminder_at', c.reminder_at)
       from ok c
@@ -165,7 +168,7 @@ begin
                         where sm.space_id = c.space_id and sm.user_id = c.owner_id), 'editor')
              not in ('client', 'vendor')
     ), sent as (
-      insert into public.crm_todo_notify_sent (to_user_id, dedupe_key, created_at)
+      insert into public.todo_notify_sent (to_user_id, dedupe_key, created_at)
       select owner_id, k, p_now from ok
       on conflict (to_user_id, dedupe_key) do nothing
       returning to_user_id, dedupe_key
@@ -175,6 +178,7 @@ begin
              jsonb_build_object(
                'link', '/' || c.org_id::text || '/project/' || c.space_id::text || '/crm/todos?todo=' || c.id::text,
                'subject', c.subject,
+               'message', coalesce(c.subject, ''),
                'activity_date', to_char(c.activity_date, 'YYYY-MM-DD'),
                'reminder_at', c.reminder_at)
         from ok c
@@ -186,7 +190,7 @@ begin
   end if;
 
   -- 古い送った記録を消す（アラームは 24 時間、期日は当日しか見ないので 2 日で十分）
-  delete from public.crm_todo_notify_sent where created_at < p_now - interval '2 days';
+  delete from public.todo_notify_sent where created_at < p_now - interval '2 days';
 
   return v_rem + v_due;
 end;

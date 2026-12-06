@@ -153,7 +153,7 @@ insert into public.crm_activities (id, space_id, org_id, sobject, subject, owner
 select test.check('space_vendor_none', test.q($$select public.app_crm_notify_todos('2026-12-08 09:20+09')::text$$), '0');
 -- 2 日より古い送った記録は消える
 select public.app_crm_notify_todos('2026-12-11 09:00+09');
-select test.check('sent_pruned', (select count(*)::text from public.crm_todo_notify_sent where created_at < '2026-12-09 09:00+09'), '0');
+select test.check('sent_pruned', (select count(*)::text from public.todo_notify_sent where created_at < '2026-12-09 09:00+09'), '0');
 
 -- 5) 権限・cron・索引
 select test.check('fn_anon',          coalesce(has_function_privilege('anon',          to_regprocedure('public.app_crm_notify_todos(timestamptz)'), 'execute')::text, 'missing'), 'false');
@@ -165,10 +165,13 @@ select test.check('cron_job', (select schedule || ' | ' || command from cron.job
   '*/5 * * * * | select public.app_crm_notify_todos();');
 select test.check('cron_job_once', (select count(*)::text from cron.job where jobname = 'crm-todo-notify'), '1');
 select test.check('idx_reminder', (to_regclass('public.crm_activities_reminder_notify_idx') is not null)::text, 'true');
-select test.check('sent_rls', (select relrowsecurity::text from pg_class where oid = 'public.crm_todo_notify_sent'::regclass), 'true');
-select test.check('sent_auth_select', has_table_privilege('authenticated', 'public.crm_todo_notify_sent', 'select')::text, 'false');
-select test.check('sent_anon_select', has_table_privilege('anon', 'public.crm_todo_notify_sent', 'select')::text, 'false');
-select test.check('sent_mfa_policy', (select count(*)::text from pg_policies where schemaname = 'public' and tablename = 'crm_todo_notify_sent' and policyname = 'mfa_required_when_enrolled'), '1');
+select test.check('sent_service_select', has_table_privilege('service_role', 'public.todo_notify_sent', 'select')::text, 'false');
+select test.check('payload_message', (select payload->>'message' from public.notifications
+  where dedupe_key like 'crm_todo_reminder:f1000000-0000-0000-0000-000000000008:%' limit 1), 'アラーム到来');
+select test.check('sent_rls', (select relrowsecurity::text from pg_class where oid = 'public.todo_notify_sent'::regclass), 'true');
+select test.check('sent_auth_select', has_table_privilege('authenticated', 'public.todo_notify_sent', 'select')::text, 'false');
+select test.check('sent_anon_select', has_table_privilege('anon', 'public.todo_notify_sent', 'select')::text, 'false');
+select test.check('sent_mfa_policy', (select count(*)::text from pg_policies where schemaname = 'public' and tablename = 'todo_notify_sent' and policyname = 'mfa_required_when_enrolled'), '1');
 select test.check('idx_due',      (to_regclass('public.crm_activities_due_notify_idx') is not null)::text, 'true');
 
 \echo CRM TODO NOTIFY CHECKS DONE

@@ -26,7 +26,7 @@ CRM の ToDo（`crm_activities` の `sobject='Task'`）について、担当者�
 
 ## 作り方
 
-- pg_cron が 5 分ごとに `app_crm_notify_todos()`（security definer）を呼び、SQL で `notifications` に直接 INSERT する。送った記録を `crm_todo_notify_sent`（関数だけが読み書きする表）に残し、記録に新しく入った分だけ通知を作る。`notifications` の unique は行が消えると効かないため。記録は 2 日で消す。HTTP のルートと vault は使わない。
+- pg_cron が 5 分ごとに `app_crm_notify_todos()`（security definer）を呼び、SQL で `notifications` に直接 INSERT する。送った記録を `todo_notify_sent`（関数だけが読み書きする表）に残し、記録に新しく入った分だけ通知を作る。`notifications` の unique は行が消えると効かないため。記録は 2 日で消す。HTTP のルートと vault は使わない。
 - プッシュは既存のトリガー（`notifications_push_dispatch`）が送る。メールは `delivery.ts` の判定どおり、まとめに入る。
 - `payload` には `link`（`/<orgId>/project/<spaceId>/crm/todos?todo=<活動 id>`）・`subject`・`activity_date`・`reminder_at` を入れる。受信トレイの「開く」は `payload.link` を使う。
 - `channel` は `in_app` だけ。
