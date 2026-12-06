@@ -983,6 +983,7 @@ export interface Database {
           expires_at: string | null
           is_active: boolean
           created_at: string
+          crm_enabled: boolean
         }
         Insert: {
           id?: string
@@ -996,6 +997,7 @@ export interface Database {
           expires_at?: string | null
           is_active?: boolean
           created_at?: string
+          crm_enabled?: boolean
         }
         Update: {
           id?: string
@@ -1009,6 +1011,7 @@ export interface Database {
           expires_at?: string | null
           is_active?: boolean
           created_at?: string
+          crm_enabled?: boolean
         }
       }
       milestones: {
@@ -2061,6 +2064,22 @@ export interface Database {
           note?: string
         }
         Returns: { ok: boolean }
+      }
+      rpc_api_key_set_crm_enabled: {
+        Args: {
+          p_key: string
+          p_enabled: boolean
+        }
+        Returns: undefined
+      }
+      crm_authorize: {
+        Args: {
+          p_key_id: string
+          p_user_id: string
+          p_space_id: string
+          p_action: string
+        }
+        Returns: { allowed: boolean; reason: string; can_write: boolean }
       }
       rpc_crm_enable_space: {
         Args: {

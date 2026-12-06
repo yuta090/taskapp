@@ -18,8 +18,9 @@ import { minutesTools } from './minutes.js'
 import { schedulingTools } from './scheduling.js'
 import { fileTools } from './files.js'
 import { voteTools } from './votes.js'
+import { crmTools } from './crm.js'
 
-export const allTools = [...taskTools, ...taskCommentTools, ...decisionTools, ...taskImportTools, ...ballTools, ...meetingTools, ...reviewTools, ...milestoneTools, ...spaceTools, ...activityTools, ...clientTools, ...wikiTools, ...minutesTools, ...minutesTaskifyTools, ...minutesCompleteTools, ...schedulingTools, ...fileTools, ...voteTools]
+export const allTools = [...taskTools, ...taskCommentTools, ...decisionTools, ...taskImportTools, ...ballTools, ...meetingTools, ...reviewTools, ...milestoneTools, ...spaceTools, ...activityTools, ...clientTools, ...wikiTools, ...minutesTools, ...minutesTaskifyTools, ...minutesCompleteTools, ...schedulingTools, ...fileTools, ...voteTools, ...crmTools]
 
 /** MCP の tools/list が返す1件分の形 */
 export interface ToolListEntry {
