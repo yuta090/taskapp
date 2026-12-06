@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
-import { isCrmRemoteTool } from '@/lib/mcp/remoteTools'
+import { isCrmRemoteToolAllowedFor } from '@/lib/mcp/remoteTools'
 import { resolveApiKey, type ResolvedKey } from '@/lib/mcp/resolveApiKey'
 import { logToolUsage, type ToolAuthInfo } from '@/lib/cli-usage/logToolUsage'
 
@@ -12,7 +12,7 @@ import { logToolUsage, type ToolAuthInfo } from '@/lib/cli-usage/logToolUsage'
  * /api/mcp（タスク用）とは別の口・別の接続・別の鍵（Fable 裁定 PR10）。
  *   - この口に通るのは、営業データ用に同意した OAuth の鍵だけ（印が真で、出どころが oauth）。
  *     タスク用の OAuth の鍵・画面で発行した鍵は 401
- *   - 出す道具は CRM_REMOTE_TOOLS だけ（PR10 は読むだけ）。REMOTE_TOOLS とは混ぜない
+ *   - 出す道具は CRM_REMOTE_TOOLS だけ（読む 3 つ＋1 件ずつ書く 2 つ。消す crm_delete は出さない）。REMOTE_TOOLS とは混ぜない
  *   - 鍵の範囲（同意で選んだ space）・本人の今のチェックは、道具が DB（mcp_authorize → crm_authorize）で確かめる。
  *     ここの 401 は口と鍵の種類の組み合わせを断るだけで、権限の本体ではない
  *
@@ -74,8 +74,9 @@ function loadCore(): Promise<Core> {
 async function buildServer(ctx: ResolvedKey): Promise<Server> {
   const { toolListPayload, dispatchToolWithContext } = await loadCore()
 
-  // 営業データの道具は読むだけ。接続が read を持たないなら何も出さない・何も実行しない
-  const canUse = (name: string) => isCrmRemoteTool(name) && ctx.allowedActions.includes('read')
+  // 読む道具は read、書く道具（crm_upsert・crm_convert_lead）は write を持つ接続にだけ出し・実行する。
+  // 書けるかどうかの本体は、道具が呼ぶたびに DB（crm_authorize の can_write）で決める
+  const canUse = (name: string) => isCrmRemoteToolAllowedFor(name, ctx.allowedActions)
 
   const server = new Server(SERVER_INFO, { capabilities: { tools: {} } })
 

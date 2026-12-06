@@ -391,10 +391,10 @@ const MANIFEST_COMMANDS: ManifestCommand[] = [
     ],
   },
 
-  // ── CRM（営業データを SF 形式で読む。読むだけ） ──
+  // ── CRM（営業データを SF 形式で読む・1 件ずつ書く） ──
   {
     name: 'crm',
-    description: 'Read CRM data (Account / Contact / Opportunity / Lead / Task) in Salesforce format (read-only). The API key needs the "営業データを扱う" setting on',
+    description: 'Read and write CRM data (Account / Contact / Opportunity / Lead / Task) in Salesforce format, one record at a time (no bulk). The API key needs the "営業データを扱う" setting on',
     subcommands: [
       {
         name: 'describe',
@@ -425,6 +425,60 @@ const MANIFEST_COMMANDS: ManifestCommand[] = [
           { flags: '--order <order>', description: '"Field" or "Field desc". Default: newest update first', param: 'order' },
           { flags: '--limit <n>', description: 'Max results (1-200)', param: 'limit', type: 'int', default: '50' },
           { flags: '--cursor <token>', description: 'nextCursor from the previous result (only valid for the same query)', param: 'cursor' },
+        ],
+      },
+      {
+        name: 'upsert',
+        description:
+          'Create or update ONE CRM record in Salesforce format. Id (uuid) updates that record; a 15/18-char Salesforce Id looks up the same SfId__c (updates, or creates if none); no Id creates. References (OwnerId / AccountId / ParentId / WhatId / WhoId) must point to rows in the same space. Read-only fields cannot be written. Max 60 writes per minute per key',
+        tool: 'crm_upsert',
+        examples: [
+          `agentpm crm upsert --object Account --record '{"Name":"株式会社サンプル","Industry":"IT"}'`,
+          `agentpm crm upsert --object Opportunity --record '{"Id":"<uuid>","StageName":"提案","Amount":500000}'`,
+        ],
+        options: [
+          spaceOpt,
+          { flags: '--object <name>', description: 'Account|Contact|Opportunity|Lead|Task', param: 'object', required: true },
+          {
+            flags: '--record <json>',
+            description: 'ONE record as a JSON object {SalesforceFieldName: value}. Values are string / number / boolean / null (no arrays or nesting). null clears a field. See crm describe',
+            param: 'record',
+            type: 'json',
+            required: true,
+          },
+        ],
+      },
+      {
+        name: 'convert-lead',
+        description:
+          'Convert ONE lead (create Account / Contact / Opportunity and mark the lead converted, like Salesforce lead conversion). Use --account-id to attach to an existing account',
+        tool: 'crm_convert_lead',
+        examples: ['agentpm crm convert-lead --lead-id <uuid> --opportunity-name "初回商談"'],
+        options: [
+          spaceOpt,
+          { flags: '--lead-id <uuid>', description: 'Lead UUID to convert', param: 'leadId', required: true },
+          { flags: '--account-id <uuid>', description: 'Existing account UUID to attach to (omit to create a new account)', param: 'accountId' },
+          { flags: '--account-name <name>', description: 'Name of the new account (default: the lead company)', param: 'accountName' },
+          { flags: '--no-opportunity', description: 'Do not create an opportunity (default: create one)', param: 'createOpportunity', type: 'negatable' },
+          { flags: '--opportunity-name <name>', description: 'Name of the new opportunity (default: the account name)', param: 'opportunityName' },
+          { flags: '--owner-id <uuid>', description: 'Owner of the created records (default: the lead owner)', param: 'ownerId' },
+        ],
+      },
+      {
+        name: 'delete',
+        description:
+          'Delete ONE CRM record (CLI only, irreversible). Dry-run by default: shows the target and returns a confirm token; re-run with --no-dry-run --confirm-token to delete. Account / Opportunity / Lead need manage permission; an account with opportunities cannot be deleted',
+        tool: 'crm_delete',
+        examples: [
+          'agentpm crm delete --object Lead --id <uuid>',
+          'agentpm crm delete --object Lead --id <uuid> --no-dry-run --confirm-token <token>',
+        ],
+        options: [
+          spaceOpt,
+          { flags: '--object <name>', description: 'Account|Contact|Opportunity|Lead|Task', param: 'object', required: true },
+          { flags: '--id <uuid>', description: 'UUID of the ONE record to delete', param: 'id', required: true },
+          { flags: '--no-dry-run', description: 'Actually delete (requires --confirm-token)', param: 'dryRun', type: 'negatable' },
+          { flags: '--confirm-token <token>', description: 'Confirmation token from dry-run', param: 'confirmToken', dependsOn: 'no-dry-run' },
         ],
       },
     ],
@@ -1235,9 +1289,9 @@ let _cached: Manifest | null = null
 export function getManifest(): Manifest {
   if (!_cached) {
     _cached = {
-      version: '1.13.0',
+      version: '1.14.0',
       minCliVersion: '0.2.0',
-      generatedAt: '2026-10-27T00:00:00Z', // Fixed per version (not per-request)
+      generatedAt: '2026-12-06T00:00:00Z', // Fixed per version (not per-request)
       checksum: computeChecksum(MANIFEST_COMMANDS),
       commands: MANIFEST_COMMANDS,
       notices: MANIFEST_NOTICES,

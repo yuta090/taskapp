@@ -288,20 +288,55 @@ describe('cli-manifest: vote（投票ブロック）', () => {
 })
 
 /**
- * 営業データ（CRM）を SF 形式で読む CLI（PR10a・読むだけ）。
- * 道具側（crm_describe / crm_query）が checkAuth のあとに必ず crm_authorize を通す。
+ * 営業データ（CRM）を SF 形式で読む・1 件ずつ書く CLI（PR10a 読む・PR11 書く）。
+ * 道具側が checkAuth のあとに必ず crm_authorize を通す。まとめて書く入口（bulk・配列）は無い。
  */
-describe('cli-manifest: crm（営業データを読む）', () => {
+describe('cli-manifest: crm（営業データを読む・書く）', () => {
   const manifest = getManifest()
   const crm = manifest.commands.find((c) => c.name === 'crm')!
 
-  it('describe / query が、それぞれ crm_describe / crm_query を呼ぶ（読むだけ・書く道具は無い）', () => {
-    expect(crm.subcommands!.map((s) => s.name)).toEqual(['describe', 'query'])
-    expect(crm.subcommands!.find((s) => s.name === 'describe')!.tool).toBe('crm_describe')
-    expect(crm.subcommands!.find((s) => s.name === 'query')!.tool).toBe('crm_query')
+  it('describe / query / upsert / convert-lead / delete が、それぞれの道具を呼ぶ', () => {
+    expect(crm.subcommands!.map((s) => s.name)).toEqual(['describe', 'query', 'upsert', 'convert-lead', 'delete'])
+    const toolOf = (name: string) => crm.subcommands!.find((s) => s.name === name)!.tool
+    expect(toolOf('describe')).toBe('crm_describe')
+    expect(toolOf('query')).toBe('crm_query')
+    expect(toolOf('upsert')).toBe('crm_upsert')
+    expect(toolOf('convert-lead')).toBe('crm_convert_lead')
+    expect(toolOf('delete')).toBe('crm_delete')
   })
 
-  it('どちらも -s（space）を解決する（spaceId は必須の入力）', () => {
+  it('upsert は --object と --record（JSON 1 件）が必須。convert-lead は --lead-id が必須', () => {
+    const upsert = crm.subcommands!.find((s) => s.name === 'upsert')!
+    expect(upsert.options.find((o) => o.param === 'object')!.required).toBe(true)
+    const record = upsert.options.find((o) => o.param === 'record')!
+    expect(record.required).toBe(true)
+    expect(record.type).toBe('json')
+    const convert = crm.subcommands!.find((s) => s.name === 'convert-lead')!
+    expect(convert.options.find((o) => o.param === 'leadId')!.required).toBe(true)
+  })
+
+  it('delete は既定が下見。実行は --no-dry-run と --confirm-token（ID は 1 件）', () => {
+    const del = crm.subcommands!.find((s) => s.name === 'delete')!
+    const dry = del.options.find((o) => o.param === 'dryRun')!
+    expect(dry.type).toBe('negatable')
+    expect(dry.flags).toBe('--no-dry-run')
+    expect(del.options.find((o) => o.param === 'confirmToken')!.dependsOn).toBe('no-dry-run')
+    const id = del.options.find((o) => o.param === 'id')!
+    expect(id.required).toBe(true)
+    expect(id.type).toBeUndefined()
+  })
+
+  it('まとめて書く入口（bulk・複数 ID・ファイル）は無い', () => {
+    for (const sub of crm.subcommands!) {
+      for (const o of sub.options) {
+        expect(o.flags).not.toMatch(/bulk|batch|--ids|--records|--file/i)
+        // 複数の値を取るのは query の --fields だけ（書く道具は 1 件ずつ）
+        if (sub.name !== 'query') expect(o.type).not.toBe('string[]')
+      }
+    }
+  })
+
+  it('どれも -s（space）を解決する（spaceId は必須の入力）', () => {
     for (const sub of crm.subcommands!) {
       const space = sub.options.find((o) => o.param === 'spaceId')!
       expect(space.resolve).toBe('spaceId')
@@ -319,7 +354,7 @@ describe('cli-manifest: crm（営業データを読む）', () => {
     )
   })
 
-  it('query に stdin・ファイルの入口（レコードを送る口）は無い', () => {
+  it('どの crm コマンドにも stdin・ファイルの入口（まとめてレコードを送る口）は無い', () => {
     for (const sub of crm.subcommands!) {
       expect(sub.stdinMode).toBeFalsy()
       expect(sub.uploadMode).toBeFalsy()

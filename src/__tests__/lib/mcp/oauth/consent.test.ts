@@ -86,9 +86,9 @@ describe('resolveResourceKind', () => {
 })
 
 describe('scopeForGrant', () => {
-  it('crm は agentpm.crm agentpm.read の形（書く範囲があっても read 固定）', () => {
+  it('crm は agentpm.crm agentpm.read（見るだけ）。書くときは agentpm.write を足す', () => {
     expect(scopeForGrant('crm', ['read'])).toBe('agentpm.crm agentpm.read')
-    expect(scopeForGrant('crm', ['read', 'write'])).toBe('agentpm.crm agentpm.read')
+    expect(scopeForGrant('crm', ['read', 'write'])).toBe('agentpm.crm agentpm.read agentpm.write')
   })
 
   it('tasks は今までどおり、同意した範囲を並べる', () => {

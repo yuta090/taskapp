@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { REMOTE_TOOLS, isRemoteTool, isRemoteToolAllowedFor, CRM_REMOTE_TOOLS, isCrmRemoteTool } from '@/lib/mcp/remoteTools'
+import { REMOTE_TOOLS, isRemoteTool, isRemoteToolAllowedFor, CRM_REMOTE_TOOLS, isCrmRemoteTool, isCrmRemoteToolAllowedFor } from '@/lib/mcp/remoteTools'
 
 /**
  * リモートMCP（ChatGPT 等の外部チャットからの接続）に出すツールの許可リスト。
@@ -110,8 +110,30 @@ describe('isRemoteToolAllowedFor — 接続ごとの権限で絞る', () => {
 })
 
 describe('CRM_REMOTE_TOOLS — 営業データ用の口に出す道具', () => {
-  it('PR10 は読む 3 本だけ（crm_describe・crm_query・crm_list_spaces）', () => {
-    expect([...CRM_REMOTE_TOOLS].sort()).toEqual(['crm_describe', 'crm_list_spaces', 'crm_query'])
+  it('読む 3 本と、1 件ずつ書く 2 本だけ（crm_upsert・crm_convert_lead）', () => {
+    expect([...CRM_REMOTE_TOOLS].sort()).toEqual([
+      'crm_convert_lead',
+      'crm_describe',
+      'crm_list_spaces',
+      'crm_query',
+      'crm_upsert',
+    ])
+  })
+
+  it('消す道具（crm_delete）は、リモートに出さない（CLI だけ）', () => {
+    expect(CRM_REMOTE_TOOLS).not.toContain('crm_delete')
+    expect(isCrmRemoteTool('crm_delete')).toBe(false)
+    expect(isCrmRemoteToolAllowedFor('crm_delete', ['read', 'write', 'delete'])).toBe(false)
+  })
+
+  it('読む道具は read、書く道具は write を持つ接続にだけ許す', () => {
+    expect(isCrmRemoteToolAllowedFor('crm_query', ['read'])).toBe(true)
+    expect(isCrmRemoteToolAllowedFor('crm_query', ['write'])).toBe(false)
+    expect(isCrmRemoteToolAllowedFor('crm_upsert', ['read'])).toBe(false)
+    expect(isCrmRemoteToolAllowedFor('crm_upsert', ['read', 'write'])).toBe(true)
+    expect(isCrmRemoteToolAllowedFor('crm_convert_lead', ['read'])).toBe(false)
+    expect(isCrmRemoteToolAllowedFor('crm_convert_lead', ['write'])).toBe(true)
+    expect(isCrmRemoteToolAllowedFor('task_list', ['read', 'write'])).toBe(false)
   })
 
   it('タスク用の許可リストとは混ぜない（営業データの道具はタスク用に出ず、逆も出ない）', () => {

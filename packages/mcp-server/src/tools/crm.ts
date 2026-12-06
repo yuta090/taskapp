@@ -6,6 +6,8 @@ import { checkAuth } from '../auth/helpers.js'
 import { assertCrmAccess } from '../auth/crmAccess.js'
 import { ToolUserError } from '../errors.js'
 import { hideDbError } from '../lib/dbErrors.js'
+import { consumeCrmWriteQuota } from '../auth/crmWriteQuota.js'
+import { confirmCrmDelete, dryRunCrmDelete } from '../auth/crmDelete.js'
 import { actionNotAllowedReason } from '../lib/authReasonLabels.js'
 import {
   CRM_OBJECTS,
@@ -23,15 +25,19 @@ import {
   encodeCursor,
   planCrmQuery,
 } from '../lib/crmQuery.js'
+import { planCrmWrite, type CrmRefRequest, type CrmScalar } from '../lib/crmWrite.js'
 
 /**
- * 営業データ（CRM）を SF（Salesforce）の形で読む道具。読むだけ（書く道具は PR11）。
+ * 営業データ（CRM）を SF（Salesforce）の形で読む・書く道具。
  *
  * 認可は 2 段。checkAuth（鍵 × space × 役割）のあとに、必ず assertCrmAccess（DB の crm_authorize。
  * 鍵の「営業データを扱う」の印・持ち主・今も社内か・その space の CRM のチェック）を通す。
- * 表は service role で読むので RLS が効かない。行は必ず space_id で絞る。
- * SOQL は解釈しない。入力は決まった形（項目・条件・並び・件数・続きの印）だけで、レコードや ID の配列は受けない。
+ * 書く道具は assertCrmAccess(write) のあとに、鍵ごとの書き込みの回数（1 分に 60 回）も数える。
+ * 表は service role で読み書きするので RLS が効かない。行は必ず space_id で絞り、参照は同じ space の行だけにする。
+ * SOQL は解釈しない。入力は決まった形で、読む道具はレコードや ID の配列を受けない。
+ * **書く道具は 1 件ずつ**（crm_upsert はレコード 1 件・crm_delete は ID 1 件）。まとめて書く入口（bulk・配列）は作らない。
  * 項目名は schema.ts にある SF の名前だけ（packages/mcp-server/src/lib/crmSf.ts に写してある）。
+ * crm_delete は消す道具なので CLI だけ（リモート MCP には出さない）。
  */
 
 const objectDescription = `種類（${CRM_OBJECT_NAMES.join(' / ')}）。Task は ToDo`
@@ -266,6 +272,395 @@ export async function crmListSpaces(_input: z.infer<typeof crmListSpacesSchema>)
   return { spaces }
 }
 
+// ---------------------------------------------------------------------------
+// 書く道具の共通
+// ---------------------------------------------------------------------------
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function requireObjectName(object: string): CrmObjectName {
+  if (!isCrmObjectName(object)) {
+    throw new ToolUserError(`object は ${CRM_OBJECT_NAMES.join(' / ')} のどれかにしてください`, 400)
+  }
+  return object
+}
+
+/** 書き込みで DB が断った理由を、呼んだ人に見せてよい決まった日本語にする。当てはまらないものは中身を隠す */
+function mapWriteError(error: { code?: string; message?: string }, context: string): Error {
+  switch (error.code) {
+    case '23502':
+      return new ToolUserError(
+        '必須の項目が足りないか、空にできない項目を空にしました（Account は Name、Contact・Lead は LastName、Lead は Company、Opportunity は Name、Task は Subject が必須です）',
+        400,
+        { cause: error }
+      )
+    case '23503':
+      return new ToolUserError(
+        'フェーズ・状況などの値が、このプロジェクトに無いものです。使える値は営業データの設定画面で確かめてください',
+        400,
+        { cause: error }
+      )
+    case '23505':
+      return new ToolUserError('同じ SfId__c（SF の Id）のレコードが、このプロジェクトにすでにあります', 409, { cause: error })
+    case '23514':
+    case '22P02':
+    case '22003':
+    case '22007':
+    case '22008':
+    case '22001':
+      return new ToolUserError(
+        '値が決まりに合っていません（文字数・桁数・範囲・形式を確かめてください。法人番号は 13 桁の数字、確度は 0〜100 です）',
+        400,
+        { cause: error }
+      )
+    case '22023':
+      return new ToolUserError(
+        'この値は設定できません。取引開始済みの状況へ変えるには crm_convert_lead を使ってください',
+        400,
+        { cause: error }
+      )
+    default:
+      return hideDbError(error, context, '営業データの書き込みに失敗しました。しばらくしてからやり直してください')
+  }
+}
+
+type DbResult = { data: unknown; error: { code?: string; message?: string } | null }
+
+// ---------------------------------------------------------------------------
+// crm_upsert
+// ---------------------------------------------------------------------------
+
+export const crmUpsertSchema = z.object({
+  spaceId: z.string().describe('プロジェクトID（必須）'),
+  object: z.string().describe(objectDescription),
+  record: z
+    .record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))
+    .describe(
+      '書くレコード 1 件。{ SFの項目名: 値 }。値は文字・数・true/false・null のどれか（配列・入れ子は不可）。' +
+        'Id に uuid を付けるとそのレコードを更新（無ければエラー）、15/18 文字の SF の Id なら同じ SfId__c を探して更新（無ければ作る）、Id が無ければ作る。' +
+        '参照（OwnerId・AccountId・ParentId・WhatId・WhoId）は、このプロジェクトの行だけ指せる。null を渡した項目は空にする（作るときは無視）。' +
+        '読み取り専用の項目（Name・IsClosed・CreatedDate など）と attributes は付けない。独自の項目は XXX__c の名前で渡す。使える項目は crm_describe で確かめる'
+    ),
+})
+
+export interface CrmUpsertResult {
+  success: true
+  operation: 'created' | 'updated'
+  Id: string
+  record: SfRecord
+}
+
+/** 参照 1 つを、同じ space の行の id にする。見つからなければ 400（別の space の行は指せない） */
+async function resolveRef(spaceId: string, ref: CrmRefRequest): Promise<Record<string, string | null>> {
+  const supabase = getSupabaseClient()
+
+  const find = async (table: string, value: string): Promise<string | null> => {
+    let q = supabase.from(table).select('id').eq('space_id', spaceId)
+    q = UUID_RE.test(value) ? q.eq('id', value) : q.eq('sf_id', value)
+    const { data, error } = (await q.maybeSingle()) as DbResult
+    if (error) throw hideDbError(error, 'crm_upsert (ref)', '参照先の確認に失敗しました。しばらくしてからやり直してください')
+    return (data as { id: string } | null)?.id ?? null
+  }
+  const notFound = (what: string) =>
+    new ToolUserError(`「${ref.sf}」に指定した${what}が、このプロジェクトに見つかりません（別のプロジェクトの行は指せません）`, 400)
+
+  if (ref.target === 'owner') {
+    if (ref.value === null) return { [ref.column as string]: null }
+    const { data, error } = (await supabase
+      .from('crm_space_access')
+      .select('user_id')
+      .eq('space_id', spaceId)
+      .eq('user_id', ref.value)
+      .maybeSingle()) as DbResult
+    if (error) throw hideDbError(error, 'crm_upsert (owner)', '担当者の確認に失敗しました。しばらくしてからやり直してください')
+    if (!data) {
+      throw new ToolUserError(`「${ref.sf}」の担当者は、このプロジェクトの営業データを使う設定がある人だけ指せます`, 400)
+    }
+    return { [ref.column as string]: ref.value }
+  }
+
+  if (ref.target === 'account') {
+    if (ref.value === null) return { [ref.column as string]: null }
+    const id = await find('crm_accounts', ref.value)
+    if (!id) throw notFound('取引先')
+    return { [ref.column as string]: id }
+  }
+
+  if (ref.target === 'what') {
+    const out: Record<string, string | null> = { what_opportunity_id: null, what_account_id: null }
+    if (ref.value === null) return out
+    const v = ref.value
+    const order: Array<['crm_opportunities' | 'crm_accounts', string]> = UUID_RE.test(v)
+      ? [['crm_opportunities', 'what_opportunity_id'], ['crm_accounts', 'what_account_id']]
+      : v.startsWith('006')
+        ? [['crm_opportunities', 'what_opportunity_id']]
+        : [['crm_accounts', 'what_account_id']]
+    for (const [table, column] of order) {
+      const id = await find(table, v)
+      if (id) {
+        out[column] = id
+        return out
+      }
+    }
+    throw notFound('商談・取引先')
+  }
+
+  // who: 責任者 or リード
+  const out: Record<string, string | null> = { who_contact_id: null, who_lead_id: null }
+  if (ref.value === null) return out
+  const v = ref.value
+  const order: Array<['crm_contacts' | 'crm_leads', string]> = UUID_RE.test(v)
+    ? [['crm_contacts', 'who_contact_id'], ['crm_leads', 'who_lead_id']]
+    : v.startsWith('00Q')
+      ? [['crm_leads', 'who_lead_id']]
+      : [['crm_contacts', 'who_contact_id']]
+  for (const [table, column] of order) {
+    const id = await find(table, v)
+    if (id) {
+      out[column] = id
+      return out
+    }
+  }
+  throw notFound('責任者・リード')
+}
+
+export async function crmUpsert(input: z.infer<typeof crmUpsertSchema>): Promise<CrmUpsertResult> {
+  const { ctx } = await checkAuth(input.spaceId, 'write', 'crm_upsert', 'crm')
+  await assertCrmAccess(ctx, input.spaceId, 'write')
+  await consumeCrmWriteQuota(ctx)
+
+  const plan = planCrmWrite(input.object, input.record as Record<string, CrmScalar>)
+  const spec = CRM_OBJECTS[plan.object]
+  const isTask = plan.object === 'Task'
+  const isLead = plan.object === 'Lead'
+  const supabase = getSupabaseClient()
+
+  // 1) 更新の相手を探す（同じ space の行だけ）
+  type ExistingRow = { id: string; custom_fields: Record<string, unknown> | null; is_converted?: boolean }
+  let existing: ExistingRow | null = null
+  if (plan.id || plan.sfIdKey) {
+    let q = supabase
+      .from(spec.table)
+      .select(isLead ? 'id, custom_fields, is_converted' : 'id, custom_fields')
+      .eq('space_id', input.spaceId)
+    if (isTask) q = q.eq('sobject', 'Task')
+    q = plan.id ? q.eq('id', plan.id) : q.eq('sf_id', plan.sfIdKey as string)
+    const { data, error } = (await q.maybeSingle()) as DbResult
+    if (error) throw hideDbError(error, 'crm_upsert (lookup)', '営業データの取得に失敗しました')
+    existing = (data as ExistingRow | null) ?? null
+    if (!existing && plan.id) {
+      throw new ToolUserError('Id のレコードが、このプロジェクトに見つかりません（新しく作るときは Id を付けないでください）', 404)
+    }
+  }
+  if (existing && isLead && existing.is_converted) {
+    throw new ToolUserError('取引開始済みのリードは書き換えられません', 409)
+  }
+
+  // 2) 参照を、同じ space の行に直す
+  const refColumns: Record<string, string | null> = {}
+  for (const ref of plan.refs) {
+    const resolved = await resolveRef(input.spaceId, ref)
+    if (existing && plan.object === 'Account' && ref.sf === 'ParentId' && resolved.parent_id === existing.id) {
+      throw new ToolUserError('「ParentId」に自分自身は指せません', 400)
+    }
+    Object.assign(refColumns, resolved)
+  }
+
+  // 3) 書く
+  if (existing) {
+    const payload: Record<string, unknown> = { ...plan.columns, ...refColumns }
+    if (Object.keys(plan.customFields).length > 0) {
+      const merged: Record<string, unknown> = { ...(existing.custom_fields ?? {}) }
+      for (const [key, value] of Object.entries(plan.customFields)) {
+        if (value === null) delete merged[key]
+        else merged[key] = value
+      }
+      payload.custom_fields = merged
+    }
+    if (Object.keys(payload).length === 0) {
+      throw new ToolUserError('変える項目がありません。record に、Id のほかに書き換える項目を 1 つ以上入れてください', 400)
+    }
+
+    let q = supabase.from(spec.table).update(payload).eq('id', existing.id).eq('space_id', input.spaceId)
+    if (isTask) q = q.eq('sobject', 'Task')
+    if (isLead) q = q.eq('is_converted', false)
+    const { data, error } = (await q.select('*').maybeSingle()) as DbResult
+    if (error) throw mapWriteError(error, 'crm_upsert (update)')
+    if (!data) throw new ToolUserError('レコードが見つかりません（直前に消された・取引開始済みになった可能性があります）', 404)
+    const row = data as Record<string, unknown>
+    return { success: true, operation: 'updated', Id: String(row.id), record: toSfRecord(plan.object, row) }
+  }
+
+  const { data: space, error: spaceError } = (await supabase
+    .from('spaces')
+    .select('org_id')
+    .eq('id', input.spaceId)
+    .maybeSingle()) as DbResult
+  if (spaceError) throw hideDbError(spaceError, 'crm_upsert (space)', 'プロジェクトの確認に失敗しました')
+  const orgId = (space as { org_id?: string } | null)?.org_id
+  if (!orgId) throw new ToolUserError('プロジェクトが見つかりません', 404)
+
+  const insert: Record<string, unknown> = {
+    space_id: input.spaceId,
+    org_id: orgId,
+    // service role では auth.uid() が空なので、作った人は自分で入れる
+    created_by: ctx.userId,
+  }
+  if (isTask) insert.sobject = 'Task'
+  for (const [column, value] of Object.entries(plan.columns)) {
+    if (value !== null) insert[column] = value
+  }
+  // 参照の列は、ToDo の WhatId・WhoId が「どちらか 1 つだけ」の制約を持つので、空の列も明示して入れる
+  for (const [column, value] of Object.entries(refColumns)) {
+    if (value !== null || column.startsWith('what_') || column.startsWith('who_')) insert[column] = value
+  }
+  if (plan.sfIdKey) insert.sf_id = plan.sfIdKey
+  const custom = Object.fromEntries(Object.entries(plan.customFields).filter(([, v]) => v !== null))
+  if (Object.keys(custom).length > 0) insert.custom_fields = custom
+
+  const { data, error } = (await supabase.from(spec.table).insert(insert).select('*').single()) as DbResult
+  if (error) throw mapWriteError(error, 'crm_upsert (insert)')
+  const row = (data ?? {}) as Record<string, unknown>
+  return { success: true, operation: 'created', Id: String(row.id), record: toSfRecord(plan.object, row) }
+}
+
+// ---------------------------------------------------------------------------
+// crm_convert_lead
+// ---------------------------------------------------------------------------
+
+export const crmConvertLeadSchema = z.object({
+  spaceId: z.string().describe('プロジェクトID（必須）'),
+  leadId: z.string().uuid().describe('取引を開始する（変換する）リード 1 件の Id（uuid）'),
+  accountId: z.string().uuid().optional().describe('既存の取引先に紐づけるときの Id（uuid）。省略すると新しい取引先を作る'),
+  accountName: z.string().optional().describe('新しく作る取引先の名前。省略するとリードの会社名'),
+  createOpportunity: z.boolean().optional().describe('商談も作るか。省略すると作る（SF と同じ）'),
+  opportunityName: z.string().optional().describe('作る商談の名前。省略すると取引先の名前'),
+  ownerId: z.string().uuid().optional().describe('作る取引先・責任者・商談の担当者（uuid）。省略するとリードの担当者'),
+})
+
+export interface CrmConvertLeadResult {
+  success: true
+  leadId: string
+  accountId: string | null
+  contactId: string | null
+  opportunityId: string | null
+  accountCreated: boolean
+}
+
+export async function crmConvertLead(input: z.infer<typeof crmConvertLeadSchema>): Promise<CrmConvertLeadResult> {
+  const { ctx } = await checkAuth(input.spaceId, 'write', 'crm_convert_lead', 'crm')
+  await assertCrmAccess(ctx, input.spaceId, 'write')
+  await consumeCrmWriteQuota(ctx)
+
+  const supabase = getSupabaseClient()
+
+  // 変換の関数はリードの space を自分で決める。この鍵の space の外のリードを動かさないよう、先に確かめる
+  const { data: lead, error: leadError } = (await supabase
+    .from('crm_leads')
+    .select('id')
+    .eq('id', input.leadId)
+    .eq('space_id', input.spaceId)
+    .maybeSingle()) as DbResult
+  if (leadError) throw hideDbError(leadError, 'crm_convert_lead (lead)', 'リードの確認に失敗しました')
+  if (!lead) throw new ToolUserError('リードが、このプロジェクトに見つかりません', 404)
+
+  const { data, error } = await supabase.rpc('rpc_crm_lead_convert_as', {
+    p_actor: ctx.userId,
+    p_lead: input.leadId,
+    p_account_id: input.accountId ?? null,
+    p_account_name: input.accountName ?? null,
+    p_create_opportunity: input.createOpportunity ?? true,
+    p_opportunity_name: input.opportunityName ?? null,
+    p_owner_id: input.ownerId ?? null,
+  })
+  if (error) {
+    switch (error.code) {
+      case '42501':
+        throw new ToolUserError('このリードを取引開始にする権限がありません', 403, { cause: error })
+      case '22023':
+        throw new ToolUserError(
+          'このリードは取引開始済みか、担当者に指定した人がこのプロジェクトの営業データを使う設定になっていません',
+          409,
+          { cause: error }
+        )
+      case '23503':
+        throw new ToolUserError('accountId の取引先が、このプロジェクトに見つかりません', 400, { cause: error })
+      case 'P0002':
+        throw new ToolUserError('リードが見つかりません', 404, { cause: error })
+      default:
+        throw hideDbError(error, 'crm_convert_lead', 'リードの取引開始に失敗しました。しばらくしてからやり直してください')
+    }
+  }
+
+  const r = (data ?? {}) as { account_id?: string | null; contact_id?: string | null; opportunity_id?: string | null; account_created?: boolean }
+  return {
+    success: true,
+    leadId: input.leadId,
+    accountId: r.account_id ?? null,
+    contactId: r.contact_id ?? null,
+    opportunityId: r.opportunity_id ?? null,
+    accountCreated: r.account_created === true,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// crm_delete（消す。CLI だけ・リモート MCP には出さない）
+// ---------------------------------------------------------------------------
+
+export const crmDeleteSchema = z.object({
+  spaceId: z.string().describe('プロジェクトID（必須）'),
+  object: z.string().describe(objectDescription),
+  id: z.string().uuid().describe('消すレコード 1 件の Id（uuid）'),
+  dryRun: z.boolean().default(true).describe('true（既定）なら消さずに下見だけして確認トークンを返す。false なら confirmToken で実際に消す'),
+  confirmToken: z.string().optional().describe('dryRun=false のときに必要な確認トークン（下見で出たもの。5 分有効・1 回だけ）'),
+})
+
+export interface CrmDeleteResult {
+  success: true
+  dryRun: boolean
+  object: string
+  id: string
+  label?: string
+  confirmToken?: string
+  expiresInSeconds?: number
+  deletedCount?: number
+  message: string
+}
+
+export async function crmDelete(input: z.infer<typeof crmDeleteSchema>): Promise<CrmDeleteResult> {
+  const { ctx } = await checkAuth(input.spaceId, 'delete', 'crm_delete', 'crm', input.id)
+  await assertCrmAccess(ctx, input.spaceId, 'write')
+  const object = requireObjectName(input.object)
+
+  if (input.dryRun) {
+    const r = await dryRunCrmDelete({ ctx, spaceId: input.spaceId, object, id: input.id })
+    return {
+      success: true,
+      dryRun: true,
+      object: r.object,
+      id: r.id,
+      label: r.label,
+      confirmToken: r.confirmToken,
+      expiresInSeconds: r.expiresInSeconds,
+      message: `${CRM_OBJECTS[object].label}「${r.label}」を 1 件消します。確定するなら dryRun=false と confirmToken を付けて、もう一度呼んでください（元に戻せません）`,
+    }
+  }
+
+  if (!input.confirmToken) {
+    throw new ToolUserError('削除を実行するには confirmToken が必要です。先に dryRun=true で下見をして、出たトークンを渡してください', 400)
+  }
+  await consumeCrmWriteQuota(ctx)
+  const r = await confirmCrmDelete({ ctx, confirmToken: input.confirmToken, id: input.id })
+  return {
+    success: true,
+    dryRun: false,
+    object: r.object,
+    id: r.id,
+    deletedCount: r.deletedCount,
+    message: `${CRM_OBJECTS[object].label}を 1 件消しました`,
+  }
+}
+
 // Tool definitions for MCP
 export const crmTools = [
   {
@@ -286,5 +681,28 @@ export const crmTools = [
       '営業データ（CRM）を読めるプロジェクトの id と名前の一覧。crm_describe・crm_query に渡す spaceId を知るために最初に呼ぶ（読むだけ）',
     inputSchema: crmListSpacesSchema,
     handler: crmListSpaces,
+  },
+  {
+    name: 'crm_upsert',
+    description:
+      '営業データ（取引先・責任者・商談・リード・ToDo）を SF 形式で 1 件書く（作る・更新する）。record は { SFの項目名: 値 } の 1 件だけで、配列やまとめ書きはできない。' +
+      'Id が uuid なら更新・SF の Id（15/18 文字）なら同じ SfId__c を探して更新か作成・Id が無ければ作成。参照はこのプロジェクトの行だけ。読み取り専用の項目は書けない。1 分に 60 回まで（書く）',
+    inputSchema: crmUpsertSchema,
+    handler: crmUpsert,
+  },
+  {
+    name: 'crm_convert_lead',
+    description:
+      'リード 1 件を取引開始にする（取引先・責任者・商談を作り、リードを取引開始済みにする。SF のリード変換と同じ）。既存の取引先に紐づけることもできる。1 分に 60 回まで（書く）',
+    inputSchema: crmConvertLeadSchema,
+    handler: crmConvertLead,
+  },
+  {
+    name: 'crm_delete',
+    description:
+      '営業データを 1 件消す（CLI だけ。元に戻せない）。まず dryRun=true（既定）で下見をして確認トークンをもらい、dryRun=false と confirmToken で確定する。' +
+      '取引先・商談・リードを消せるのは管理の権限がある人だけ。商談が紐づく取引先は消せない（書く）',
+    inputSchema: crmDeleteSchema,
+    handler: crmDelete,
   },
 ]

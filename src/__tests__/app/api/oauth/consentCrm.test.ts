@@ -7,7 +7,7 @@ import { NextRequest } from 'next/server'
  * ⚠ 守るのは:
  *   - 口の種類は hidden を信じず、resource・scope から出し直す
  *   - 選ばれた space は 1 件ずつ確かめ直し、1 件でも外れたら全体を断る（引換券は 1 行もできない）
- *   - 営業データは見るだけ固定。space が 0 件でも断る
+ *   - 営業データは「見るだけ」「見る＋書く」。書くときは、選んだ space すべてで書く権限を確かめる。space が 0 件でも断る
  */
 
 const REDIRECT = 'https://chatgpt.com/connector_platform_oauth_redirect'
@@ -128,8 +128,24 @@ describe('/api/oauth/consent — 営業データ', () => {
     expect(codes).toEqual([])
   })
 
-  it('営業データは見るだけ固定。write を求めたら断る', async () => {
-    const res = await POST(post({ ...CRM, level: 'write' }, [S1]))
+  it('level=write なら、書く権限で確かめ直し、read と write の引換券を作る', async () => {
+    const res = await POST(post({ ...CRM, level: 'write' }, [S1, S2]))
+    expect(res.status).toBe(303)
+    expect(verifyCalls).toEqual([{ orgId: 'org-1', ids: [S1, S2], level: 'write' }])
+    expect(codes[0].resourceKind).toBe('crm')
+    expect(codes[0].allowedActions).toEqual(['read', 'write'])
+    expect(codes[0].allowedSpaceIds).toEqual([S1, S2])
+  })
+
+  it('level=write で 1 件でも書く権限が外れたら、全体を断り、引換券を作らない', async () => {
+    const res = await POST(post({ ...CRM, level: 'write' }, [S1, S_OTHER]))
+    expect(res.status).toBe(403)
+    expect(res.headers.get('location')).toBeNull()
+    expect(codes).toEqual([])
+  })
+
+  it('level が read でも write でもなければ断る', async () => {
+    const res = await POST(post({ ...CRM, level: 'delete' }, [S1]))
     expect(res.status).toBe(400)
     expect(codes).toEqual([])
   })

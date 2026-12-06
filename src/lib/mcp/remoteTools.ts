@@ -71,13 +71,30 @@ export function isRemoteToolAllowedFor(name: string, allowedActions: readonly st
  *
  * REMOTE_TOOLS（/api/mcp）とは別の定数にしてある。OAuth の接続は口 1 つにだけ通す（Fable 裁定 PR10）ので、
  * タスク用の口に営業データの道具は出さず、営業データ用の口にタスクの道具は出さない。
- * PR10 は読むだけ（crm_describe・crm_query・crm_list_spaces）。書く道具は PR11 以降で、1 件ずつ判断して足す。
+ * 読む 3 つ（crm_describe・crm_query・crm_list_spaces）と、書く 2 つ（crm_upsert・crm_convert_lead。どちらも 1 件ずつ）。
+ * **crm_delete（消す）は入れない**。消す操作は外のチャットに任せず、CLI だけにする（remoteTools.test.ts が見張る）。
  */
-export const CRM_REMOTE_TOOLS: readonly string[] = ['crm_describe', 'crm_query', 'crm_list_spaces']
+const CRM_READ_TOOLS = ['crm_describe', 'crm_query', 'crm_list_spaces'] as const
+const CRM_WRITE_TOOLS = ['crm_upsert', 'crm_convert_lead'] as const
+
+export const CRM_REMOTE_TOOLS: readonly string[] = [...CRM_READ_TOOLS, ...CRM_WRITE_TOOLS]
 
 const CRM_REMOTE_TOOL_SET = new Set(CRM_REMOTE_TOOLS)
 
 /** その名前のツールを営業データ用のリモートMCPに出してよいか */
 export function isCrmRemoteTool(name: string): boolean {
   return CRM_REMOTE_TOOL_SET.has(name)
+}
+
+const CRM_WRITE_TOOL_SET = new Set<string>(CRM_WRITE_TOOLS)
+
+/**
+ * その接続の権限で、営業データ用の道具を使ってよいか。
+ * 「見るだけ」で許可した接続には、書く道具を一覧にも出さず実行もさせない。
+ * 実際に書けるかは、道具が呼ぶたびに DB（crm_authorize の can_write）で決める。ここは親切のための入口の絞り込み。
+ */
+export function isCrmRemoteToolAllowedFor(name: string, allowedActions: readonly string[]): boolean {
+  if (!CRM_REMOTE_TOOL_SET.has(name)) return false
+  if (CRM_WRITE_TOOL_SET.has(name)) return allowedActions.includes('write')
+  return allowedActions.includes('read')
 }
