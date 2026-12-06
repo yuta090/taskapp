@@ -288,6 +288,46 @@ describe('cli-manifest: vote（投票ブロック）', () => {
 })
 
 /**
+ * 営業データ（CRM）を SF 形式で読む CLI（PR10a・読むだけ）。
+ * 道具側（crm_describe / crm_query）が checkAuth のあとに必ず crm_authorize を通す。
+ */
+describe('cli-manifest: crm（営業データを読む）', () => {
+  const manifest = getManifest()
+  const crm = manifest.commands.find((c) => c.name === 'crm')!
+
+  it('describe / query が、それぞれ crm_describe / crm_query を呼ぶ（読むだけ・書く道具は無い）', () => {
+    expect(crm.subcommands!.map((s) => s.name)).toEqual(['describe', 'query'])
+    expect(crm.subcommands!.find((s) => s.name === 'describe')!.tool).toBe('crm_describe')
+    expect(crm.subcommands!.find((s) => s.name === 'query')!.tool).toBe('crm_query')
+  })
+
+  it('どちらも -s（space）を解決する（spaceId は必須の入力）', () => {
+    for (const sub of crm.subcommands!) {
+      const space = sub.options.find((o) => o.param === 'spaceId')!
+      expect(space.resolve).toBe('spaceId')
+    }
+  })
+
+  it('query は --object が必須で、--fields は複数・--conditions は JSON・--limit は整数', () => {
+    const query = crm.subcommands!.find((s) => s.name === 'query')!
+    expect(query.options.find((o) => o.param === 'object')!.required).toBe(true)
+    expect(query.options.find((o) => o.param === 'fields')!.type).toBe('string[]')
+    expect(query.options.find((o) => o.param === 'conditions')!.type).toBe('json')
+    expect(query.options.find((o) => o.param === 'limit')!.type).toBe('int')
+    expect(query.options.map((o) => o.param)).toEqual(
+      expect.arrayContaining(['spaceId', 'object', 'fields', 'conditions', 'order', 'limit', 'cursor'])
+    )
+  })
+
+  it('query に stdin・ファイルの入口（レコードを送る口）は無い', () => {
+    for (const sub of crm.subcommands!) {
+      expect(sub.stdinMode).toBeFalsy()
+      expect(sub.uploadMode).toBeFalsy()
+    }
+  })
+})
+
+/**
  * 作ったあとの会議の題名・開催日時を直す（2026-11-11）。
  * 他の人の更新を消さないよう、minutes update と同じ --expected-updated-at を持つ。
  */

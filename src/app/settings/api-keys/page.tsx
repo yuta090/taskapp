@@ -26,6 +26,7 @@ import { describeKeySpaces } from '@/lib/api-keys/keySpaces'
 import { describeApiKeyCreateError } from '@/lib/api-keys/createErrorMessages'
 import { CliSetupGuide } from '@/components/settings/CliSetupGuide'
 import { isInternalSpaceRole } from '@/lib/roles/spaceRoles'
+import { setApiKeyCrmEnabled } from '@/lib/api-keys/crmFlag'
 
 interface ApiKey {
   id: string
@@ -39,6 +40,10 @@ interface ApiKey {
   space_id: string | null
   allowed_space_ids: string[] | null
   allowed_actions: string[]
+  /** 営業データ（CRM）を扱う鍵か。既定はオフ */
+  crm_enabled?: boolean
+  /** manual=画面で発行 / oauth=外部チャットの接続で作られた鍵。省略は manual 扱い */
+  issued_via?: 'manual' | 'oauth'
 }
 
 export default function ApiKeysSettingsPage() {
@@ -195,6 +200,24 @@ export default function ApiKeysSettingsPage() {
     } catch (err) {
       console.error('Failed to delete API key:', err)
       toast.error('APIキーの削除に失敗しました')
+    }
+  }
+
+  // 「営業データを扱う」スイッチ。押したらすぐ反映し、失敗したら戻して理由を出す（保存ボタンは無い）
+  const handleToggleCrm = async (keyId: string, enabled: boolean) => {
+    const previous = queryClient.getQueryData<ApiKey[]>(userApiKeysQueryKey)
+    queryClient.setQueryData<ApiKey[]>(userApiKeysQueryKey, (old) =>
+      old?.map((k) => (k.id === keyId ? { ...k, crm_enabled: enabled } : k))
+    )
+    try {
+      await setApiKeyCrmEnabled(keyId, enabled)
+    } catch (err) {
+      console.error('Failed to toggle crm_enabled:', err)
+      // 同時に別の鍵を切り替えていても巻き込まないよう、この鍵だけ元の値に戻す
+      queryClient.setQueryData<ApiKey[]>(userApiKeysQueryKey, (old) =>
+        old?.map((k) => (k.id === keyId ? { ...k, crm_enabled: previous?.find((p) => p.id === keyId)?.crm_enabled ?? !enabled } : k))
+      )
+      toast.error(err instanceof Error ? err.message : '営業データの設定を変更できませんでした')
     }
   }
 
@@ -599,6 +622,21 @@ export default function ApiKeysSettingsPage() {
                           操作: {formatApiKeyActions(key.allowed_actions)}
                         </span>
                       </div>
+                      {/* OAuth の鍵の CRM 化は別の口（同意画面）で行うので、ここには出さない */}
+                      {key.issued_via !== 'oauth' && (
+                        <label className="flex items-center gap-2 mt-2 text-xs text-gray-600 cursor-pointer w-fit">
+                          <input
+                            type="checkbox"
+                            checked={key.crm_enabled === true}
+                            onChange={(e) => handleToggleCrm(key.id, e.target.checked)}
+                            aria-label={`${key.name} で営業データを扱う`}
+                            data-testid={`crm-enabled-${key.id}`}
+                            className="rounded border-gray-300"
+                          />
+                          営業データを扱う
+                          <span className="text-gray-400">（取引先・商談などを読めるようにします）</span>
+                        </label>
+                      )}
                       <div className="text-xs text-gray-400 mt-1">
                         作成: {new Date(key.created_at).toLocaleDateString('ja-JP')}
                         {key.last_used_at && (

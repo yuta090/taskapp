@@ -391,6 +391,45 @@ const MANIFEST_COMMANDS: ManifestCommand[] = [
     ],
   },
 
+  // ── CRM（営業データを SF 形式で読む。読むだけ） ──
+  {
+    name: 'crm',
+    description: 'Read CRM data (Account / Contact / Opportunity / Lead / Task) in Salesforce format (read-only). The API key needs the "営業データを扱う" setting on',
+    subcommands: [
+      {
+        name: 'describe',
+        description: 'List CRM object types and their fields (names, types, read-only, filterable) and the operators crm query accepts',
+        tool: 'crm_describe',
+        options: [
+          spaceOpt,
+          { flags: '--object <name>', description: 'Only one object (Account|Contact|Opportunity|Lead|Task). Omit for all', param: 'object' },
+        ],
+      },
+      {
+        name: 'query',
+        description: 'Read CRM records in Salesforce format. No SOQL: use --fields / --conditions / --order / --limit / --cursor. Conditions are ANDed',
+        tool: 'crm_query',
+        examples: [
+          `agentpm crm query --object Opportunity --fields Name Amount StageName --conditions '[{"field":"StageName","operator":"=","value":"提案"}]' --order "CloseDate desc" --limit 20`,
+        ],
+        options: [
+          spaceOpt,
+          { flags: '--object <name>', description: 'Account|Contact|Opportunity|Lead|Task', param: 'object', required: true },
+          { flags: '--fields <names...>', description: 'Salesforce field names to return (Id is always returned). Omit for all. See crm describe', param: 'fields', type: 'string[]' },
+          {
+            flags: '--conditions <json>',
+            description: 'JSON array of {field, operator, value}. operator: = != < <= > >= LIKE. value null with = means empty, with != means not empty',
+            param: 'conditions',
+            type: 'json',
+          },
+          { flags: '--order <order>', description: '"Field" or "Field desc". Default: newest update first', param: 'order' },
+          { flags: '--limit <n>', description: 'Max results (1-200)', param: 'limit', type: 'int', default: '50' },
+          { flags: '--cursor <token>', description: 'nextCursor from the previous result (only valid for the same query)', param: 'cursor' },
+        ],
+      },
+    ],
+  },
+
   // ── Spec decision（決定事項のタスクの確定） ──
   {
     name: 'spec',
@@ -1196,7 +1235,7 @@ let _cached: Manifest | null = null
 export function getManifest(): Manifest {
   if (!_cached) {
     _cached = {
-      version: '1.12.0',
+      version: '1.13.0',
       minCliVersion: '0.2.0',
       generatedAt: '2026-10-27T00:00:00Z', // Fixed per version (not per-request)
       checksum: computeChecksum(MANIFEST_COMMANDS),
