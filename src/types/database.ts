@@ -1858,6 +1858,46 @@ export interface Database {
           owner_id?: string | null
         }
       }
+      crm_opportunity_contact_roles: {
+        Row: {
+          id: string
+          space_id: string
+          org_id: string
+          sf_id: string | null
+          custom_fields: Json
+          created_by: string | null
+          updated_by: string | null
+          created_at: string
+          updated_at: string
+          /** 商談（同じ space の crm_opportunities の id）。必須 */
+          opportunity_id: string
+          /** 責任者（同じ space の crm_contacts の id）。必須。同じ商談に同じ責任者は 1 回だけ */
+          contact_id: string
+          /** SF の API 値（Decision Maker など）。DB は値を縛らない（SF の取り込みで別の値が来うる） */
+          role: string | null
+          /** 主。1 つの商談に 1 件まで。付け替えは「今の主を false → 新しい行を true」の順 */
+          is_primary: boolean
+        }
+        // クライアントが書けない列: created_by / updated_by / created_at / updated_at（DB が入れる）。
+        // opportunity_id・contact_id は作るときだけ（付け替えは外して付け直す）
+        Insert: {
+          id?: string
+          space_id: string
+          org_id: string
+          sf_id?: string | null
+          custom_fields?: Json
+          opportunity_id: string
+          contact_id: string
+          role?: string | null
+          is_primary?: boolean
+        }
+        Update: {
+          sf_id?: string | null
+          custom_fields?: Json
+          role?: string | null
+          is_primary?: boolean
+        }
+      }
       crm_task_statuses: {
         Row: {
           id: string
@@ -2191,6 +2231,9 @@ export type CrmOpportunityStage = Tables['crm_opportunity_stages']['Row']
 export type CrmOpportunity = Tables['crm_opportunities']['Row']
 export type CrmOpportunityInsert = Tables['crm_opportunities']['Insert']
 export type CrmOpportunityUpdate = Tables['crm_opportunities']['Update']
+export type CrmOpportunityContactRole = Tables['crm_opportunity_contact_roles']['Row']
+export type CrmOpportunityContactRoleInsert = Tables['crm_opportunity_contact_roles']['Insert']
+export type CrmOpportunityContactRoleUpdate = Tables['crm_opportunity_contact_roles']['Update']
 export type CrmTaskStatus = Tables['crm_task_statuses']['Row']
 export type CrmActivity = Tables['crm_activities']['Row']
 export type CrmActivityInsert = Tables['crm_activities']['Insert']

@@ -19,3 +19,17 @@ describe('crmImportInvalidateKeys（取り込み後に古くする一覧）', ()
     expect(crmImportInvalidateKeys(S, 'Task')).toEqual([crmQueryKeys.activities(S), crmQueryKeys.openActivities(S)])
   })
 })
+
+describe('商談の責任者のキー', () => {
+  it('商談ごとに別のキーで、space のキーの先頭にぶら下がる', () => {
+    const all = crmQueryKeys.opportunityContactRolesAll('space-1')
+    const a = crmQueryKeys.opportunityContactRoles('space-1', 'opp-a')
+    const b = crmQueryKeys.opportunityContactRoles('space-1', 'opp-b')
+    expect(a).not.toEqual(b)
+    expect(a.slice(0, all.length)).toEqual([...all])
+    expect(a[0]).toBe('crm')
+  })
+  it('全件の一覧のキー（商談など）と重ならない', () => {
+    expect(crmQueryKeys.opportunityContactRoles('space-1', 'opp-a')[1]).not.toBe(crmQueryKeys.opportunities('space-1')[1])
+  })
+})
