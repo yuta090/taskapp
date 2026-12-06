@@ -1,6 +1,6 @@
 import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent } from '@testing-library/react'
+import { render, screen, fireEvent, act } from '@testing-library/react'
 import { ActivityInspector } from '@/components/crm/ActivityInspector'
 import { event, todo } from './activityFixtures'
 import type { CustomFieldsSectionData } from '@/components/crm/CustomFieldsSection'
@@ -276,6 +276,23 @@ describe('ActivityInspector — アラーム', () => {
     fireEvent.change(input, { target: { value: '2026-12-09T17:30' } })
     fireEvent.blur(input)
     expect(handlers.onUpdate).toHaveBeenCalledWith({ reminder_at: '2026-12-09T17:30:00+09:00' })
+  })
+
+  it('オンの保存が終わるまでは、日時を変えられない（遅れて届くオンの保存が日時を上書きしないように）', async () => {
+    let finish: () => void = () => {}
+    handlers.onUpdate.mockImplementationOnce(() => new Promise<void>((resolve) => (finish = resolve)))
+    const props = { statuses, owners, related, canEdit: true, canDelete: true, ...handlers }
+    const { rerender } = render(<ActivityInspector activity={todo({ id: 't1' })} {...props} />)
+    fireEvent.click(screen.getByLabelText('アラーム'))
+    // 楽観更新で、日時つきの行に差し替わる
+    rerender(<ActivityInspector activity={todo({ id: 't1', is_reminder_set: true, reminder_at: '2026-12-10T09:00:00+09:00' })} {...props} />)
+    expect(screen.queryByLabelText('アラームの日時')).toBeNull()
+    expect(screen.getByText('2026/12/10 09:00')).toBeInTheDocument()
+    await act(async () => finish())
+    const input = screen.getByLabelText('アラームの日時')
+    fireEvent.change(input, { target: { value: '2026-12-09T17:30' } })
+    fireEvent.blur(input)
+    expect(handlers.onUpdate).toHaveBeenLastCalledWith({ reminder_at: '2026-12-09T17:30:00+09:00' })
   })
 
   it('オフにすると、時刻も消して保存する', () => {

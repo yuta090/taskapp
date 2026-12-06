@@ -133,12 +133,21 @@ export function ActivityInspector({
 }: ActivityInspectorProps) {
   const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [timeError, setTimeError] = useState<string | null>(null)
+  // アラームを切り替えた保存の最中。オンの保存（既定の日時）が終わる前に日時を直すと、遅れて届くオンの保存が上書きするため、日時は終わるまで直せない
+  const [reminderSaving, setReminderSaving] = useState(false)
   const isEvent = activity.sobject === 'Event'
   const kindLabel = isEvent ? '行動' : 'ToDo'
   const orderedStatuses = sortedStatuses(statuses)
   const statusLabel = orderedStatuses.find((s) => s.api_name === activity.status)?.label ?? activity.status ?? ''
   const ownerKnown = activity.owner_id == null || owners.some((o) => o.id === activity.owner_id)
   const ownerName = activity.owner_id == null ? '' : (owners.find((o) => o.id === activity.owner_id)?.name ?? '（確認できない人）')
+
+  const toggleReminder = (on: boolean) => {
+    setReminderSaving(true)
+    Promise.resolve(onUpdate(reminderPatch(on, activity.activity_date)))
+      .catch(() => {})
+      .finally(() => setReminderSaving(false))
+  }
 
   // 開始を動かしたら、終了も同じ幅だけずらす（終了が開始より前にならない）
   const commitStart = (iso: string | null): boolean => {
@@ -238,7 +247,7 @@ export function ActivityInspector({
                       type="checkbox"
                       aria-label="アラーム"
                       checked={activity.is_reminder_set}
-                      onChange={(e) => void onUpdate(reminderPatch(e.target.checked, activity.activity_date))}
+                      onChange={(e) => toggleReminder(e.target.checked)}
                       className="rounded border-gray-300"
                     />
                     アラーム
@@ -248,7 +257,7 @@ export function ActivityInspector({
                       label="アラームの日時"
                       value={activity.reminder_at}
                       allDay={false}
-                      canEdit
+                      canEdit={!reminderSaving}
                       onCommit={(iso) => {
                         if (iso == null) return false
                         void onUpdate({ reminder_at: iso })
