@@ -669,12 +669,30 @@ describe('全角の記号・先頭の改行の取り込み側', () => {
 })
 
 describe('SfId__c（書き出しの sf_id の列）', () => {
-  it('Id の項目に対応づけ、SF の Id なら sf_id として戻る', () => {
-    expect(autoMapHeader('Account', 'SfId__c')).toEqual(fieldTarget('Id'))
-    expect(autoMapHeader('Account', 'sfid__C')).toEqual(fieldTarget('Id'))
+  it('同じ CSV に Id 列もある（TaskApp の書き出しの形）ときだけ、Id の項目に対応づけ、SF の Id なら sf_id として戻る', () => {
+    expect(autoMapHeaders('Account', ['Id', 'SfId__c'])).toEqual([fieldTarget('Id'), fieldTarget('Id')])
+    expect(autoMapHeaders('Account', ['Name', 'sfid__C', 'id'])).toEqual([fieldTarget('Name'), fieldTarget('Id'), fieldTarget('Id')])
     expect(convertAuto('Account', ['Id', 'SfId__c'], [UUID, '001xx0000000001'])).toEqual({ id: UUID, sf_id: '001xx0000000001' })
     // Id の列が「取り込まない」でも sf_id だけは戻る（別のプロジェクトから移す）
     expect(convertRow('Account', ['Id', 'SfId__c'], [UUID, '001xx'], [SKIP_TARGET, fieldTarget('Id')])).toEqual({ sf_id: '001xx' })
+  })
+
+  it('Id 列が無い CSV の SfId__c は、これまでどおりカスタム項目（sf_id として照合に使わない）', () => {
+    expect(autoMapHeaders('Account', ['Name', 'SfId__c'])).toEqual([fieldTarget('Name'), CUSTOM_TARGET])
+    expect(autoMapHeader('Account', 'SfId__c')).toEqual(CUSTOM_TARGET)
+    const row = convertAuto('Account', ['Name', 'SfId__c'], ['A社', '001xx0000000001'])
+    expect(row).not.toHaveProperty('sf_id')
+    expect(row).not.toHaveProperty('id')
+  })
+
+  it('移すモードで Id 列を外したあとも SfId__c は Id のまま。オフに戻した（自動の対応をやり直した）ときも同じ判定', () => {
+    const headers = ['Id', 'Name', 'SfId__c']
+    const auto = autoMapHeaders('Account', headers)
+    expect(skipUuidColumns(headers, auto)).toEqual([SKIP_TARGET, fieldTarget('Name'), fieldTarget('Id')])
+    expect(autoMapHeaders('Account', headers)).toEqual([fieldTarget('Id'), fieldTarget('Name'), fieldTarget('Id')])
+    // Id 列が無ければ、移すモードでもカスタム項目のまま
+    const noId = ['Name', 'SfId__c']
+    expect(skipUuidColumns(noId, autoMapHeaders('Account', noId))).toEqual([fieldTarget('Name'), CUSTOM_TARGET])
   })
 })
 

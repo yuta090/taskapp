@@ -22,6 +22,7 @@ export interface RunImportInput {
  * CSV の取り込み（rpc_crm_import）の呼び出し。予行も確定も同じ RPC で、p_commit だけが違う。
  * 確定して取り込めたら、その種類の一覧を古くする（見ている一覧は取り直される）。
  * 失敗の行が 1 つでもあれば DB は何も書かず committed=false で返すので、一覧は古くしない。
+ * 確定が通信エラー・RPC の例外で終わったときは、保存されたか分からないので、成功時と同じく古くする（予行は古くしない）。
  */
 export function useCrmImport(spaceId: string) {
   const queryClient = useQueryClient()
@@ -31,20 +32,32 @@ export function useCrmImport(spaceId: string) {
 
   const run = useCallback(
     async ({ sobject, rows, match, commit }: RunImportInput): Promise<ImportResult> => {
-      const { data, error } = await supabase.rpc('rpc_crm_import', {
-        p_space: spaceId,
-        p_sobject: sobject,
-        p_rows: rows,
-        p_match: match,
-        p_commit: commit,
-      })
-      if (error) throw new Error(describeImportFailure(error))
-      const result = parseImportResult(data)
-      if (result.committed) {
+      const invalidateList = () => {
         for (const queryKey of crmImportInvalidateKeys(spaceId, sobject)) {
           void queryClient.invalidateQueries({ queryKey })
         }
       }
+      let response
+      try {
+        response = await supabase.rpc('rpc_crm_import', {
+          p_space: spaceId,
+          p_sobject: sobject,
+          p_rows: rows,
+          p_match: match,
+          p_commit: commit,
+        })
+      } catch (err) {
+        // 確定の通信が途中で切れたら、保存されたか分からない。案内どおり一覧を開いたとき、保存済みの行が見えるようにする
+        if (commit) invalidateList()
+        throw err
+      }
+      const { data, error } = response
+      if (error) {
+        if (commit) invalidateList()
+        throw new Error(describeImportFailure(error))
+      }
+      const result = parseImportResult(data)
+      if (result.committed) invalidateList()
       return result
     },
     [queryClient, spaceId, supabase]

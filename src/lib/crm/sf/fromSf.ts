@@ -223,8 +223,6 @@ export function skipUuidColumns(headers: readonly string[], targets: readonly Ma
 export function autoMapHeader(sobject: SfObjectName, header: string): MappingTarget {
   const h = cleanHeader(header)
   if (h === '') return SKIP_TARGET
-  // 書き出しの sf_id の列。Id の項目に対応づける（SF の Id なら sf_id として戻る）
-  if (h.toLowerCase() === 'sfid__c') return fieldTarget('Id')
   const field = findFieldBySfName(sobject, h) ?? findFieldByLabel(sobject, h)
   if (field) return fieldTarget(field.sf)
   if (findReadOnlyByName(sobject, h)) return SKIP_TARGET
@@ -233,7 +231,10 @@ export function autoMapHeader(sobject: SfObjectName, header: string): MappingTar
 }
 
 export function autoMapHeaders(sobject: SfObjectName, headers: readonly string[]): MappingTarget[] {
-  return headers.map((h) => autoMapHeader(sobject, h))
+  // 書き出しの sf_id の列（SfId__c）は、同じ CSV に Id 列もある（TaskApp の書き出しの形）ときだけ Id の項目に対応づける
+  // （SF の Id なら sf_id として戻る）。Id 列が無い外部の CSV の SfId__c は、これまでどおりカスタム項目
+  const hasIdColumn = headers.some((h) => cleanHeader(h).toLowerCase() === 'id')
+  return headers.map((h) => (hasIdColumn && cleanHeader(h).toLowerCase() === 'sfid__c' ? fieldTarget('Id') : autoMapHeader(sobject, h)))
 }
 
 /**
