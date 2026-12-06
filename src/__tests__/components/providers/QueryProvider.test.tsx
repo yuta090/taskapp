@@ -291,6 +291,27 @@ describe('QueryProvider', () => {
       expect(keys.some((k) => k[0] === 'crm' && k[1] === 'search')).toBe(false)
     })
 
+    // 選択肢の設定画面の一覧(['crm','picklist-settings',…])は楽観更新の途中の並びを持つ。
+    // 永続すると次に開いたとき DB と違う並びから並べ替えを始め、誤って競合になるので載せない
+    it('選択肢の設定画面の一覧は IDB に載せない', async () => {
+      mockGetSession.mockResolvedValue({ data: { session: sessionFor('user-A') } })
+
+      renderProvider()
+      await flushMicrotasks()
+      expect(capturedClient).not.toBeNull()
+
+      act(() => {
+        capturedClient!.setQueryData(['crm', 'accounts', 'space-1'], [{ id: 'a1' }])
+        capturedClient!.setQueryData(['crm', 'picklist-settings', 'stage', 'space-1', 'v1'], [{ id: 's1' }])
+      })
+      await advance(1000)
+
+      const persisted = (idbSet.mock.calls as Array<[string, PersistedClient]>).at(-1)![1]
+      const keys = persisted.clientState.queries.map((q) => q.queryKey)
+      expect(keys).toContainEqual(['crm', 'accounts', 'space-1'])
+      expect(keys.some((k) => k[0] === 'crm' && k[1] === 'picklist-settings')).toBe(false)
+    })
+
     // 組織メンバー一覧(['orgMembers', orgId])は、メンバー一覧画面でメールを出すために
     // メールアドレスを持つ。currentUser と同じ理由で、ディスク(IDB)には残さない
     // （取り直しは安い。個人情報がブラウザに居残る場所を増やさない）。
