@@ -73,16 +73,41 @@ function mergeStageDerived(
  */
 const updateQueues = new Map<string, Promise<unknown>>()
 
+/**
+ * 待ち列に残っている更新の数。0 でないあいだは、再読み込み・タブを閉じる前にブラウザの確認を出す。
+ * 送る前の更新はメモリにしか無く、ページを離れると消える（画面には保存済みに見えていても DB に届かない）
+ */
+let pendingUpdates = 0
+
+function handleBeforeUnload(e: BeforeUnloadEvent) {
+  e.preventDefault()
+  e.returnValue = ''
+}
+
+function trackPending(delta: 1 | -1) {
+  if (typeof window === 'undefined') return
+  const before = pendingUpdates
+  pendingUpdates = Math.max(0, pendingUpdates + delta)
+  if (before === 0 && pendingUpdates > 0) window.addEventListener('beforeunload', handleBeforeUnload)
+  if (before > 0 && pendingUpdates === 0) window.removeEventListener('beforeunload', handleBeforeUnload)
+}
+
 /** テスト用: 前のテストで返事の来ない更新が列を塞がないよう空にする */
 export function resetOpportunityUpdateQueuesForTest(): void {
   updateQueues.clear()
+  if (pendingUpdates > 0 && typeof window !== 'undefined') window.removeEventListener('beforeunload', handleBeforeUnload)
+  pendingUpdates = 0
 }
 
 function enqueueUpdate<T>(id: string, send: () => PromiseLike<T>): Promise<T> {
   const prev = updateQueues.get(id) ?? Promise.resolve()
+  trackPending(1)
   // 前の更新が失敗しても、続く更新は送る
   const run = prev.then(send, send)
-  const tail = run.then(() => undefined, () => undefined)
+  const tail = run.then(
+    () => trackPending(-1),
+    () => trackPending(-1)
+  )
   updateQueues.set(id, tail)
   void tail.then(() => {
     if (updateQueues.get(id) === tail) updateQueues.delete(id)

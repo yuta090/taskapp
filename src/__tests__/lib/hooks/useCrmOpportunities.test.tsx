@@ -449,6 +449,34 @@ describe('useCrmOpportunities — 直す・消す（楽観的）', () => {
     expect(result.current.opportunities[0]).toMatchObject({ stage_name: '受注', probability: 75 })
   })
 
+  it('送り終えていない更新があるあいだは、再読み込み・タブを閉じる前に確認を出す', async () => {
+    const resolvers: Array<(v: Result) => void> = []
+    setup((call) => {
+      if (hasOp(call, 'update')) return new Promise((resolve) => { resolvers.push(resolve) })
+      return { data: [opp({ id: 'a' })], error: null }
+    })
+    const fire = () => {
+      const ev = new Event('beforeunload', { cancelable: true })
+      window.dispatchEvent(ev)
+      return ev.defaultPrevented
+    }
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+    expect(fire()).toBe(false)
+    let p1: Promise<void> | undefined
+    let p2: Promise<void> | undefined
+    act(() => { p1 = result.current.updateOpportunity('a', { stage_name: '受注' }) })
+    await waitFor(() => expect(resolvers).toHaveLength(1))
+    act(() => { p2 = result.current.updateOpportunity('a', { probability: 75 }) })
+    expect(fire()).toBe(true)
+    resolvers[0]({ data: opp({ id: 'a', stage_name: '受注', probability: 90 }), error: null })
+    await act(async () => { await p1 })
+    await waitFor(() => expect(resolvers).toHaveLength(2))
+    resolvers[1]({ data: opp({ id: 'a', stage_name: '受注', probability: 75 }), error: null })
+    await act(async () => { await p2 })
+    await waitFor(() => expect(fire()).toBe(false))
+  })
+
   it('前の更新が失敗しても、続く同じ商談の更新は送る', async () => {
     const resolvers: Array<(v: Result) => void> = []
     setup((call) => {
