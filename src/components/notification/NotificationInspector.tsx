@@ -38,7 +38,7 @@ import {
   statusChangeFailureMessage,
 } from '@/lib/tasks/completeFailure'
 import { patchTaskRowInProjectCache } from '@/lib/tasks/taskRowCache'
-import { crmTodoNotificationTitle } from '@/lib/notifications/crmTodo'
+import { crmTodoNotificationBody, crmTodoNotificationTitle } from '@/lib/notifications/crmTodo'
 import type { NotificationWithPayload } from '@/lib/hooks/useNotifications'
 import type { Task, TaskStatus } from '@/types/database'
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -826,7 +826,7 @@ export function NotificationInspector({
         {/* Message */}
         <div className="mb-4">
           <p className="text-sm text-gray-700 whitespace-pre-wrap">
-            {payload.message}
+            {crmTodoNotificationBody(notification.type, payload) ?? payload.message}
           </p>
         </div>
 

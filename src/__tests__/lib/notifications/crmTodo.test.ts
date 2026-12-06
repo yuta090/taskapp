@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { crmTodoNotificationTitle } from '@/lib/notifications/crmTodo'
+import { crmTodoNotificationTitle, crmTodoNotificationBody } from '@/lib/notifications/crmTodo'
 import { categorizeNotificationType, buildDigest, DEFAULT_NOTIFICATION_EMAIL_PREFS } from '@/lib/notifications/digest'
 import { getNotificationTypeLabel } from '@/lib/notifications/labels'
 
@@ -17,6 +17,23 @@ describe('crmTodoNotificationTitle', () => {
   })
   it('ほかの種類は null', () => {
     expect(crmTodoNotificationTitle('task_assigned', { subject: 'x' })).toBeNull()
+  })
+})
+
+describe('crmTodoNotificationBody', () => {
+  it('期日があれば「期日: YYYY/MM/DD」。件名は見出しに入っているので本文には出さない', () => {
+    expect(crmTodoNotificationBody('crm_todo_due', { subject: '見積を送る', message: '見積を送る', activity_date: '2026-12-08' })).toBe(
+      '期日: 2026/12/08',
+    )
+    expect(crmTodoNotificationBody('crm_todo_reminder', { message: '見積を送る', activity_date: '2026-12-08' })).toBe('期日: 2026/12/08')
+  })
+  it('期日が無い・日付の形でないときは空（payload.message は使わない）', () => {
+    expect(crmTodoNotificationBody('crm_todo_due', { message: '見積を送る' })).toBe('')
+    expect(crmTodoNotificationBody('crm_todo_due', { message: 'x', activity_date: 'あした' })).toBe('')
+    expect(crmTodoNotificationBody('crm_todo_due', null)).toBe('')
+  })
+  it('ほかの種類は null', () => {
+    expect(crmTodoNotificationBody('task_assigned', { message: 'x' })).toBeNull()
   })
 })
 

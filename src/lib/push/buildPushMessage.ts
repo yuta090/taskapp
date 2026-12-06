@@ -1,6 +1,6 @@
 import { buildTaskDeepLink } from '@/lib/taskLinks'
 import { isSafeInternalPath } from '@/lib/auth/safeRedirect'
-import { crmTodoNotificationTitle } from '@/lib/notifications/crmTodo'
+import { crmTodoNotificationBody, crmTodoNotificationTitle } from '@/lib/notifications/crmTodo'
 
 export interface PushNotificationRow {
   id: string
@@ -17,6 +17,8 @@ export interface PushNotificationRow {
     title?: string
     /** crm_todo_reminder / crm_todo_due が持つ ToDo の件名。 */
     subject?: string
+    /** crm_todo_reminder / crm_todo_due が持つ期日（YYYY-MM-DD）。 */
+    activity_date?: string
   }
 }
 
@@ -75,7 +77,7 @@ export function buildPushMessage(n: PushNotificationRow, role: PushRecipientRole
     : n.type === 'review_approved' && n.payload.title
       ? n.payload.title
       : crmTodoNotificationTitle(n.type, n.payload) ?? TITLE_BY_TYPE[n.type] ?? DEFAULT_TITLE
-  const body = n.payload.message ?? ''
+  const body = crmTodoNotificationBody(n.type, n.payload) ?? n.payload.message ?? ''
   const taskId = n.payload.task_id
 
   const safeLink =

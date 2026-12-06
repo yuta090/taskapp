@@ -26,7 +26,7 @@ import { useUnreadNotificationCount } from '@/lib/hooks/useUnreadNotificationCou
 import { INBOX_UNREAD_LIMIT } from '@/lib/notifications/inboxLimits'
 import { isActionableNotification } from '@/lib/notifications/classify'
 import { notificationOpenLink } from '@/lib/notifications/openLink'
-import { crmTodoNotificationTitle } from '@/lib/notifications/crmTodo'
+import { crmTodoNotificationBody, crmTodoNotificationTitle } from '@/lib/notifications/crmTodo'
 import { useInspector } from '@/components/layout'
 import { AnnouncementBell } from '@/components/announcement/AnnouncementBell'
 import { NotificationInspector } from '@/components/notification/NotificationInspector'
@@ -262,7 +262,7 @@ const NotificationItem = memo(function NotificationItem({ notification, isSelect
             {badge}
           </div>
           <p className={`text-sm mt-0.5 line-clamp-1 ${isUnread ? 'text-gray-600' : 'text-gray-400'}`}>
-            {payload.message}
+            {crmTodoNotificationBody(notification.type, payload) ?? payload.message}
           </p>
           <p className="text-xs mt-1 text-gray-400 truncate">
             {formatTimeAgo(notification.created_at)}

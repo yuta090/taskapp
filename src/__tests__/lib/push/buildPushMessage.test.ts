@@ -273,6 +273,26 @@ describe('buildPushMessage', () => {
       expect(msg.title).toBe('今日が期日の ToDo: 見積を送る')
     })
 
+    it('本文は payload.message（件名）を使わず、期日があれば「期日: YYYY/MM/DD」', () => {
+      const msg = buildPushMessage(
+        makeRow({
+          type: 'crm_todo_due',
+          payload: { subject: '見積を送る', message: '見積を送る', activity_date: '2026-12-08' },
+        }),
+        'internal'
+      )
+      expect(msg.title).toBe('今日が期日の ToDo: 見積を送る')
+      expect(msg.body).toBe('期日: 2026/12/08')
+    })
+
+    it('期日が無ければ本文は空（件名を二重に出さない）', () => {
+      const msg = buildPushMessage(
+        makeRow({ type: 'crm_todo_reminder', payload: { subject: '見積を送る', message: '見積を送る' } }),
+        'internal'
+      )
+      expect(msg.body).toBe('')
+    })
+
     it('payload.link を行き先にする', () => {
       const msg = buildPushMessage(
         makeRow({
