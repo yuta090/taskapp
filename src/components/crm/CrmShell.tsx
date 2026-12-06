@@ -5,6 +5,7 @@ import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import { Handshake } from '@phosphor-icons/react'
 import { Breadcrumb } from '@/components/shared'
+import { CrmSearchBox } from '@/components/crm/CrmSearchBox'
 import { AnnouncementBell } from '@/components/announcement/AnnouncementBell'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
@@ -94,11 +95,15 @@ export function CrmShell({ orgId, spaceId, children }: CrmShellProps) {
               </Link>
             )
           })}
+          {/* 検索欄（横断検索）は右端。取り込みの入口はその右 */}
+          <div className="ml-auto pb-1">
+            <CrmSearchBox orgId={orgId} spaceId={spaceId} />
+          </div>
           {canWrite && (
             <Link
               href={importActive ? importPath : importHref}
               aria-current={importActive ? 'page' : undefined}
-              className={`ml-auto px-3 py-2 text-xs font-medium rounded-t transition-colors ${
+              className={`px-3 py-2 text-xs font-medium rounded-t transition-colors ${
                 importActive
                   ? 'text-gray-900 bg-gray-50 border border-gray-200 border-b-transparent -mb-px'
                   : 'text-gray-500 hover:text-gray-700 hover:bg-gray-50'

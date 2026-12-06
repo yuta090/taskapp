@@ -74,6 +74,11 @@ export const crmQueryKeys = {
    */
   search: (kind: string, spaceId: string, query: string, scope = '') =>
     ['crm', 'search', kind, spaceId, SEARCH_KEY_VERSION, scope, query] as const,
+  /**
+   * 横断検索（rpc_crm_search。取引先・責任者・リード・商談を 1 回で探す）の結果。query は前後の空白を除いた検索語。
+   * 先頭の 'search' のあとが spaceId なので、上の search（kind が続く）とは重ならない
+   */
+  globalSearch: (spaceId: string, query: string) => ['crm', 'search', spaceId, query] as const,
 }
 
 /**
