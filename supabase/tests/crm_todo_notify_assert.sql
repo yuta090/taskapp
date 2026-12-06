@@ -133,6 +133,28 @@ insert into public.crm_activities (id, space_id, org_id, sobject, subject, owner
   ('f1000000-0000-0000-0000-00000000000e', :'S1', :'O1', 'Task', '24h ちょうど', :'wr', 'Open', true, '2026-12-07 09:00+09');
 select test.check('alarm_24h_edge_0', test.q($$select public.app_crm_notify_todos('2026-12-08 09:00+09')::text$$), '0');
 
+-- 4b) 受信者が通知を消しても、同じ通知を作り直さない（送った記録が残る）
+delete from public.notifications where dedupe_key = 'crm_todo_due:f1000000-0000-0000-0000-000000000001:2026-12-08';
+select test.check('deleted_not_recreated', test.q($$select public.app_crm_notify_todos('2026-12-08 09:10+09')::text$$), '0');
+-- アラームがオンでも時刻が無い ToDo は、期日の通知を出す
+insert into public.crm_activities (id, space_id, org_id, sobject, subject, owner_id, activity_date, status, is_reminder_set, reminder_at) values
+  ('f1000000-0000-0000-0000-00000000000f', :'S1', :'O1', 'Task', '時刻なしアラーム', :'wr', '2026-12-08', 'Open', true, null);
+select test.check('alarm_without_time_due', test.q($$select public.app_crm_notify_todos('2026-12-08 09:15+09')::text$$), '1');
+select test.check('alarm_without_time_row', (select count(*)::text from public.notifications
+  where dedupe_key = 'crm_todo_due:f1000000-0000-0000-0000-00000000000f:2026-12-08'), '1');
+-- 組織は member・CRM のチェックあり・space だけ vendor の人には、アラームも期日も出さない（space 側の除外を単独で確かめる）
+set session_replication_role = replica;
+insert into public.space_memberships (space_id, user_id, role) values (:'S1', 'c1000000-0000-0000-0000-00000000000f', 'vendor') on conflict do nothing;
+insert into public.crm_space_access (space_id, org_id, user_id, can_write) values (:'S1', :'O1', 'c1000000-0000-0000-0000-00000000000f', false) on conflict do nothing;
+set session_replication_role = origin;
+insert into public.crm_activities (id, space_id, org_id, sobject, subject, owner_id, activity_date, status, is_reminder_set, reminder_at) values
+  ('f1000000-0000-0000-0000-000000000010', :'S1', :'O1', 'Task', 'space vendor 期日',     'c1000000-0000-0000-0000-00000000000f', '2026-12-08', 'Open', false, null),
+  ('f1000000-0000-0000-0000-000000000011', :'S1', :'O1', 'Task', 'space vendor アラーム', 'c1000000-0000-0000-0000-00000000000f', null,         'Open', true,  '2026-12-08 09:00+09');
+select test.check('space_vendor_none', test.q($$select public.app_crm_notify_todos('2026-12-08 09:20+09')::text$$), '0');
+-- 2 日より古い送った記録は消える
+select public.app_crm_notify_todos('2026-12-11 09:00+09');
+select test.check('sent_pruned', (select count(*)::text from public.crm_todo_notify_sent where created_at < '2026-12-09 09:00+09'), '0');
+
 -- 5) 権限・cron・索引
 select test.check('fn_anon',          coalesce(has_function_privilege('anon',          to_regprocedure('public.app_crm_notify_todos(timestamptz)'), 'execute')::text, 'missing'), 'false');
 select test.check('fn_authenticated', coalesce(has_function_privilege('authenticated', to_regprocedure('public.app_crm_notify_todos(timestamptz)'), 'execute')::text, 'missing'), 'false');
@@ -143,6 +165,10 @@ select test.check('cron_job', (select schedule || ' | ' || command from cron.job
   '*/5 * * * * | select public.app_crm_notify_todos();');
 select test.check('cron_job_once', (select count(*)::text from cron.job where jobname = 'crm-todo-notify'), '1');
 select test.check('idx_reminder', (to_regclass('public.crm_activities_reminder_notify_idx') is not null)::text, 'true');
+select test.check('sent_rls', (select relrowsecurity::text from pg_class where oid = 'public.crm_todo_notify_sent'::regclass), 'true');
+select test.check('sent_auth_select', has_table_privilege('authenticated', 'public.crm_todo_notify_sent', 'select')::text, 'false');
+select test.check('sent_anon_select', has_table_privilege('anon', 'public.crm_todo_notify_sent', 'select')::text, 'false');
+select test.check('sent_mfa_policy', (select count(*)::text from pg_policies where schemaname = 'public' and tablename = 'crm_todo_notify_sent' and policyname = 'mfa_required_when_enrolled'), '1');
 select test.check('idx_due',      (to_regclass('public.crm_activities_due_notify_idx') is not null)::text, 'true');
 
 \echo CRM TODO NOTIFY CHECKS DONE

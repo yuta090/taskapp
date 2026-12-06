@@ -4,7 +4,8 @@
 --
 -- 中身:
 --   節 1: 探すための部分索引 2 本（アラーム・期日）
---   節 2: public.app_crm_notify_todos(p_now) … notifications に直接 INSERT（二重は unique で防ぐ）
+--   節 1b: 送った記録の表 crm_todo_notify_sent（受信者が通知を消しても、同じ通知を作り直さないため）
+--   節 2: public.app_crm_notify_todos(p_now) … 送った記録に入れた行だけ notifications に INSERT
 --   節 3: pg_cron に 5 分ごとで登録（ジョブ名 crm-todo-notify。HTTP・vault は使わない）
 --
 -- 担当者の権限は app_can_read_crm と同じ判定を、auth.uid() でなく owner_id で行う（節 2 の中に直書き）:
@@ -17,7 +18,9 @@
 -- 引数 p_now は確かめるための差し替え口（既定 now()）。実行権は service_role と postgres だけなので、
 --   ログイン中の利用者からは呼べない。cron は引数なしで呼ぶ。
 --
--- 既存への影響: 表・列・トリガー・ポリシーは変えない（新しい索引 2 本・関数 1 本・cron 1 件を足すだけ）。
+-- アラームが「オン」でも時刻（reminder_at）が無い ToDo は、アラーム無しとして期日の通知を出す（取り込みでこの形が入りうる）。
+--
+-- 既存への影響: 既存の表・列・トリガー・ポリシーは変えない（新しい表 1 つ・索引 2 本・関数 1 本・cron 1 件を足すだけ）。
 --   通知の行はトリガー notifications_push_dispatch（after insert・in_app）でプッシュが飛ぶ。
 --   on conflict do nothing で入らなかった行ではトリガーは動かない。
 --   type 'crm_todo_reminder'・'crm_todo_due' の配信区分は src/lib/notifications/delivery.ts 側で足す（本 migration の外）。
@@ -30,6 +33,7 @@
 --   drop function if exists public.app_crm_notify_todos(timestamptz);
 --   drop index if exists public.crm_activities_reminder_notify_idx;
 --   drop index if exists public.crm_activities_due_notify_idx;
+--   drop table if exists public.crm_todo_notify_sent;
 --   （作った通知も消すなら）delete from public.notifications where type in ('crm_todo_reminder', 'crm_todo_due');
 -- =============================================================================
 
@@ -45,10 +49,39 @@ create index if not exists crm_activities_reminder_notify_idx
   on public.crm_activities (reminder_at)
   where sobject = 'Task' and not is_closed and is_reminder_set;
 
--- 期日: アラームの無い未完了の ToDo を期日で
+-- 期日: 未完了の ToDo を期日で（アラームの有無は時刻の有無と合わせて関数の中で見る）
 create index if not exists crm_activities_due_notify_idx
   on public.crm_activities (activity_date)
-  where sobject = 'Task' and not is_closed and not is_reminder_set;
+  where sobject = 'Task' and not is_closed;
+
+
+-- =============================================================================
+-- 節 1b: 送った記録
+--   notifications の unique は行が残っている間しか効かない。受信者は自分宛ての通知を消せるので、
+--   消したあとの 5 分後に同じ通知がまた作られてしまう。送ったことをこの表に残し、ここに入った行だけ通知を作る。
+--   関数（security definer）だけが読み書きする。利用者からは見えない（ポリシー無し＋権限を外す）。
+--   2 日より古い行は関数が消す（アラームは 24 時間、期日は当日しか見ないので、それより古い記録は要らない）。
+-- =============================================================================
+
+create table if not exists public.crm_todo_notify_sent (
+  to_user_id uuid        not null,
+  dedupe_key text        not null,
+  created_at timestamptz not null default now(),
+  primary key (to_user_id, dedupe_key)
+);
+
+create index if not exists crm_todo_notify_sent_created_idx on public.crm_todo_notify_sent (created_at);
+
+alter table public.crm_todo_notify_sent enable row level security;
+revoke all on table public.crm_todo_notify_sent from public, anon, authenticated;
+
+-- 全 RLS 表に付ける二要素認証の RESTRICTIVE ポリシー（scripts/verify-migrations-from-scratch.sh が確かめる）
+drop policy if exists mfa_required_when_enrolled on public.crm_todo_notify_sent;
+create policy mfa_required_when_enrolled on public.crm_todo_notify_sent as restrictive for all to authenticated
+  using ((select public.mfa_satisfied())) with check ((select public.mfa_satisfied()));
+
+comment on table public.crm_todo_notify_sent is
+  'CRM の ToDo の通知を送った記録。受信者が通知を消しても作り直さないため。app_crm_notify_todos だけが読み書きする';
 
 
 -- =============================================================================
@@ -79,15 +112,8 @@ begin
        and a.reminder_at is not null
        and a.reminder_at <= p_now
        and a.reminder_at >  p_now - interval '24 hours'
-  ), ins as (
-    insert into public.notifications (org_id, space_id, to_user_id, channel, type, dedupe_key, payload)
-    select c.org_id, c.space_id, c.owner_id, 'in_app', 'crm_todo_reminder',
-           'crm_todo_reminder:' || c.id::text || ':' || extract(epoch from c.reminder_at)::bigint::text,
-           jsonb_build_object(
-             'link', '/' || c.org_id::text || '/project/' || c.space_id::text || '/crm/todos?todo=' || c.id::text,
-             'subject', c.subject,
-             'activity_date', to_char(c.activity_date, 'YYYY-MM-DD'),
-             'reminder_at', c.reminder_at)
+  ), ok as (
+    select c.*, 'crm_todo_reminder:' || c.id::text || ':' || extract(epoch from c.reminder_at)::bigint::text as k
       from cand c
      where exists (select 1 from public.crm_space_access x
                     where x.space_id = c.space_id and x.org_id = c.org_id and x.user_id = c.owner_id)
@@ -97,30 +123,38 @@ begin
        and coalesce((select sm.role from public.space_memberships sm
                       where sm.space_id = c.space_id and sm.user_id = c.owner_id), 'editor')
            not in ('client', 'vendor')
+  ), sent as (
+    insert into public.crm_todo_notify_sent (to_user_id, dedupe_key, created_at)
+    select owner_id, k, p_now from ok
+    on conflict (to_user_id, dedupe_key) do nothing
+    returning to_user_id, dedupe_key
+  ), ins as (
+    insert into public.notifications (org_id, space_id, to_user_id, channel, type, dedupe_key, payload)
+    select c.org_id, c.space_id, c.owner_id, 'in_app', 'crm_todo_reminder', c.k,
+           jsonb_build_object(
+             'link', '/' || c.org_id::text || '/project/' || c.space_id::text || '/crm/todos?todo=' || c.id::text,
+             'subject', c.subject,
+             'activity_date', to_char(c.activity_date, 'YYYY-MM-DD'),
+             'reminder_at', c.reminder_at)
+      from ok c
+      join sent t on t.to_user_id = c.owner_id and t.dedupe_key = c.k
     on conflict (to_user_id, channel, dedupe_key) do nothing
     returning 1
   )
   select count(*) into v_rem from ins;
 
-  -- 期日: JST の今日が期日で、JST の 9:00 を過ぎたもの（アラーム付きは除く。過ぎた期日はさかのぼらない）
+  -- 期日: JST の今日が期日で、JST の 9:00 を過ぎたもの（時刻つきのアラームは除く。過ぎた期日はさかのぼらない）
   if v_jst::time >= time '09:00' then
     with cand as (
       select a.id, a.org_id, a.space_id, a.owner_id, a.subject, a.activity_date, a.reminder_at
         from public.crm_activities a
        where a.sobject = 'Task'
          and not a.is_closed
-         and not a.is_reminder_set
+         and not (a.is_reminder_set and a.reminder_at is not null)
          and a.owner_id is not null
          and a.activity_date = v_today
-    ), ins as (
-      insert into public.notifications (org_id, space_id, to_user_id, channel, type, dedupe_key, payload)
-      select c.org_id, c.space_id, c.owner_id, 'in_app', 'crm_todo_due',
-             'crm_todo_due:' || c.id::text || ':' || to_char(c.activity_date, 'YYYY-MM-DD'),
-             jsonb_build_object(
-               'link', '/' || c.org_id::text || '/project/' || c.space_id::text || '/crm/todos?todo=' || c.id::text,
-               'subject', c.subject,
-               'activity_date', to_char(c.activity_date, 'YYYY-MM-DD'),
-               'reminder_at', c.reminder_at)
+    ), ok as (
+      select c.*, 'crm_todo_due:' || c.id::text || ':' || to_char(c.activity_date, 'YYYY-MM-DD') as k
         from cand c
        where exists (select 1 from public.crm_space_access x
                       where x.space_id = c.space_id and x.org_id = c.org_id and x.user_id = c.owner_id)
@@ -130,11 +164,29 @@ begin
          and coalesce((select sm.role from public.space_memberships sm
                         where sm.space_id = c.space_id and sm.user_id = c.owner_id), 'editor')
              not in ('client', 'vendor')
+    ), sent as (
+      insert into public.crm_todo_notify_sent (to_user_id, dedupe_key, created_at)
+      select owner_id, k, p_now from ok
+      on conflict (to_user_id, dedupe_key) do nothing
+      returning to_user_id, dedupe_key
+    ), ins as (
+      insert into public.notifications (org_id, space_id, to_user_id, channel, type, dedupe_key, payload)
+      select c.org_id, c.space_id, c.owner_id, 'in_app', 'crm_todo_due', c.k,
+             jsonb_build_object(
+               'link', '/' || c.org_id::text || '/project/' || c.space_id::text || '/crm/todos?todo=' || c.id::text,
+               'subject', c.subject,
+               'activity_date', to_char(c.activity_date, 'YYYY-MM-DD'),
+               'reminder_at', c.reminder_at)
+        from ok c
+        join sent t on t.to_user_id = c.owner_id and t.dedupe_key = c.k
       on conflict (to_user_id, channel, dedupe_key) do nothing
       returning 1
     )
     select count(*) into v_due from ins;
   end if;
+
+  -- 古い送った記録を消す（アラームは 24 時間、期日は当日しか見ないので 2 日で十分）
+  delete from public.crm_todo_notify_sent where created_at < p_now - interval '2 days';
 
   return v_rem + v_due;
 end;
