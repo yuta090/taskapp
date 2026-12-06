@@ -1613,7 +1613,7 @@ export interface Database {
           /** 取引開始済み（変換の関数がこの状況を入れる） */
           is_converted: boolean
         }
-        // クライアントは読むだけ（設定画面は PR13）。書けるのは service_role だけ
+        // クライアントは読むだけ。設定の変更は rpc_crm_*_create / update / delete / reorder から（設定画面）
         Insert: {
           id?: string
           space_id: string
@@ -1764,7 +1764,7 @@ export interface Database {
           default_probability: number
           forecast_category: string
         }
-        // クライアントは読むだけ（設定画面は PR13）。書けるのは service_role だけ
+        // クライアントは読むだけ。設定の変更は rpc_crm_*_create / update / delete / reorder から（設定画面）
         Insert: {
           id?: string
           space_id: string
@@ -1920,7 +1920,7 @@ export interface Database {
           /** 完了（ToDo の is_closed に写る） */
           is_closed: boolean
         }
-        // クライアントは読むだけ（設定画面は PR13）。書けるのは service_role だけ
+        // クライアントは読むだけ。設定の変更は rpc_crm_*_create / update / delete / reorder から（設定画面）
         Insert: {
           id?: string
           space_id: string
@@ -2149,6 +2149,119 @@ export interface Database {
           subtitle: string
           extra: string
         }>
+      }
+      rpc_crm_stage_create: {
+        Args: {
+          p_space: string
+          p_api_name: string
+          p_label?: string | null
+          p_default_probability?: number | null
+          p_is_closed?: boolean | null
+          p_is_won?: boolean | null
+          p_is_post_win?: boolean | null
+          p_forecast_category?: string | null
+          p_is_default?: boolean | null
+          p_is_active?: boolean | null
+        }
+        /** フェーズを足す（付けられる人・二要素認証済み）。並びは最後。名前の重複は 23505、不変条件に反する変更は 22023（message は picklist: で始まる） */
+        Returns: Tables['crm_opportunity_stages']['Row']
+      }
+      rpc_crm_stage_update: {
+        Args: {
+          p_id: string
+          p_api_name?: string | null
+          p_label?: string | null
+          p_is_active?: boolean | null
+          p_is_closed?: boolean | null
+          p_is_won?: boolean | null
+          p_is_post_win?: boolean | null
+          p_is_default?: boolean | null
+          p_default_probability?: number | null
+          p_forecast_category?: string | null
+        }
+        /** null は「変えない」。名前を変えると、使っている商談の stage_name も外部キーの cascade で追従する（確度・売上予測分類は上書きしない） */
+        Returns: Tables['crm_opportunity_stages']['Row']
+      }
+      rpc_crm_stage_delete: {
+        Args: {
+          p_id: string
+        }
+        /** 使われていないフェーズだけ消せる。使われていたら 22023（無効にするよう案内する） */
+        Returns: undefined
+      }
+      rpc_crm_stage_reorder: {
+        Args: {
+          p_space: string
+          p_ids: string[]
+        }
+        /** space のフェーズの id を全部、新しい順で渡す。1 回で並べ替える */
+        Returns: Tables['crm_opportunity_stages']['Row'][]
+      }
+      rpc_crm_lead_status_create: {
+        Args: {
+          p_space: string
+          p_api_name: string
+          p_label?: string | null
+          p_is_converted?: boolean | null
+          p_is_default?: boolean | null
+        }
+        Returns: Tables['crm_lead_statuses']['Row']
+      }
+      rpc_crm_lead_status_update: {
+        Args: {
+          p_id: string
+          p_api_name?: string | null
+          p_label?: string | null
+          p_is_default?: boolean | null
+          p_is_converted?: boolean | null
+        }
+        Returns: Tables['crm_lead_statuses']['Row']
+      }
+      rpc_crm_lead_status_delete: {
+        Args: {
+          p_id: string
+        }
+        Returns: undefined
+      }
+      rpc_crm_lead_status_reorder: {
+        Args: {
+          p_space: string
+          p_ids: string[]
+        }
+        Returns: Tables['crm_lead_statuses']['Row'][]
+      }
+      rpc_crm_task_status_create: {
+        Args: {
+          p_space: string
+          p_api_name: string
+          p_label?: string | null
+          p_is_closed?: boolean | null
+          p_is_default?: boolean | null
+        }
+        Returns: Tables['crm_task_statuses']['Row']
+      }
+      rpc_crm_task_status_update: {
+        Args: {
+          p_id: string
+          p_api_name?: string | null
+          p_label?: string | null
+          p_is_default?: boolean | null
+          p_is_closed?: boolean | null
+        }
+        Returns: Tables['crm_task_statuses']['Row']
+      }
+      rpc_crm_task_status_delete: {
+        Args: {
+          p_id: string
+        }
+        Returns: undefined
+      }
+      rpc_crm_task_status_reorder: {
+        Args: {
+          p_space: string
+          p_ids: string[]
+        }
+        Returns: Tables['crm_task_statuses']['Row'][]
       }
       rpc_crm_custom_field_def_create: {
         Args: {
