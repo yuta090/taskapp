@@ -37,6 +37,13 @@ export interface AuthContext {
   allowedActions: ActionType[]
   /** どの受け口で認証したか（CLI / MCP / stdio）。API キーの行データには無いので必ず呼び出し元が渡す */
   channel: Channel
+  /**
+   * 鍵の「営業データを扱う」の印と、鍵の出どころ（'manual' / 'oauth'）。OAuth の合鍵（rpc_validate_oauth_token）から
+   * 作ったときだけ入る。リモート MCP の口（/api/mcp と /api/mcp/crm）が、口と鍵の種類の組み合わせを断るために読む。
+   * 権限の本体ではない（CRM の道具は crm_authorize が DB で印を確かめ直す）
+   */
+  crmEnabled?: boolean
+  issuedVia?: string
 }
 
 export interface AuthorizeResult {
@@ -190,6 +197,8 @@ export function createAuthContext(
     allowed_space_ids: string[] | null
     allowed_actions: string[]
     space_id?: string | null
+    crm_enabled?: boolean
+    issued_via?: string
   },
   channel: Channel,
 ): AuthContext {
@@ -202,5 +211,7 @@ export function createAuthContext(
     allowedSpaceIds: keyData.allowed_space_ids,
     allowedActions: keyData.allowed_actions as ActionType[],
     channel,
+    ...(keyData.crm_enabled !== undefined ? { crmEnabled: keyData.crm_enabled } : {}),
+    ...(keyData.issued_via !== undefined ? { issuedVia: keyData.issued_via } : {}),
   }
 }

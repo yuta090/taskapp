@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { REMOTE_TOOLS, isRemoteTool, isRemoteToolAllowedFor } from '@/lib/mcp/remoteTools'
+import { REMOTE_TOOLS, isRemoteTool, isRemoteToolAllowedFor, CRM_REMOTE_TOOLS, isCrmRemoteTool } from '@/lib/mcp/remoteTools'
 
 /**
  * リモートMCP（ChatGPT 等の外部チャットからの接続）に出すツールの許可リスト。
@@ -106,5 +106,22 @@ describe('isRemoteToolAllowedFor — 接続ごとの権限で絞る', () => {
 
   it('権限が空なら何も出さない', () => {
     expect(isRemoteToolAllowedFor('task_list', [])).toBe(false)
+  })
+})
+
+describe('CRM_REMOTE_TOOLS — 営業データ用の口に出す道具', () => {
+  it('PR10 は読む 3 本だけ（crm_describe・crm_query・crm_list_spaces）', () => {
+    expect([...CRM_REMOTE_TOOLS].sort()).toEqual(['crm_describe', 'crm_list_spaces', 'crm_query'])
+  })
+
+  it('タスク用の許可リストとは混ぜない（営業データの道具はタスク用に出ず、逆も出ない）', () => {
+    for (const name of CRM_REMOTE_TOOLS) expect(isRemoteTool(name)).toBe(false)
+    for (const name of REMOTE_TOOLS) expect(isCrmRemoteTool(name)).toBe(false)
+  })
+
+  it('isCrmRemoteTool は許可リストのものだけ true を返す', () => {
+    expect(isCrmRemoteTool('crm_query')).toBe(true)
+    expect(isCrmRemoteTool('task_list')).toBe(false)
+    expect(isCrmRemoteTool('crm_delete')).toBe(false)
   })
 })

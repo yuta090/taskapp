@@ -660,7 +660,7 @@ select test.check('fp_authenticated_crm_functions', (
   select coalesce(string_agg(p.proname, ',' order by p.proname), '') from pg_proc p
    where p.pronamespace = 'public'::regnamespace and p.proname like '%crm%'
      and p.proname not like 'app\_can\_%'
-     and has_function_privilege('authenticated', p.oid, 'execute')), 'rpc_api_key_set_crm_enabled,rpc_crm_enable_space,rpc_crm_import,rpc_crm_lead_convert,rpc_crm_search');
+     and has_function_privilege('authenticated', p.oid, 'execute')), 'app_list_readable_crm_spaces,rpc_api_key_set_crm_enabled,rpc_crm_enable_space,rpc_crm_import,rpc_crm_lead_convert,rpc_crm_search');
 select test.check('fp_trigger_fn_invoker', (select format('definer=%s lang=%s config=%s', p.prosecdef, l.lanname, array_to_string(p.proconfig, ';'))
   from pg_proc p join pg_language l on l.oid = p.prolang
   where p.oid = to_regprocedure('public.crm_opportunities_sync_stage()')), 'definer=f lang=plpgsql config=search_path=pg_catalog, public');

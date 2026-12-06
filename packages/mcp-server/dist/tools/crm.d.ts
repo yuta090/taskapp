@@ -86,6 +86,18 @@ export interface CrmQueryResult {
     records: SfRecord[];
 }
 export declare function crmQuery(input: z.infer<typeof crmQuerySchema>): Promise<CrmQueryResult>;
+export declare const crmListSpacesSchema: z.ZodObject<{}, "strip", z.ZodTypeAny, {}, {}>;
+/**
+ * この鍵で営業データを読める space の id と名前。外の AI が spaceId を知る入口。
+ * 候補は鍵の範囲（space の鍵ならその space・allowedSpaceIds があればその一覧・無ければ持ち主の CRM のチェック）。
+ * 候補ごとに crm_authorize(read) を通し、通ったものだけを返す。鍵の範囲の外は DB に聞かない。
+ */
+export declare function crmListSpaces(_input: z.infer<typeof crmListSpacesSchema>): Promise<{
+    spaces: {
+        id: string;
+        name: string;
+    }[];
+}>;
 export declare const crmTools: ({
     name: string;
     description: string;
@@ -149,5 +161,10 @@ export declare const crmTools: ({
         cursor?: string | undefined;
     }>;
     handler: typeof crmQuery;
+} | {
+    name: string;
+    description: string;
+    inputSchema: z.ZodObject<{}, "strip", z.ZodTypeAny, {}, {}>;
+    handler: typeof crmListSpaces;
 })[];
 //# sourceMappingURL=crm.d.ts.map

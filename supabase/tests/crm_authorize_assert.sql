@@ -170,7 +170,8 @@ select test.check('setup_k_space2',   test.mkkey(:'K_SPACE2',  :'wr',  'space', 
 select test.check('setup_k_allowed2', test.mkkey(:'K_ALLOWED2', :'wr', 'user', null, '{read,write}', false, '{b1000000-0000-0000-0000-000000000002}'), 'rows:1');
 select test.check('setup_k_oauth',    test.mkkey(:'K_OAUTH',   :'wr',  'user', null, '{read,write}', false), 'rows:1');
 select test.check('setup_k_oauth_on', test.mkkey(:'K_OAUTH_ON', :'wr', 'user', null, '{read,write}', true), 'rows:1');
-select test.check('setup_oauth_mark', test.pg(format('update public.api_keys set issued_via = ''oauth'' where id in (%L::uuid, %L::uuid)', :'K_OAUTH', :'K_OAUTH_ON')), 'rows:2');
+-- PR10b: OAuth の鍵が印を持つときは space の範囲が必須（検査 api_keys_oauth_crm_spaces）。同じ 1 文で S1 に絞る
+select test.check('setup_oauth_mark', test.pg(format('update public.api_keys set issued_via = ''oauth'', allowed_space_ids = case when id = %L::uuid then array[%L::uuid] else allowed_space_ids end where id in (%L::uuid, %L::uuid)', :'K_OAUTH_ON', :'S1', :'K_OAUTH', :'K_OAUTH_ON')), 'rows:2');
 
 -- -----------------------------------------------------------------------------
 -- 2) crm_authorize が通るとき
@@ -268,12 +269,16 @@ select test.check('toggle_space_key_unchecked_flag', test.flag(:'K_SPACE'), 'fal
 -- allowed_space_ids の中にチェックのある space が無い鍵は付けられない
 select test.check('toggle_allowed_ids_denied', test.toggle(:'wr', :'K_ALLOWED2', 'true'), 'error:42501');
 
--- OAuth で作られた鍵には付けられない（印は動かない）。外すのは許す。crm_authorize は OAuth の鍵も通す（PR10b 用）
+-- OAuth で作られた鍵は、付けるのも外すのも断る（印は作ったときから変わらない。外したいときは接続を取り消す）。
+-- 外せると、OAuth の営業データ用の鍵がタスクの口（/api/mcp）に通ってしまう。crm_authorize は OAuth の鍵も通す（PR10b 用）
 select test.check('toggle_oauth_on_denied', test.toggle(:'wr', :'K_OAUTH', 'true'), 'error:42501');
 select test.check('toggle_oauth_on_flag',   test.flag(:'K_OAUTH'), 'false');
-select test.check('toggle_oauth_off_ok',    test.toggle(:'wr', :'K_OAUTH_ON', 'false'), '');
-select test.check('toggle_oauth_off_flag',  test.flag(:'K_OAUTH_ON'), 'false');
-select test.pg(format('update public.api_keys set crm_enabled = true where id = %L::uuid', :'K_OAUTH_ON'));
+select test.check('toggle_oauth_off_denied', test.toggle(:'wr', :'K_OAUTH_ON', 'false'), 'error:42501');
+select test.check('toggle_oauth_off_flag',  test.flag(:'K_OAUTH_ON'), 'true');
+-- 手で発行した鍵は、今までどおり外せる
+select test.check('toggle_manual_off_ok',   test.toggle(:'wr', :'K_WR', 'false'), '');
+select test.check('toggle_manual_off_flag', test.flag(:'K_WR'), 'false');
+select test.pg(format('update public.api_keys set crm_enabled = true where id = %L::uuid', :'K_WR'));
 select test.check('authorize_oauth_key_ok', test.auth(:'K_OAUTH_ON', :'wr', :'S1', 'read'), 'ok');
 
 -- 二要素認証を登録済みの人は aal1 だと断られ、aal2 なら通る

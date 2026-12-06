@@ -160,6 +160,12 @@ export async function POST(request: NextRequest) {
     return unauthorized(request, message)
   }
 
+  // 営業データ用に同意した OAuth の接続は、この口（タスク用）には通さない。OAuth の接続 1 本は口 1 つだけ。
+  // 画面で発行した鍵（issuedVia が oauth でない）は、印があっても今までどおり両用
+  if (ctx.issuedVia === 'oauth' && ctx.crmEnabled === true) {
+    return unauthorized(request, 'この接続は営業データ用です。タスクを扱うには、別の接続（/api/mcp）を作ってください')
+  }
+
   const server = await buildServer(ctx)
   const transport = new WebStandardStreamableHTTPServerTransport({
     // セッションを持たない。Vercel では呼び出しごとに別インスタンスになりうる

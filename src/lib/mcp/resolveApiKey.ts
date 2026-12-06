@@ -26,6 +26,12 @@ export interface ResolvedKey {
   allowedActions: string[]
   /** change_log トリガー向け送信元区分。この受け口を通った認証は常に 'mcp' */
   channel: Channel
+  /**
+   * 「営業データを扱う」の印と鍵の出どころ。OAuth の合鍵から解決したときだけ入る
+   * （画面で発行した鍵・列を足す前の DB では undefined）。口と鍵の種類の組み合わせを断るために読む
+   */
+  crmEnabled?: boolean
+  issuedVia?: string
 }
 
 export async function resolveApiKey(bearer: string): Promise<ResolvedKey> {

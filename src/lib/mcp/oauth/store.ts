@@ -1,4 +1,5 @@
 import { createAdminClient } from '@/lib/supabase/admin'
+import type { ResourceKind } from './consent'
 import {
   ACCESS_TOKEN_TTL_SECONDS,
   AUTHORIZATION_CODE_TTL_SECONDS,
@@ -31,6 +32,9 @@ export interface PendingConsent {
   redirectUri: string
   codeChallenge: string
   allowedActions: string[]
+  /** 同意した口。営業データ（crm）のときは allowedSpaceIds が 1 件以上 */
+  resourceKind: ResourceKind
+  allowedSpaceIds: string[] | null
 }
 
 export interface IssuedTokens {
@@ -102,6 +106,8 @@ export async function createAuthorizationCode(consent: PendingConsent): Promise<
     redirect_uri: consent.redirectUri,
     code_challenge: consent.codeChallenge,
     allowed_actions: consent.allowedActions,
+    resource_kind: consent.resourceKind,
+    allowed_space_ids: consent.resourceKind === 'crm' ? consent.allowedSpaceIds : null,
     expires_at: expiresAt(AUTHORIZATION_CODE_TTL_SECONDS),
   })
 
@@ -117,6 +123,8 @@ export interface ConsumedCode {
   redirectUri: string
   codeChallenge: string
   allowedActions: string[]
+  resourceKind: ResourceKind
+  allowedSpaceIds: string[] | null
 }
 
 /**
@@ -131,7 +139,7 @@ export async function consumeAuthorizationCode(code: string): Promise<ConsumedCo
 
   const { data: row } = await admin
     .from('oauth_authorization_codes')
-    .select('id, client_id, user_id, org_id, redirect_uri, code_challenge, allowed_actions, used_at, expires_at')
+    .select('id, client_id, user_id, org_id, redirect_uri, code_challenge, allowed_actions, resource_kind, allowed_space_ids, used_at, expires_at')
     .eq('code_hash', codeHash)
     .maybeSingle()
 
@@ -169,6 +177,8 @@ export async function consumeAuthorizationCode(code: string): Promise<ConsumedCo
     redirectUri: row.redirect_uri,
     codeChallenge: row.code_challenge,
     allowedActions: row.allowed_actions,
+    resourceKind: row.resource_kind === 'crm' ? 'crm' : 'tasks',
+    allowedSpaceIds: row.allowed_space_ids ?? null,
   }
 }
 
@@ -260,23 +270,35 @@ export async function createOAuthApiKey(params: {
   userId: string
   orgId: string
   allowedActions: string[]
+  /** 省くと tasks（今までの接続） */
+  resourceKind?: ResourceKind
+  /** crm のとき、同意で選んだ space（1 件以上必須） */
+  allowedSpaceIds?: string[] | null
 }): Promise<string> {
   const admin = createAdminClient({ channel: 'mcp', actorUserId: params.userId })
   const unusableSecret = newSecret()
+  const isCrm = params.resourceKind === 'crm'
+
+  // 営業データの鍵は、space の範囲なしでは作らない（範囲なし＝本人がチェックを持つ全 space になってしまう）。DB の検査と二重
+  if (isCrm && (!params.allowedSpaceIds || params.allowedSpaceIds.length === 0)) {
+    throw new Error('営業データの接続には space の指定が必要です')
+  }
 
   const { data, error } = await admin
     .from('api_keys')
     .insert({
       org_id: params.orgId,
       space_id: null,
-      name: `${params.clientName}（外部チャット接続）`,
+      name: `${params.clientName}（${isCrm ? '営業データ接続' : '外部チャット接続'}）`,
       key_hash: hashSecret(unusableSecret),
       key_prefix: 'oauth',
       created_by: params.userId,
       user_id: params.userId,
       scope: 'user',
-      allowed_space_ids: null,
+      allowed_space_ids: isCrm ? params.allowedSpaceIds : null,
       allowed_actions: params.allowedActions,
+      // 営業データの印。付けるのはこの口（同意画面を通った接続）だけ。画面の rpc_api_key_set_crm_enabled は OAuth の鍵には付けさせない
+      crm_enabled: isCrm,
       issued_via: 'oauth',
       oauth_client_id: params.clientId,
       is_active: true,

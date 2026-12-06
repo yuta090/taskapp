@@ -2,7 +2,16 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { matchesRegisteredRedirectUri } from '@/lib/mcp/oauth/validation'
 import { createAuthorizationCode, getClient } from '@/lib/mcp/oauth/store'
-import { actionsForLevel, canConnectOrg, isConsentLevel } from '@/lib/mcp/oauth/consent'
+import {
+  actionsForLevel,
+  canConnectOrg,
+  isConsentLevel,
+  isUuid,
+  MAX_CRM_CONSENT_SPACES,
+  requestOrigin,
+  resolveResourceKind,
+  verifyCrmSpaces,
+} from '@/lib/mcp/oauth/consent'
 import { isMcpConnectionLimitReached, orgMcpConnectionCapacity } from '@/lib/billing/mcpConnectionCapacity'
 
 /**
@@ -12,6 +21,8 @@ import { isMcpConnectionLimitReached, orgMcpConnectionCapacity } from '@/lib/bil
  *   - ログイン済み本人であること（cookie の session を見る）
  *   - その組織の社内メンバーであること（相手先・協力会社は不可）
  *   - 戻り先が登録どおり完全一致であること
+ *   - 接続の口（タスク / 営業データ）は hidden を信じず、resource・scope から同じ関数で出し直すこと
+ *   - 営業データなら、選ばれた space を 1 件ずつ本人の権限・組織の一致で確かめ直し、1 件でも外れたら全体を断ること
  *   - 断るときは、戻り先へ飛ばさずこちらで止める（なりすましの戻り先へ何も渡さない）
  */
 export const runtime = 'nodejs'
@@ -27,6 +38,9 @@ export async function POST(request: NextRequest) {
   const orgId = String(form.get('org_id') || '')
   const level = String(form.get('level') || 'read')
   const decision = String(form.get('decision') || '')
+  const resource = String(form.get('resource') || '')
+  const scope = String(form.get('scope') || '')
+  const spaceIds = [...new Set(form.getAll('space_ids').map((v) => String(v).trim()).filter(Boolean))]
 
   const client = await getClient(clientId)
   if (!client) {
@@ -61,11 +75,41 @@ export async function POST(request: NextRequest) {
   if (!codeChallenge) {
     return NextResponse.json({ error: 'PKCE の指定がありません' }, { status: 400 })
   }
+
+  // 接続の口は、いま来ているリクエストのオリジンで出し直す（画面が出した種別は信じない）
+  const resolved = resolveResourceKind({
+    resource,
+    scope,
+    origin: requestOrigin(request.headers, request.nextUrl.origin),
+  })
+  if (!resolved.ok) {
+    return NextResponse.json({ error: '接続先（resource）の指定が正しくありません' }, { status: 400 })
+  }
+  const resourceKind = resolved.kind
   if (!(await canConnectOrg(supabase, user.id, orgId))) {
     return NextResponse.json(
       { error: 'この組織では外部チャットにつなげません（社内メンバーのみ）' },
       { status: 403 },
     )
+  }
+
+  // 営業データ: PR10 は見るだけ固定。space は 1 件以上で、1 件ずつ本人の今の権限と組織の一致を確かめる
+  if (resourceKind === 'crm') {
+    if (level !== 'read') {
+      return NextResponse.json({ error: '営業データの接続は、見るだけで許可します' }, { status: 400 })
+    }
+    if (spaceIds.length === 0) {
+      return NextResponse.json({ error: '営業データを見せるプロジェクトを 1 つ以上選んでください' }, { status: 400 })
+    }
+    if (spaceIds.length > MAX_CRM_CONSENT_SPACES || !spaceIds.every(isUuid)) {
+      return NextResponse.json({ error: '選んだプロジェクトの指定が正しくありません' }, { status: 400 })
+    }
+    if (!(await verifyCrmSpaces(supabase, orgId, spaceIds, 'read'))) {
+      return NextResponse.json(
+        { error: '選んだプロジェクトの営業データを見る権限がありません（1 つでも外れると接続できません）' },
+        { status: 403 },
+      )
+    }
   }
 
   // プランの枠はここ1箇所でだけ見る（新しい接続の拒否のみ）。以降のツール呼び出しや
@@ -89,6 +133,8 @@ export async function POST(request: NextRequest) {
       redirectUri,
       codeChallenge,
       allowedActions: actionsForLevel(level),
+      resourceKind,
+      allowedSpaceIds: resourceKind === 'crm' ? spaceIds : null,
     })
     target.searchParams.set('code', code)
     return NextResponse.redirect(target, 303)

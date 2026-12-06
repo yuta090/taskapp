@@ -63,6 +63,13 @@ echo "   applied $n migrations"
 if [ "$RED" != "1" ]; then
   echo "== target migration again (idempotent, one transaction): $(basename "$TARGET") =="
   apply_tx "$TARGET"
+  # あとの migration が同じ関数を置き換えているもの（rpc_api_key_set_crm_enabled など）は、上の流し直しで古い定義に戻るので、
+  # あとから足された migration（*_crm_mcp_oauth.sql）も続けて流し直す
+  for later in "$MIG"/*_crm_mcp_oauth.sql; do
+    [ -e "$later" ] || continue
+    echo "== later migration again (idempotent, one transaction): $(basename "$later") =="
+    apply_tx "$later"
+  done
 fi
 
 echo "== seed =="

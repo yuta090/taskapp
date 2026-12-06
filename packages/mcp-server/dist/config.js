@@ -120,6 +120,9 @@ export async function resolveAuthContextFromOAuthToken(tokenHash, channel = 'mcp
         allowed_space_ids: row.allowed_space_ids || null,
         allowed_actions: row.allowed_actions || ['read'],
         space_id: row.space_id || null,
+        // 印と出どころ。古い DB（列を足す前）では undefined のまま＝印なし扱い
+        crm_enabled: typeof row.crm_enabled === 'boolean' ? row.crm_enabled : undefined,
+        issued_via: typeof row.issued_via === 'string' ? row.issued_via : undefined,
     }, channel);
 }
 /**
