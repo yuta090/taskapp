@@ -178,28 +178,25 @@ export function useCrmCustomFieldDefs({ spaceId, enabled = true }: UseCrmCustomF
       if (!me) return
       const siblings = sortCustomFieldDefs(all.filter((r) => r.sobject === me.sobject))
       const index = siblings.findIndex((r) => r.id === id)
-      const other = siblings[direction === 'up' ? index - 1 : index + 1]
-      if (!other) return
+      const target = direction === 'up' ? index - 1 : index + 1
+      if (!siblings[target]) return
 
-      // 並びの値を入れ替える（同じ値のときは、動かす側が確実に越えるよう 1 つずらす）
-      const meOrder = me.sort_order === other.sort_order ? other.sort_order + (direction === 'up' ? -1 : 1) : other.sort_order
-      const otherOrder = me.sort_order
-      patchList((rows) =>
-        rows.map((r) => (r.id === me.id ? { ...r, sort_order: meOrder } : r.id === other.id ? { ...r, sort_order: otherOrder } : r))
-      )
+      // 同じ種類の id を新しい順に並べて、1 回の RPC で並べ替える（DB は 1 から振り直す。途中で止まって半端な並びにならない）
+      const ids = siblings.map((r) => r.id)
+      ;[ids[index], ids[target]] = [ids[target], ids[index]]
+      const before = new Map(siblings.map((r) => [r.id, r.sort_order]))
+      const orderOf = new Map(ids.map((rid, i) => [rid, i + 1]))
+      patchList((rows) => rows.map((r) => (orderOf.has(r.id) ? { ...r, sort_order: orderOf.get(r.id) as number } : r)))
 
-      const results = await Promise.all([
-        supabase.rpc('rpc_crm_custom_field_def_update', { p_id: me.id, p_label: null, p_picklist_values: null, p_sort_order: meOrder }),
-        supabase.rpc('rpc_crm_custom_field_def_update', { p_id: other.id, p_label: null, p_picklist_values: null, p_sort_order: otherOrder }),
-      ])
-      const failed = results.find((r) => r.error)
-      if (failed?.error) {
-        // 片方だけ通っていることもあるので、元の値に戻したうえで取り直して合わせる
-        patchList((rows) =>
-          rows.map((r) => (r.id === me.id ? { ...r, sort_order: me.sort_order } : r.id === other.id ? { ...r, sort_order: other.sort_order } : r))
-        )
+      const { error: rpcError } = await supabase.rpc('rpc_crm_custom_field_def_reorder', {
+        p_space: spaceId,
+        p_sobject: me.sobject,
+        p_ids: ids,
+      })
+      if (rpcError) {
+        patchList((rows) => rows.map((r) => (before.has(r.id) ? { ...r, sort_order: before.get(r.id) as number } : r)))
         void queryClient.invalidateQueries({ queryKey })
-        throw failed.error
+        throw rpcError
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps

@@ -325,6 +325,21 @@ describe('crm_query: カスタム項目', () => {
     expect(callsOf('select').some((a) => String(a[0]).split(',').includes('custom_fields'))).toBe(true)
   })
 
+  it('綴りだけ違うキーが保存されていても、定義の名前で返す。定義の名前のキーがあればそちらの値を使う', async () => {
+    resultByTable.crm_custom_field_defs = defs
+    resultByTable.crm_accounts = {
+      data: [
+        accountRow({ id: 'a', custom_fields: { rank__c: 'lower' } }),
+        accountRow({ id: 'b', custom_fields: { rank__c: 'lower', Rank__c: 'exact' } }),
+        accountRow({ id: 'c', custom_fields: { Rank__c: 'exact', RANK__C: 'upper' } }),
+      ],
+      error: null,
+    }
+    const r = await crmQuery({ spaceId: SPACE, object: 'Account', fields: ['Rank__c'] })
+    expect(r.records.map((x) => x.Rank__c)).toEqual(['lower', 'exact', 'exact'])
+    for (const rec of r.records) expect(Object.keys(rec).sort()).toEqual(['Id', 'Rank__c', 'attributes'])
+  })
+
   it('定義の無い __c を fields に書くと 400（標準の項目と同じ扱い）', async () => {
     resultByTable.crm_custom_field_defs = { data: [], error: null }
     await expect(crmQuery({ spaceId: SPACE, object: 'Account', fields: ['Unknown__c'] })).rejects.toMatchObject({ status: 400 })

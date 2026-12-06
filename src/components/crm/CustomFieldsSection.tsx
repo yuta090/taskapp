@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import { INPUT_CLASS, LABEL_CLASS } from '@/components/crm/InspectorField'
 import {
@@ -47,6 +47,14 @@ function CustomFieldRow({
   const inputText = customFieldInputText(def, value)
   const [draft, setDraft] = useState(inputText)
   const [error, setError] = useState<string | null>(null)
+  // 続けて保存したとき、古い保存の結果が新しい入力・エラー表示を上書きしないよう、保存に通し番号を振る（最新のものだけ結果を反映する）
+  const seqRef = useRef(0)
+  const lastOkSeqRef = useRef(0)
+  // 最後に保存できた（または手元に届いた）値。失敗したときの戻し先
+  const lastOkRef = useRef(inputText)
+  useEffect(() => {
+    lastOkRef.current = inputText
+  }, [inputText])
 
   // 別の人の更新や保存の結果で値が変わったら、入力欄もそれに追いつく（描画中に直す定石。effect は使わない）
   const [seenText, setSeenText] = useState(inputText)
@@ -79,12 +87,22 @@ function CustomFieldRow({
       return
     }
     setError(null)
-    if (typeof raw === 'string') setDraft(raw.trim())
+    const committedText = typeof raw === 'string' ? raw.trim() : null
+    if (committedText !== null) setDraft(committedText)
+    const seq = ++seqRef.current
     const message = await onSave(def.api_name, parsed.value)
-    if (message) {
-      setDraft(inputText)
-      setError(message)
+    if (!message) {
+      if (seq > lastOkSeqRef.current) {
+        lastOkSeqRef.current = seq
+        if (committedText !== null) lastOkRef.current = committedText
+      }
+      return
     }
+    // 古い保存の失敗は、あとから入力した値にも画面のエラーにも触らない
+    if (seq !== seqRef.current) return
+    // 入力欄は、保存した文字のままのときだけ最後に保存できた値へ戻す（続けて打っている途中の文字は消さない）
+    setDraft((cur) => (committedText === null || cur === committedText ? lastOkRef.current : cur))
+    setError(message)
   }
 
   const ariaLabel = def.label

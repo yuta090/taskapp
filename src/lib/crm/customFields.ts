@@ -314,7 +314,8 @@ export function splitCustomFieldValues<T extends CustomFieldDefShape>(
   for (const key of Object.keys(record)) byLower.set(key.toLowerCase(), key)
 
   const defined = sortCustomFieldDefs(defs).map((def) => {
-    const key = byLower.get(def.api_name.toLowerCase())
+    // 綴りだけ違うキーが複数あるときは、定義の名前のキーを先に読む
+    const key = Object.prototype.hasOwnProperty.call(record, def.api_name) ? def.api_name : byLower.get(def.api_name.toLowerCase())
     return { def, value: key === undefined ? undefined : record[key] }
   })
 

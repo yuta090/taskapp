@@ -188,11 +188,15 @@ function DefRow({
 
 /**
  * プロジェクト設定の「営業」の中の「項目の設定」。取引先・責任者・商談・リード・ToDo ごとに、
- * 会社ごとの項目（カスタム項目）を足す・直す・並べ替える・消す。付けられる人だけが見る（呼び出し側で絞る）。
+ * 会社ごとの項目（カスタム項目）を足す・直す・並べ替える・消す。付けられる人だけが見る（呼び出し側で絞る）。CRM を見られない人には「CRM の閲覧権限が必要です」だけを出す。
  * 直すのはその場で保存（保存ボタンは無い）。消しても各行に入っている値は残る（Inspector の「定義の無い項目」に出る）。
  */
-export function CustomFieldDefsSettings({ spaceId }: { spaceId: string }) {
-  const { defsOf, isPending, isLoadingError, createDef, updateDef, deleteDef, moveDef } = useCrmCustomFieldDefs({ spaceId })
+export function CustomFieldDefsSettings({ spaceId, canRead }: { spaceId: string; canRead: boolean }) {
+  // CRM を見られない人には、定義の一覧が RLS で空になる。取りに行かず、断りだけを出す
+  const { defsOf, isPending, isLoadingError, createDef, updateDef, deleteDef, moveDef } = useCrmCustomFieldDefs({
+    spaceId,
+    enabled: canRead,
+  })
   const [sobject, setSobject] = useState<CustomFieldSobject>('Account')
 
   const [label, setLabel] = useState('')
@@ -239,6 +243,15 @@ export function CustomFieldDefsSettings({ spaceId }: { spaceId: string }) {
     } finally {
       setAdding(false)
     }
+  }
+
+  if (!canRead) {
+    return (
+      <div data-testid="crm-custom-field-defs-settings" className="mt-8">
+        <h3 className="text-[13px] font-medium text-gray-900">項目の設定</h3>
+        <p className="mt-0.5 text-xs text-gray-500">CRM の閲覧権限が必要です</p>
+      </div>
+    )
   }
 
   return (

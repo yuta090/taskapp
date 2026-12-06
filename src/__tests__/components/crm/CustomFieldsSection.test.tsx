@@ -1,6 +1,6 @@
 import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react'
 import { CustomFieldsSection, type CustomFieldsSectionData } from '@/components/crm/CustomFieldsSection'
 import type { CustomFieldDefShape } from '@/lib/crm/customFields'
 
@@ -143,6 +143,85 @@ describe('保存に失敗したとき', () => {
     fireEvent.change(input, { target: { value: 'B' } })
     fireEvent.blur(input)
     expect(await screen.findByText('Rank__c: 255 文字までです')).toBeInTheDocument()
+    expect(input.value).toBe('A')
+  })
+})
+
+describe('続けて保存したとき（古い保存の結果は新しい入力を上書きしない）', () => {
+  const deferred = () => {
+    let resolve!: (v: string | null) => void
+    const promise = new Promise<string | null>((r) => {
+      resolve = r
+    })
+    return { promise, resolve }
+  }
+  const values = (v: string) => ({ Rank__c: v })
+  const rowProps = (v: string) => ({
+    defs: [def({})],
+    values: values(v),
+    canManage: false,
+    settingsHref: '/o1/project/s1/settings',
+    canEdit: true,
+    onSave,
+  })
+
+  it('A→B→C と続けて、C が成功したあとに B が失敗しても、C のまま・エラーも出さない', async () => {
+    const b = deferred()
+    const c = deferred()
+    onSave.mockReturnValueOnce(b.promise).mockReturnValueOnce(c.promise)
+    const { rerender } = render(<CustomFieldsSection {...rowProps('A')} />)
+    const input = screen.getByLabelText('ランク') as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'B' } })
+    fireEvent.blur(input)
+    fireEvent.change(input, { target: { value: 'C' } })
+    fireEvent.blur(input)
+    expect(onSave).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      c.resolve(null)
+    })
+    rerender(<CustomFieldsSection {...rowProps('C')} />)
+    await waitFor(() => expect(input.value).toBe('C'))
+    await act(async () => {
+      b.resolve('Rank__c: 255 文字までです')
+    })
+    expect(input.value).toBe('C')
+    expect(screen.queryByText('Rank__c: 255 文字までです')).toBeNull()
+  })
+
+  it('新しい保存が失敗したら、最後に成功した値へ戻してエラーを出す', async () => {
+    const c = deferred()
+    onSave.mockResolvedValueOnce(null).mockReturnValueOnce(c.promise)
+    const { rerender } = render(<CustomFieldsSection {...rowProps('A')} />)
+    const input = screen.getByLabelText('ランク') as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'B' } })
+    fireEvent.blur(input)
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+    rerender(<CustomFieldsSection {...rowProps('B')} />)
+    fireEvent.change(input, { target: { value: 'C' } })
+    fireEvent.blur(input)
+    c.resolve('Rank__c: 255 文字までです')
+    expect(await screen.findByText('Rank__c: 255 文字までです')).toBeInTheDocument()
+    expect(input.value).toBe('B')
+  })
+
+  it('古い保存が失敗しても、あとから入力した値の保存中のエラー表示を壊さない', async () => {
+    const b = deferred()
+    const c = deferred()
+    onSave.mockReturnValueOnce(b.promise).mockReturnValueOnce(c.promise)
+    render(<CustomFieldsSection {...rowProps('A')} />)
+    const input = screen.getByLabelText('ランク') as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'B' } })
+    fireEvent.blur(input)
+    fireEvent.change(input, { target: { value: 'C' } })
+    fireEvent.blur(input)
+    c.resolve('Rank__c: 長すぎます')
+    expect(await screen.findByText('Rank__c: 長すぎます')).toBeInTheDocument()
+    await act(async () => {
+      b.resolve('Rank__c: 別のエラー')
+    })
+    expect(screen.queryByText('Rank__c: 別のエラー')).toBeNull()
+    expect(screen.getByText('Rank__c: 長すぎます')).toBeInTheDocument()
     expect(input.value).toBe('A')
   })
 })

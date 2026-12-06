@@ -2176,6 +2176,25 @@ export interface Database {
         }
         Returns: undefined
       }
+      crm_check_custom_fields: {
+        Args: {
+          p_space: string
+          p_object: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          p_set?: Json | null
+        }
+        /** 定義の型・選択肢に合わない値があれば 22023（custom_field_invalid: 項目名: 理由）。合えば何も返さない */
+        Returns: undefined
+      }
+      rpc_crm_custom_field_def_reorder: {
+        Args: {
+          p_space: string
+          p_sobject: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          /** その種類の定義の id を、新しい順にすべて渡す（過不足があると 22023） */
+          p_ids: string[]
+        }
+        /** 並べ替えたあとの、その種類の定義（sort_order 順） */
+        Returns: Tables['crm_custom_field_defs']['Row'][]
+      }
       crm_merge_custom_fields: {
         Args: {
           p_space: string

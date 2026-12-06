@@ -119,7 +119,7 @@ beforeEach(() => {
   calls = []
   order = []
   handler = () => ({ data: null, error: null })
-  rpc.mockReset()
+  rpc.mockReset().mockResolvedValue({ data: null, error: null })
   checkAuthSpy.mockReset().mockResolvedValue({ ctx, role: 'admin' })
   assertSpy.mockReset().mockResolvedValue(undefined)
   quotaSpy.mockReset().mockResolvedValue(undefined)
@@ -218,6 +218,18 @@ describe('crm_upsert: 作る', () => {
     await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Name: 'x', Region__c: '関東' } })
     const payload = opsOf(callsTo('crm_accounts')[0], 'insert')[0][0] as Record<string, unknown>
     expect(payload.custom_fields).toEqual({ Region__c: '関東' })
+    expect(rpc).toHaveBeenCalledWith('crm_check_custom_fields', { p_space: SPACE, p_object: 'Account', p_set: { Region__c: '関東' } })
+  })
+
+  it('作るときも、独自の項目が型に合わなければ何も作らず 400', async () => {
+    const message = 'custom_field_invalid: Rank__c: 数で渡してください'
+    script({})
+    rpc.mockResolvedValue({ data: null, error: { code: '22023', message } })
+    const err = await failure(crmUpsert({ spaceId: SPACE, object: 'Account', record: { Name: 'x', Rank__c: '文字' } }))
+    expect(err).toMatchObject({ name: 'ToolUserError', status: 400 })
+    expect(err.message).toBe(message)
+    expect(rpc).toHaveBeenCalledWith('crm_check_custom_fields', { p_space: SPACE, p_object: 'Account', p_set: { Rank__c: '文字' } })
+    expect(calls.some(isWrite)).toBe(false)
   })
 
   it('Id が SF の Id で、同じ space に無ければ、その Id を sf_id にして作る', async () => {
@@ -332,7 +344,7 @@ describe('crm_upsert: 更新', () => {
     expect(r.record).toMatchObject({ C__c: 3 })
   })
 
-  it('列と独自の項目を一緒に書くときは、列を先に書き、そのあと DB で足し合わせる', async () => {
+  it('列と独自の項目を一緒に書くときは、独自の項目を先に検査し、列を書き、そのあと DB で足し合わせる', async () => {
     const seq: string[] = []
     handler = (c) => {
       if (isWrite(c)) {
@@ -341,14 +353,36 @@ describe('crm_upsert: 更新', () => {
       }
       return { data: { id: ACCOUNT }, error: null }
     }
-    rpc.mockImplementation(async () => {
-      seq.push('merge')
+    rpc.mockImplementation(async (name: string) => {
+      seq.push(name === 'crm_check_custom_fields' ? 'check' : 'merge')
       return { data: { id: ACCOUNT, name: 'y', custom_fields: { C__c: 3 } }, error: null }
     })
     const r = await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: ACCOUNT, Name: 'y', C__c: 3 } })
-    expect(seq).toEqual(['update', 'merge'])
+    expect(seq).toEqual(['check', 'update', 'merge'])
     expect(opsOf(callsTo('crm_accounts')[1], 'update')[0][0]).toEqual({ name: 'y' })
     expect(r.record).toMatchObject({ Name: 'y', C__c: 3 })
+  })
+
+  it('独自の項目が型に合わないときは、標準の項目も書かずに 400（名前だけ変わって残らない）', async () => {
+    const message = 'custom_field_invalid: Rank__c: 数で渡してください'
+    script({ reads: { crm_accounts: { id: ACCOUNT } } })
+    rpc.mockImplementation(async (name: string) =>
+      name === 'crm_check_custom_fields' ? { data: null, error: { code: '22023', message } } : { data: { id: ACCOUNT }, error: null }
+    )
+    const err = await failure(crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: ACCOUNT, Name: '新しい名前', Rank__c: '文字' } }))
+    expect(err).toMatchObject({ name: 'ToolUserError', status: 400 })
+    expect(err.message).toBe(message)
+    expect(rpc).toHaveBeenCalledWith('crm_check_custom_fields', { p_space: SPACE, p_object: 'Account', p_set: { Rank__c: '文字' } })
+    expect(calls.some(isWrite)).toBe(false)
+    expect(rpc).not.toHaveBeenCalledWith('crm_merge_custom_fields', expect.anything())
+  })
+
+  it('独自の項目を消すだけ（null）のときは、検査する値が無いので検査を呼ばない', async () => {
+    script({ reads: { crm_accounts: { id: ACCOUNT } } })
+    rpc.mockResolvedValue({ data: { id: ACCOUNT, name: 'x', custom_fields: {} }, error: null })
+    await crmUpsert({ spaceId: SPACE, object: 'Account', record: { Id: ACCOUNT, B__c: null } })
+    expect(rpc).not.toHaveBeenCalledWith('crm_check_custom_fields', expect.anything())
+    expect(rpc).toHaveBeenCalledWith('crm_merge_custom_fields', expect.objectContaining({ p_remove: ['B__c'] }))
   })
 
   it('足し合わせの対象が無ければ（直前に消えた・変換された）404', async () => {

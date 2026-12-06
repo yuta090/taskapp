@@ -99,7 +99,7 @@ export const crmQuerySchema = z.object({
     fields: z
         .array(z.string())
         .optional()
-        .describe('返す項目（SF の項目名）。省略すると全項目。Id は必ず返す。使える項目は crm_describe で確かめる'),
+        .describe('返す項目（SF の項目名）。省略すると標準の全項目。カスタム項目は fields に名前を書いたときだけ返す。Id は必ず返す。使える項目は crm_describe で確かめる'),
     conditions: z
         .array(conditionSchema)
         .optional()
@@ -172,8 +172,9 @@ export async function crmQuery(input) {
                 continue;
             const custom = wantedCustom.get(key.toLowerCase());
             if (custom !== undefined && custom !== key) {
-                // 保存されている名前の大文字小文字が定義と違っても、定義の API 名で返す
-                record[custom] = record[key];
+                // 保存されている名前の大文字小文字が定義と違っても、定義の API 名で返す（定義の名前のキーがあれば、その値を使う）
+                if (!Object.prototype.hasOwnProperty.call(record, custom))
+                    record[custom] = record[key];
                 delete record[key];
             }
             else if (custom === undefined && !wanted.has(key)) {
@@ -405,6 +406,12 @@ async function resolveRef(spaceId, ref) {
     }
     throw notFound('責任者・リード');
 }
+/** 独自の項目の値が、この space の定義の型・選択肢に合うかを DB で確かめる（合わなければ 400。何も書かない） */
+async function checkCustomFields(spaceId, object, set) {
+    const { error } = await getSupabaseClient().rpc('crm_check_custom_fields', { p_space: spaceId, p_object: object, p_set: set });
+    if (error)
+        throw mapWriteError(error, 'crm_upsert (custom_fields check)');
+}
 export async function crmUpsert(input) {
     const { ctx } = await checkAuth(input.spaceId, 'write', 'crm_upsert', 'crm');
     await assertCrmAccess(ctx, input.spaceId, 'write');
@@ -455,6 +462,9 @@ export async function crmUpsert(input) {
             throw new ToolUserError('変える項目がありません。record に、Id のほかに書き換える項目を 1 つ以上入れてください', 400);
         }
         const gone = () => new ToolUserError('レコードが見つかりません（直前に消された・取引開始済みになった可能性があります）', 404);
+        // 独自の項目の型・選択肢を、標準の項目を書く前に確かめる（あとで断られて、標準の項目だけ書き換わった状態にしない）
+        if (Object.keys(customSet).length > 0)
+            await checkCustomFields(input.spaceId, plan.object, customSet);
         let row = null;
         // 列の更新。独自の項目は今の値を読んで書き戻さず（同時の更新を消してしまう）、あとで DB が 1 回の更新で足し合わせる
         if (Object.keys(payload).length > 0) {
@@ -520,8 +530,10 @@ export async function crmUpsert(input) {
     if (plan.sfIdKey)
         insert.sf_id = plan.sfIdKey;
     const custom = Object.fromEntries(Object.entries(plan.customFields).filter(([, v]) => v !== null));
-    if (Object.keys(custom).length > 0)
+    if (Object.keys(custom).length > 0) {
+        await checkCustomFields(input.spaceId, plan.object, custom);
         insert.custom_fields = custom;
+    }
     const { data, error } = (await supabase.from(spec.table).insert(insert).select('*').single());
     if (error)
         throw mapWriteError(error, 'crm_upsert (insert)');
@@ -642,7 +654,7 @@ export const crmTools = [
     },
     {
         name: 'crm_query',
-        description: '営業データ（取引先 Account・責任者 Contact・商談 Opportunity・リード Lead・ToDo Task）を SF 形式で読む。SOQL は使えず、fields・conditions・order・limit・cursor で指定する（読むだけ）',
+        description: '営業データ（取引先 Account・責任者 Contact・商談 Opportunity・リード Lead・ToDo Task）を SF 形式で読む。SOQL は使えず、fields・conditions・order・limit・cursor で指定する。カスタム項目は fields に名前を書いたときだけ返す（読むだけ）',
         inputSchema: crmQuerySchema,
         handler: crmQuery,
     }, {

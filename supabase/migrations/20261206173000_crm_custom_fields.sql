@@ -10,12 +10,12 @@
 --   型は作ったあと変えられない（API 名も同じ）。変えられるのは表示名・選択肢・並びだけ。
 --
 -- 節:
---   0) ロック（2 回目以降の適用で、既にある表を先に押さえる）
+--   0) ロック（2 回目以降の適用で既にある表と、trigger を付ける 5 つの CRM の表を先に押さえる）
 --   1) 選択肢の関数（crm_custom_picklist_valid / crm_custom_picklist_normalize）
 --   2) crm_custom_field_defs（列・制約・索引）
 --   3) 取り付け（crm_attach）と grant
---   4) 書く関数 3 つ（rpc_crm_custom_field_def_create / update / delete）
---   5) crm_merge_custom_fields を値の検査つきに差し替える（画面・CLI・MCP が使う）
+--   4) 書く関数 4 つ（rpc_crm_custom_field_def_create / update / delete / reorder）
+--   5) 値の検査の関数 crm_check_custom_fields・crm_merge_custom_fields の差し替え・5 つの CRM の表の trigger（画面・CLI・MCP が使う）
 --   6) カタログの確認（crm_assert_catalog）
 --
 -- 予約名（作れない API 名。大文字小文字を区別しない）: TaskApp が列に持つ __c の項目
@@ -26,6 +26,8 @@
 --
 -- 当て方: 新しい表を作り、crm_merge_custom_fields（PR11）を差し替える。差し替えは同じ引数・同じ戻りで、
 --   実行権に authenticated が増える（検査が増えるだけで、今の呼び方は変わらない）。外部キーを張るとき spaces を短い間ロックする。
+--   取引先・取引先責任者・商談・リード・活動に trigger を付けるので、その間（数秒）この 5 つの表への書き込みを止める
+--   （share row exclusive。待つのは 3 秒まで。取れなければ migration ごと失敗するので、時間をおいて流し直す）。
 --
 -- 依存: 20261203130323_crm_access_accounts.sql（crm_attach・判定の関数・crm_assert_catalog）・
 --   20261206160000_crm_mcp_write.sql（crm_merge_custom_fields）。
@@ -49,6 +51,10 @@ begin
     if to_regclass('public.' || v_name) is not null then
       execute format('lock table public.%I in access exclusive mode', v_name);
     end if;
+  end loop;
+  -- 節 5 の trigger を付ける 5 つの表。付ける間の書き込みを止める（読むだけは止めない）
+  foreach v_name in array array['crm_accounts', 'crm_contacts', 'crm_opportunities', 'crm_leads', 'crm_activities'] loop
+    execute format('lock table public.%I in share row exclusive mode', v_name);
   end loop;
 end $$;
 
@@ -194,10 +200,10 @@ grant select on table public.crm_custom_field_defs to service_role;
 
 
 -- =============================================================================
--- 節 4: 書く関数 3 つ（definer）
+-- 節 4: 書く関数 4 つ（definer）
 --   共通: 未ログインは 42501 → 付けられる人でなければ 42501（行が無い・別の space も同じ 42501。存在を教えない）→
 --   二要素認証が未確認なら 42501。そのあとで中身を確かめ、外れていれば 22023（メッセージは custom_field_def: で始まる）。
---   実行権は authenticated だけ（先に全員から外す）。
+--   実行権は authenticated だけ（先に全員から外す）。search_path は pg_catalog, pg_temp だけ（呼ぶ物はすべて public. を付ける）。
 -- =============================================================================
 
 create or replace function public.rpc_crm_custom_field_def_create(
@@ -211,7 +217,7 @@ create or replace function public.rpc_crm_custom_field_def_create(
   returns public.crm_custom_field_defs
   language plpgsql
   security definer
-  set search_path = public
+  set search_path = pg_catalog, pg_temp
 as $$
 declare
   v_uid   uuid := auth.uid();
@@ -291,7 +297,7 @@ create or replace function public.rpc_crm_custom_field_def_update(
   returns public.crm_custom_field_defs
   language plpgsql
   security definer
-  set search_path = public
+  set search_path = pg_catalog, pg_temp
 as $$
 declare
   v_uid   uuid := auth.uid();
@@ -343,7 +349,7 @@ create or replace function public.rpc_crm_custom_field_def_delete(p_id uuid)
   returns void
   language plpgsql
   security definer
-  set search_path = public
+  set search_path = pg_catalog, pg_temp
 as $$
 declare
   v_uid uuid := auth.uid();
@@ -372,77 +378,116 @@ comment on function public.rpc_crm_custom_field_def_delete(uuid) is
 revoke all on function public.rpc_crm_custom_field_def_delete(uuid) from public, anon, authenticated, service_role;
 grant execute on function public.rpc_crm_custom_field_def_delete(uuid) to authenticated;
 
+
+create or replace function public.rpc_crm_custom_field_def_reorder(p_space uuid, p_sobject text, p_ids uuid[])
+  returns setof public.crm_custom_field_defs
+  language plpgsql
+  security definer
+  set search_path = pg_catalog, pg_temp
+as $$
+declare
+  v_uid   uuid := auth.uid();
+  v_org   uuid;
+  v_cur   uuid[];
+  v_given uuid[];
+begin
+  if v_uid is null then
+    raise exception 'not authenticated' using errcode = '42501';
+  end if;
+
+  select s.org_id into v_org from public.spaces s where s.id = p_space;
+  if v_org is null or public.app_can_manage_crm(p_space, v_org) is not true then
+    raise exception 'forbidden' using errcode = '42501';
+  end if;
+  if public.mfa_satisfied() is not true then
+    raise exception 'mfa required' using errcode = '42501';
+  end if;
+
+  if p_sobject is null or p_sobject not in ('Account', 'Contact', 'Opportunity', 'Lead', 'Task') then
+    raise exception 'custom_field_def: 種類は Account / Contact / Opportunity / Lead / Task のどれかです' using errcode = '22023';
+  end if;
+  if p_ids is null then
+    raise exception 'custom_field_def: 並べ替える項目の id を渡してください' using errcode = '22023';
+  end if;
+
+  -- 作る関数と同じ鍵で順番に並べる（作る・並べ替えが重なっても番号が重ならない）
+  perform pg_advisory_xact_lock(hashtextextended('crm_custom_field_defs:' || p_space::text || ':' || p_sobject, 0));
+
+  -- その space・種類の定義を 1 回ずつ全部渡したときだけ並べ替える（足りない・多い・重複・別の space の id は 22023）
+  select array_agg(d.id order by d.id) into v_cur
+    from public.crm_custom_field_defs d where d.space_id = p_space and d.sobject = p_sobject;
+  select array_agg(x order by x) into v_given from unnest(p_ids) x;
+  if v_cur is distinct from v_given then
+    raise exception 'custom_field_def: 並べ替えには、この種類のカスタム項目を 1 つずつ全部渡してください' using errcode = '22023';
+  end if;
+
+  return query
+    with moved as (
+      update public.crm_custom_field_defs d
+         set sort_order = t.ord::integer
+        from unnest(p_ids) with ordinality as t(id, ord)
+       where d.id = t.id and d.space_id = p_space and d.sobject = p_sobject
+      returning d.*
+    )
+    select m.* from moved m order by m.sort_order;
+end;
+$$;
+
+comment on function public.rpc_crm_custom_field_def_reorder(uuid, text, uuid[]) is
+  'カスタム項目の並びを 1 回で入れ替える（付けられる人・二要素認証済み）。その space・種類の id を 1 回ずつ全部、並べたい順に渡す。外れは 22023。並べ替えた定義を新しい順で返す';
+
+revoke all on function public.rpc_crm_custom_field_def_reorder(uuid, text, uuid[]) from public, anon, authenticated, service_role;
+grant execute on function public.rpc_crm_custom_field_def_reorder(uuid, text, uuid[]) to authenticated;
+
 -- ロールバック（節 4）:
+--   drop function if exists public.rpc_crm_custom_field_def_reorder(uuid, text, uuid[]);
 --   drop function if exists public.rpc_crm_custom_field_def_delete(uuid);
 --   drop function if exists public.rpc_crm_custom_field_def_update(uuid, text, jsonb, integer);
 --   drop function if exists public.rpc_crm_custom_field_def_create(uuid, text, text, text, text, jsonb);
 
 
 -- =============================================================================
--- 節 5: crm_merge_custom_fields（値の検査つき）
---   PR11 の版（service_role だけ）を差し替える。同じ引数・同じ戻り・invoker。足し合わせは今までどおり DB の中の 1 回の UPDATE。
---   追加: 同じ space・種類に定義があるキーは、型を確かめる。外れていれば 22023（メッセージは
---     custom_field_invalid: <API 名>: <理由>）で、何も書かない。JSON の null は「消す」と同じ。
---     定義の無いキーは今までどおり何でも通す（取り込み・CLI との互換）。キーの大文字小文字は定義の API 名に合わせて保存する。
+-- 節 5: 値の検査の関数 crm_check_custom_fields・足し合わせ crm_merge_custom_fields・表の trigger
+--   crm_check_custom_fields(p_space, p_object, p_set): 同じ space・種類に定義があるキーの型を確かめる。外れていれば 22023
+--     （メッセージは custom_field_invalid: <API 名>: <理由>）。何も書かない。JSON の null は「消す」なので検査しない。
+--     定義の無いキーは何でも通す（取り込み・CLI との互換）。キーは大文字小文字を区別せず定義に合わせる。
+--     p_set が null か JSON の object でないときは何もしない（形の誤りは呼ぶ側が見る）。invoker（定義は本人の権限で読む）。
 --   型の規則（画面の src/lib/crm/customFields.ts と同じ）:
 --     text / email / phone = 文字 255 まで・url = 2048 まで・textarea = 32768 まで・picklist = 選択肢のどれか・
 --     number / currency / percent = 数・checkbox = true / false・date = 実在する YYYY-MM-DD の文字・
 --     datetime = 日時として読める文字（now など日時でない言葉は不可。日付だけも可）。
---   実行権: authenticated（画面。本人の権限と RLS・列の grant がそのまま効く。取引開始済みのリードは書けない）と service_role。
+--   crm_merge_custom_fields: PR11 の版（service_role だけ）を差し替える。同じ引数・同じ戻り・invoker。
+--     先に crm_check_custom_fields を呼び、外れがあれば何も書かない。足し合わせは今までどおり DB の中の 1 回の UPDATE。
+--     定義のあるキーは、大文字小文字だけ違う古いキーを全部消してから、定義の API 名で保存する。消すも同じ（全部の綴りを消す）。
+--     消すと渡したキーは、同時に値を渡していても消す側が勝つ。定義の無いキーは今までどおり（綴りどおり）。
+--   crm_custom_fields_guard: 5 つの CRM の表（取引先・取引先責任者・商談・リード・活動）の trigger。画面・MCP・CSV 取り込み・
+--     直接の書き込みのどれでも、定義のあるキーの型を確かめる。確かめるのは今回変えたキーだけ（追加はすべて）。
+--     変えていないキーは、定義を後から作ったために外れている値でも通す（同じ行の別の項目を直せなくなるのを防ぐ）。
+--   実行権: 検査・足し合わせは authenticated（本人の権限と RLS・列の grant がそのまま効く）と service_role。trigger の関数は誰にも付けない。
 -- =============================================================================
 
-create or replace function public.crm_merge_custom_fields(
-  p_space uuid, p_object text, p_id uuid, p_set jsonb, p_remove text[]
-)
-  returns jsonb
+create or replace function public.crm_check_custom_fields(p_space uuid, p_object text, p_set jsonb)
+  returns void
   language plpgsql
-  volatile
+  stable
   security invoker
-  set search_path = public
+  set search_path = pg_catalog, public
 as $$
 declare
-  v_table  text;
-  v_extra  text := '';
-  v_row    jsonb;
-  v_new    jsonb := '{}'::jsonb;
-  v_remove text[] := coalesce(p_remove, array[]::text[]);
   v_key    text;
   v_val    jsonb;
   v_def    public.crm_custom_field_defs;
   v_text   text;
   v_reason text;
 begin
-  if p_space is null or p_id is null then
-    raise exception 'crm_merge_custom_fields: space and id are required' using errcode = '22023';
-  end if;
-  if p_set is not null and jsonb_typeof(p_set) <> 'object' then
-    raise exception 'crm_merge_custom_fields: set must be a json object' using errcode = '22023';
+  if p_set is null or jsonb_typeof(p_set) <> 'object' then
+    return;
   end if;
 
-  v_table := case p_object
-    when 'Account' then 'crm_accounts'
-    when 'Contact' then 'crm_contacts'
-    when 'Opportunity' then 'crm_opportunities'
-    when 'Lead' then 'crm_leads'
-    when 'Task' then 'crm_activities'
-    else null end;
-  if v_table is null then
-    raise exception 'crm_merge_custom_fields: unsupported object %', p_object using errcode = '22023';
-  end if;
-  if p_object = 'Task' then v_extra := ' and t.sobject = ''Task'''; end if;
-  if p_object = 'Lead' then v_extra := ' and not t.is_converted'; end if;
-
-  for v_key, v_val in select e.key, e.value from jsonb_each(coalesce(p_set, '{}'::jsonb)) e loop
+  for v_key, v_val in select e.key, e.value from jsonb_each(p_set) e loop
     select d.* into v_def from public.crm_custom_field_defs d
      where d.space_id = p_space and d.sobject = p_object and lower(d.api_name) = lower(v_key);
-
-    if not found then
-      v_new := v_new || jsonb_build_object(v_key, v_val);
-      continue;
-    end if;
-
-    if jsonb_typeof(v_val) = 'null' then
-      v_remove := v_remove || v_def.api_name;
+    if not found or jsonb_typeof(v_val) = 'null' then
       continue;
     end if;
 
@@ -482,25 +527,176 @@ begin
     if v_reason is not null then
       raise exception 'custom_field_invalid: %: %', v_def.api_name, v_reason using errcode = '22023';
     end if;
+  end loop;
+end;
+$$;
 
-    v_new := v_new || jsonb_build_object(v_def.api_name, v_val);
+comment on function public.crm_check_custom_fields(uuid, text, jsonb) is
+  '独自の項目の値が定義の型に合うか確かめる（何も書かない）。定義のあるキーだけ見て、外れは 22023（custom_field_invalid: <API 名>: <理由>）。null は見ない。authenticated（本人の権限）と service_role';
+
+revoke all on function public.crm_check_custom_fields(uuid, text, jsonb) from public, anon, authenticated, service_role;
+grant execute on function public.crm_check_custom_fields(uuid, text, jsonb) to authenticated, service_role;
+
+
+create or replace function public.crm_merge_custom_fields(
+  p_space uuid, p_object text, p_id uuid, p_set jsonb, p_remove text[]
+)
+  returns jsonb
+  language plpgsql
+  volatile
+  security invoker
+  set search_path = public
+as $$
+declare
+  v_table text;
+  v_extra text := '';
+  v_row   jsonb;
+  v_new   jsonb := '{}'::jsonb;
+  v_drop  text[] := array[]::text[];   -- 消す・書き直す定義のあるキー（小文字。綴りの違う古いキーも全部消す）
+  v_gone  text[] := array[]::text[];   -- 消すと渡した定義の無いキー（綴りどおり）
+  v_key   text;
+  v_val   jsonb;
+  v_def   public.crm_custom_field_defs;
+begin
+  if p_space is null or p_id is null then
+    raise exception 'crm_merge_custom_fields: space and id are required' using errcode = '22023';
+  end if;
+  if p_set is not null and jsonb_typeof(p_set) <> 'object' then
+    raise exception 'crm_merge_custom_fields: set must be a json object' using errcode = '22023';
+  end if;
+
+  v_table := case p_object
+    when 'Account' then 'crm_accounts'
+    when 'Contact' then 'crm_contacts'
+    when 'Opportunity' then 'crm_opportunities'
+    when 'Lead' then 'crm_leads'
+    when 'Task' then 'crm_activities'
+    else null end;
+  if v_table is null then
+    raise exception 'crm_merge_custom_fields: unsupported object %', p_object using errcode = '22023';
+  end if;
+  if p_object = 'Task' then v_extra := ' and t.sobject = ''Task'''; end if;
+  if p_object = 'Lead' then v_extra := ' and not t.is_converted'; end if;
+
+  perform public.crm_check_custom_fields(p_space, p_object, p_set);
+
+  for v_key, v_val in select e.key, e.value from jsonb_each(coalesce(p_set, '{}'::jsonb)) e loop
+    select d.* into v_def from public.crm_custom_field_defs d
+     where d.space_id = p_space and d.sobject = p_object and lower(d.api_name) = lower(v_key);
+
+    if not found then
+      v_new := v_new || jsonb_build_object(v_key, v_val);
+      continue;
+    end if;
+
+    v_drop := v_drop || lower(v_def.api_name);
+    if jsonb_typeof(v_val) <> 'null' then
+      v_new := v_new || jsonb_build_object(v_def.api_name, v_val);
+    end if;
+  end loop;
+
+  foreach v_key in array coalesce(p_remove, array[]::text[]) loop
+    select d.* into v_def from public.crm_custom_field_defs d
+     where d.space_id = p_space and d.sobject = p_object and lower(d.api_name) = lower(v_key);
+    if found then
+      v_drop := v_drop || lower(v_def.api_name);
+      -- 消すと渡したキーは、同時に渡した値より優先する
+      v_new := coalesce((select jsonb_object_agg(e.key, e.value) from jsonb_each(v_new) e
+                          where lower(e.key) <> lower(v_def.api_name)), '{}'::jsonb);
+    else
+      v_gone := v_gone || v_key;
+    end if;
   end loop;
 
   execute format(
-    'update public.%I t set custom_fields = (coalesce(t.custom_fields, ''{}''::jsonb) || $1) - $2
-      where t.id = $3 and t.space_id = $4%s returning to_jsonb(t)', v_table, v_extra)
-    into v_row using v_new, v_remove, p_id, p_space;
+    'update public.%I t set custom_fields = (coalesce((select jsonb_object_agg(e.key, e.value)
+                                                        from jsonb_each(coalesce(t.custom_fields, ''{}''::jsonb)) e
+                                                       where lower(e.key) <> all ($2)), ''{}''::jsonb) || $1) - $3
+      where t.id = $4 and t.space_id = $5%s returning to_jsonb(t)', v_table, v_extra)
+    into v_row using v_new, v_drop, v_gone, p_id, p_space;
   return v_row;
 end;
 $$;
 
 comment on function public.crm_merge_custom_fields(uuid, text, uuid, jsonb, text[]) is
-  '独自の項目を今の値に足す・消す（DB の中の 1 回の UPDATE）。定義のあるキーは型を確かめ、外れは 22023（custom_field_invalid）。null は消す。同じ space の行だけ。更新後の行を返し、無ければ null。authenticated（本人の権限）と service_role';
+  '独自の項目を今の値に足す・消す（DB の中の 1 回の UPDATE）。先に crm_check_custom_fields で型を確かめ、外れは 22023（custom_field_invalid）で何も書かない。null は消す。定義のあるキーは大文字小文字だけ違うキーも消し、定義の API 名で保存する。同じ space の行だけ。更新後の行を返し、無ければ null。authenticated（本人の権限）と service_role';
 
 revoke all on function public.crm_merge_custom_fields(uuid, text, uuid, jsonb, text[]) from public, anon, authenticated, service_role;
 grant execute on function public.crm_merge_custom_fields(uuid, text, uuid, jsonb, text[]) to authenticated, service_role;
 
--- ロールバック（節 5）: 20261206160000_crm_mcp_write.sql の節 4 の create or replace と revoke / grant（service_role だけ）を流し直す。
+
+create or replace function public.crm_custom_fields_guard()
+  returns trigger
+  language plpgsql
+  security invoker
+  set search_path = pg_catalog, public
+as $$
+declare
+  v_object  text;
+  v_changed jsonb;
+begin
+  if new.custom_fields is null or jsonb_typeof(new.custom_fields) <> 'object' then
+    return new;
+  end if;
+
+  v_object := case tg_table_name
+    when 'crm_accounts' then 'Account'
+    when 'crm_contacts' then 'Contact'
+    when 'crm_opportunities' then 'Opportunity'
+    when 'crm_leads' then 'Lead'
+    when 'crm_activities' then 'Task'
+    else null end;
+  if v_object is null then
+    return new;
+  end if;
+  -- 活動は Task だけ（Event は定義の種類に無い）。sobject の列は活動の表にしか無いので、式の外で見る
+  if tg_table_name = 'crm_activities' then
+    if new.sobject is distinct from 'Task' then
+      return new;
+    end if;
+  end if;
+
+  if tg_op = 'INSERT' or old.custom_fields is null or jsonb_typeof(old.custom_fields) <> 'object' then
+    v_changed := new.custom_fields;
+  else
+    select coalesce(jsonb_object_agg(e.key, e.value), '{}'::jsonb) into v_changed
+      from jsonb_each(new.custom_fields) e
+     where (old.custom_fields -> e.key) is distinct from e.value;
+  end if;
+
+  if v_changed <> '{}'::jsonb then
+    perform public.crm_check_custom_fields(new.space_id, v_object, v_changed);
+  end if;
+  return new;
+end;
+$$;
+
+comment on function public.crm_custom_fields_guard() is
+  'CRM の表の trigger 用。今回変えた custom_fields のキー（追加はすべて）が定義の型に合うか確かめる。外れは 22023';
+
+revoke all on function public.crm_custom_fields_guard() from public, anon, authenticated, service_role;
+
+drop trigger if exists crm_custom_fields_guard on public.crm_accounts;
+create trigger crm_custom_fields_guard before insert or update of custom_fields on public.crm_accounts
+  for each row execute function public.crm_custom_fields_guard();
+drop trigger if exists crm_custom_fields_guard on public.crm_contacts;
+create trigger crm_custom_fields_guard before insert or update of custom_fields on public.crm_contacts
+  for each row execute function public.crm_custom_fields_guard();
+drop trigger if exists crm_custom_fields_guard on public.crm_opportunities;
+create trigger crm_custom_fields_guard before insert or update of custom_fields on public.crm_opportunities
+  for each row execute function public.crm_custom_fields_guard();
+drop trigger if exists crm_custom_fields_guard on public.crm_leads;
+create trigger crm_custom_fields_guard before insert or update of custom_fields on public.crm_leads
+  for each row execute function public.crm_custom_fields_guard();
+drop trigger if exists crm_custom_fields_guard on public.crm_activities;
+create trigger crm_custom_fields_guard before insert or update of custom_fields on public.crm_activities
+  for each row execute function public.crm_custom_fields_guard();
+
+-- ロールバック（節 5）:
+--   drop trigger if exists crm_custom_fields_guard on public.crm_accounts;（contacts・opportunities・leads・activities も同じ）
+--   drop function if exists public.crm_custom_fields_guard();
+--   crm_merge_custom_fields は 20261206160000_crm_mcp_write.sql の節 4 の create or replace と revoke / grant（service_role だけ）を流し直す。
+--   drop function if exists public.crm_check_custom_fields(uuid, text, jsonb);
 
 
 -- =============================================================================

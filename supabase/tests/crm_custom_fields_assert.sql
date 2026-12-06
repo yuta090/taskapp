@@ -13,6 +13,7 @@
 --   4) 直す（rpc_crm_custom_field_def_update）: API 名と型は変えられない
 --   5) 消す（rpc_crm_custom_field_def_delete）: 定義だけ消え、行の値は残る
 --   6) 値の検査（crm_merge_custom_fields）: 型ごとの検査・null は消す・定義の無いキーは通す・本人の権限が効く
+--   6b) 検査の関数・大文字小文字だけ違うキー・表の trigger・並べ替え
 --   7) 表の制約・change_log・space の削除
 --   8) 実行権・表の権限・カタログ
 -- =============================================================================
@@ -535,6 +536,152 @@ select test.check('mv_merge_keeps_other_keys_2', test.setv('authenticated', :'wr
 select test.check('mv_merge_keeps_other_keys_result', test.pg(format('select (custom_fields->>''Vtext__c'') || ''/'' || (custom_fields->>''Vemail__c'') from public.crm_accounts where id = %L::uuid', :'A1')), 't1/c@example.com');
 
 -- -----------------------------------------------------------------------------
+-- 6b) 値の検査の関数（crm_check_custom_fields）・大文字小文字だけ違うキー・表の trigger・並べ替え
+-- -----------------------------------------------------------------------------
+create or replace function test.defids(p_space text, p_sobject text, p_rev boolean) returns text language plpgsql as $$
+declare v text;
+begin
+  if to_regclass('public.crm_custom_field_defs') is null then return '{}'; end if;
+  execute 'select ''{'' || coalesce(string_agg(id::text, '','' order by case when $3 then -sort_order else sort_order end, id), '''') || ''}'' from public.crm_custom_field_defs where space_id = $1::uuid and sobject = $2'
+    into v using p_space, p_sobject, p_rev;
+  return v;
+end $$;
+create or replace function test.reorder(p_uid text, p_space text, p_sobject text, p_ids text, p_aal text default 'aal1') returns text language sql as $$
+  select test.as('authenticated', p_uid, format('select count(*)::text from public.rpc_crm_custom_field_def_reorder(%L::uuid, %L, %L::uuid[])', p_space, p_sobject, p_ids), p_aal)
+$$;
+create or replace function test.chk(p_role text, p_uid text, p_set text, p_sobject text default 'Account') returns text language sql as $$
+  select test.as(p_role, p_uid, format('select public.crm_check_custom_fields(%L::uuid, %L, %L::jsonb)::text', 'b1000000-0000-0000-0000-000000000001', p_sobject, p_set))
+$$;
+
+-- 検査だけの関数: 何も書かない。外れは 22023
+select test.check('ck6_ok', test.chk('authenticated', :'wr', '{"Vnumber__c":5}'), '');
+select test.check('ck6_string_rejected', test.chk('authenticated', :'wr', '{"Vnumber__c":"x"}'), 'error:22023');
+select test.check('ck6_case_rejected', test.chk('authenticated', :'wr', '{"vnumber__C":"x"}'), 'error:22023');
+select test.check('ck6_null_skipped', test.chk('authenticated', :'wr', '{"Vnumber__c":null}'), '');
+select test.check('ck6_undefined_ok', test.chk('authenticated', :'wr', '{"Nothing__c":{"a":1}}'), '');
+select test.check('ck6_empty_ok', test.chk('authenticated', :'wr', '{}'), '');
+select test.check('ck6_set_null_ok', test.as('authenticated', :'wr', format('select public.crm_check_custom_fields(%L::uuid, ''Account'', null)::text', :'S1')), '');
+select test.check('ck6_set_array_quiet', test.chk('authenticated', :'wr', '[1]'), '');
+select test.check('ck6_service_role_rejected', test.chk('service_role', null, '{"Vnumber__c":"x"}'), 'error:22023');
+select test.check('ck6_service_role_ok', test.chk('service_role', null, '{"Vnumber__c":1}'), '');
+select test.check('ck6_other_sobject_ignored', test.chk('service_role', null, '{"Vnumber__c":"x"}', 'Contact'), '');
+select test.check('ck6_atomic_any_bad', test.chk('service_role', null, '{"Vtext__c":"ok","Vnumber__c":"x"}'), 'error:22023');
+select test.check('ck6_message', test.errmsg('service_role', null, format(
+  'select public.crm_check_custom_fields(%L::uuid, ''Account'', ''{"vnumber__C":"x"}''::jsonb)', :'S1')),
+  'custom_field_invalid: Vnumber__c: 数で渡してください');
+select test.check('ck6_priv_authenticated', test.fn_priv('authenticated', 'public.crm_check_custom_fields(uuid,text,jsonb)'), 'true');
+select test.check('ck6_priv_service_role', test.fn_priv('service_role', 'public.crm_check_custom_fields(uuid,text,jsonb)'), 'true');
+select test.check('ck6_priv_anon', test.fn_priv('anon', 'public.crm_check_custom_fields(uuid,text,jsonb)'), 'false');
+select test.check('ck6_priv_public', test.fn_public('public.crm_check_custom_fields(uuid,text,jsonb)'), 'false');
+select test.check('ck6_not_definer', (select p.prosecdef::text from pg_proc p where p.oid = to_regprocedure('public.crm_check_custom_fields(uuid,text,jsonb)')), 'false');
+
+-- 大文字小文字だけ違うキー: 定義の名前 1 つにそろえる
+select test.check('case_setup', test.pg(format($q$update public.crm_accounts set custom_fields = '{"Vtext__c":"old1","vtext__C":"old2","VTEXT__C":"old3","Free__c":"keep"}'::jsonb where id = %L::uuid$q$, :'A1')), 'rows:1');
+select test.check('case_set_one_key', test.setv('authenticated', :'wr', 'Account', :'A1', '{"vTEXT__c":"new"}'), 'ok');
+select test.check('case_set_result', test.pg(format($q$select (select string_agg(e.key || '=' || e.value, ',' order by e.key) from jsonb_each_text(custom_fields) e where lower(e.key) = 'vtext__c') from public.crm_accounts where id = %L::uuid$q$, :'A1')), 'Vtext__c=new');
+select test.check('case_set_keeps_others', test.pg(format($q$select custom_fields->>'Free__c' from public.crm_accounts where id = %L::uuid$q$, :'A1')), 'keep');
+select test.check('case_set_under_def_name', test.setv('authenticated', :'wr', 'Account', :'A1', '{"vnumber__C":3}'), 'ok');
+select test.check('case_def_name_saved', test.pg(format($q$select (custom_fields ? 'Vnumber__c')::text || '/' || (custom_fields ? 'vnumber__C')::text from public.crm_accounts where id = %L::uuid$q$, :'A1')), 'true/false');
+select test.check('case_remove_setup', test.pg(format($q$update public.crm_accounts set custom_fields = custom_fields || '{"vtext__C":"o2","VTEXT__C":"o3"}'::jsonb where id = %L::uuid$q$, :'A1')), 'rows:1');
+select test.check('case_remove_all_variants', test.setv('authenticated', :'wr', 'Account', :'A1', '{}', 'VTEXT__c'), 'ok');
+select test.check('case_remove_result', test.pg(format($q$select count(*)::text from public.crm_accounts a, jsonb_object_keys(a.custom_fields) k where a.id = %L::uuid and lower(k) = 'vtext__c'$q$, :'A1')), '0');
+select test.check('case_remove_keeps_others', test.pg(format($q$select (custom_fields ? 'Free__c')::text || '/' || (custom_fields ? 'Vnumber__c')::text from public.crm_accounts where id = %L::uuid$q$, :'A1')), 'true/true');
+select test.check('case_null_removes_all_variants_setup', test.pg(format($q$update public.crm_accounts set custom_fields = custom_fields || '{"Vtext__c":"a","vtext__C":"b"}'::jsonb where id = %L::uuid$q$, :'A1')), 'rows:1');
+select test.check('case_null_removes_all_variants', test.setv('authenticated', :'wr', 'Account', :'A1', '{"VTEXT__C":null}'), 'ok');
+select test.check('case_null_result', test.pg(format($q$select count(*)::text from public.crm_accounts a, jsonb_object_keys(a.custom_fields) k where a.id = %L::uuid and lower(k) = 'vtext__c'$q$, :'A1')), '0');
+select test.check('case_remove_wins_over_set', test.setv('authenticated', :'wr', 'Account', :'A1', '{"Vtext__c":"x"}', 'vtext__C'), 'ok');
+select test.check('case_remove_wins_result', test.pg(format($q$select count(*)::text from public.crm_accounts a, jsonb_object_keys(a.custom_fields) k where a.id = %L::uuid and lower(k) = 'vtext__c'$q$, :'A1')), '0');
+select test.check('case_undefined_key_exact', test.setv('authenticated', :'wr', 'Account', :'A1', '{"free2__C":1,"Free2__c":2}'), 'ok');
+select test.check('case_undefined_remove_exact', test.setv('authenticated', :'wr', 'Account', :'A1', '{}', 'Free2__c'), 'ok');
+select test.check('case_undefined_remove_result', test.pg(format($q$select (custom_fields ? 'free2__C')::text || '/' || (custom_fields ? 'Free2__c')::text from public.crm_accounts a where a.id = %L::uuid$q$, :'A1')), 'true/false');
+
+-- 表の trigger（直接の書き込み・取り込み・MCP の作成でも、定義のあるキーの型を確かめる。変えたキーだけ）
+\set A3 '93100000-0000-0000-0000-000000000003'
+select test.check('tg_setup', test.pg(format('insert into public.crm_accounts (id, space_id, org_id, name, custom_fields) values (%L,%L,%L,%L,%L::jsonb)', :'A3', :'S1', :'O1', 'trigger の取引先', '{"Vnumber__c":1}')), 'rows:1');
+select test.check('tg_update_rejected', test.pg(format($q$update public.crm_accounts set custom_fields = '{"Vnumber__c":"x"}'::jsonb where id = %L::uuid$q$, :'A3')), 'error:22023');
+select test.check('tg_update_rejected_unchanged', test.pg(format($q$select (custom_fields->>'Vnumber__c') from public.crm_accounts where id = %L::uuid$q$, :'A3')), '1');
+select test.check('tg_update_ok', test.pg(format($q$update public.crm_accounts set custom_fields = '{"Vnumber__c":5,"Nodef__c":{"a":1}}'::jsonb where id = %L::uuid$q$, :'A3')), 'rows:1');
+select test.check('tg_update_case_key_rejected', test.pg(format($q$update public.crm_accounts set custom_fields = '{"VNUMBER__C":"x"}'::jsonb where id = %L::uuid$q$, :'A3')), 'error:22023');
+select test.check('tg_update_null_value_ok', test.pg(format($q$update public.crm_accounts set custom_fields = '{"Vnumber__c":null}'::jsonb where id = %L::uuid$q$, :'A3')), 'rows:1');
+select test.check('tg_other_column_not_checked', test.pg(format($q$update public.crm_accounts set name = '名前だけ変える' where id = %L::uuid$q$, :'A3')), 'rows:1');
+-- 定義を後から作ると、前から入っている外れた値が残る。変えていないキーは通し、変えたキーは確かめる
+select test.check('tg_legacy_setup', test.pg(format($q$update public.crm_accounts set custom_fields = '{"Late__c":"abc"}'::jsonb where id = %L::uuid$q$, :'A3')), 'rows:1');
+select test.check('tg_legacy_def', test.mk(:'sadm', :'S1', 'Account', 'Late__c', '後から', 'number') ~ '^[0-9a-f-]{36}$', 'true');
+select test.check('tg_legacy_unchanged_passes', test.pg(format($q$update public.crm_accounts set custom_fields = '{"Late__c":"abc","Other__c":1}'::jsonb where id = %L::uuid$q$, :'A3')), 'rows:1');
+select test.check('tg_legacy_same_assignment_passes', test.pg(format('update public.crm_accounts set custom_fields = custom_fields where id = %L::uuid', :'A3')), 'rows:1');
+select test.check('tg_legacy_changed_rejected', test.pg(format($q$update public.crm_accounts set custom_fields = '{"Late__c":"xyz"}'::jsonb where id = %L::uuid$q$, :'A3')), 'error:22023');
+select test.check('tg_legacy_fixed_ok', test.pg(format($q$update public.crm_accounts set custom_fields = '{"Late__c":9}'::jsonb where id = %L::uuid$q$, :'A3')), 'rows:1');
+select test.check('tg_legacy_merge_other_key_ok', test.pg(format($q$update public.crm_accounts set custom_fields = '{"Late__c":"abc"}'::jsonb where id = %L::uuid$q$, :'A3')), 'error:22023');
+-- 追加（INSERT）はすべてのキーを確かめる
+select test.check('tg_insert_account_rejected', test.pg(format('insert into public.crm_accounts (id, space_id, org_id, name, custom_fields) values (%L,%L,%L,%L,%L::jsonb)', '93100000-0000-0000-0000-0000000000a1', :'S1', :'O1', 'x', '{"Vnumber__c":"x"}')), 'error:22023');
+select test.check('tg_insert_account_ok', test.pg(format('insert into public.crm_accounts (id, space_id, org_id, name, custom_fields) values (%L,%L,%L,%L,%L::jsonb)', '93100000-0000-0000-0000-0000000000a2', :'S1', :'O1', 'x', '{"Vnumber__c":3,"Free__c":"s"}')), 'rows:1');
+select test.check('tg_insert_contact_rejected', test.pg(format('insert into public.crm_contacts (id, space_id, org_id, account_id, last_name, custom_fields) values (%L,%L,%L,%L,%L,%L::jsonb)', '93200000-0000-0000-0000-0000000000a1', :'S1', :'O1', :'A1', 'x', '{"Cnum__c":"x"}')), 'error:22023');
+select test.check('tg_insert_contact_ok', test.pg(format('insert into public.crm_contacts (id, space_id, org_id, account_id, last_name, custom_fields) values (%L,%L,%L,%L,%L,%L::jsonb)', '93200000-0000-0000-0000-0000000000a2', :'S1', :'O1', :'A1', 'x', '{"Cnum__c":4}')), 'rows:1');
+select test.check('tg_insert_opportunity_rejected', test.pg(format('insert into public.crm_opportunities (id, space_id, org_id, account_id, name, custom_fields) values (%L,%L,%L,%L,%L,%L::jsonb)', '93300000-0000-0000-0000-0000000000a1', :'S1', :'O1', :'A1', 'x', '{"Ty_number__c":"x"}')), 'error:22023');
+select test.check('tg_insert_opportunity_ok', test.pg(format('insert into public.crm_opportunities (id, space_id, org_id, account_id, name, custom_fields) values (%L,%L,%L,%L,%L,%L::jsonb)', '93300000-0000-0000-0000-0000000000a2', :'S1', :'O1', :'A1', 'x', '{"Ty_number__c":4}')), 'rows:1');
+select test.check('tg_update_opportunity_rejected', test.pg(format($q$update public.crm_opportunities set custom_fields = '{"Ty_number__c":"x"}'::jsonb where id = %L::uuid$q$, '93300000-0000-0000-0000-0000000000a2')), 'error:22023');
+select test.check('tg_insert_lead_rejected', test.pg(format('insert into public.crm_leads (id, space_id, org_id, last_name, company, custom_fields) values (%L,%L,%L,%L,%L,%L::jsonb)', '93400000-0000-0000-0000-0000000000a1', :'S1', :'O1', 'x', 'x', '{"Lim1__c":5}')), 'error:22023');
+select test.check('tg_insert_lead_ok', test.pg(format('insert into public.crm_leads (id, space_id, org_id, last_name, company, custom_fields) values (%L,%L,%L,%L,%L,%L::jsonb)', '93400000-0000-0000-0000-0000000000a2', :'S1', :'O1', 'x', 'x', '{"Lim1__c":"s"}')), 'rows:1');
+select test.check('tg_update_lead_rejected', test.pg(format($q$update public.crm_leads set custom_fields = '{"Lim1__c":5}'::jsonb where id = %L::uuid$q$, '93400000-0000-0000-0000-0000000000a2')), 'error:22023');
+select test.check('tg_insert_task_rejected', test.pg(format('insert into public.crm_activities (id, space_id, org_id, sobject, subject, status, what_account_id, custom_fields) values (%L,%L,%L,''Task'',%L,''未着手'',%L,%L::jsonb)', '93500000-0000-0000-0000-0000000000a1', :'S1', :'O1', 'x', :'A1', '{"Tcb__c":"yes"}')), 'error:22023');
+select test.check('tg_insert_task_ok', test.pg(format('insert into public.crm_activities (id, space_id, org_id, sobject, subject, status, what_account_id, custom_fields) values (%L,%L,%L,''Task'',%L,''未着手'',%L,%L::jsonb)', '93500000-0000-0000-0000-0000000000a2', :'S1', :'O1', 'x', :'A1', '{"Tcb__c":true}')), 'rows:1');
+select test.check('tg_update_task_rejected', test.pg(format($q$update public.crm_activities set custom_fields = '{"Tcb__c":"yes"}'::jsonb where id = %L::uuid$q$, '93500000-0000-0000-0000-0000000000a2')), 'error:22023');
+-- 本人の権限で直接書いても同じ（表への書き込みの権限があるときだけ）
+select test.check('tg_set_by_function_still_ok', test.setv('authenticated', :'wr', 'Account', :'A3', '{"Late__c":2}'), 'ok');
+select test.check('tg_triggers', (select coalesce(string_agg(c.relname, ',' order by c.relname), '') from pg_trigger g join pg_class c on c.oid = g.tgrelid
+   where g.tgname = 'crm_custom_fields_guard' and not g.tgisinternal), 'crm_accounts,crm_activities,crm_contacts,crm_leads,crm_opportunities');
+select test.check('tg_function_not_callable', test.fn_priv('authenticated', 'public.crm_custom_fields_guard()'), 'false');
+select test.check('tg_function_service_role', test.fn_priv('service_role', 'public.crm_custom_fields_guard()'), 'false');
+select test.check('tg_function_public', test.fn_public('public.crm_custom_fields_guard()'), 'false');
+select test.check('tg_before_row_events', (select coalesce(string_agg(distinct (g.tgtype & 2)::text || '/' || (g.tgtype & 1)::text || '/' || (g.tgtype & 4)::text || '/' || (g.tgtype & 16)::text, ','), '') from pg_trigger g
+   where g.tgname = 'crm_custom_fields_guard' and not g.tgisinternal), '2/1/4/16');
+
+-- 並べ替え（rpc_crm_custom_field_def_reorder）: 渡した順に sort_order を 1, 2, ... にする。その space・種類の id を 1 回ずつ全部
+select test.defids(:'S1', 'Contact', false) as cfwd \gset
+select test.defids(:'S1', 'Contact', true) as crev \gset
+select test.defids(:'S1', 'Account', false) as afwd \gset
+select ((:'cfwd'::uuid[])[2:])::text as cshort \gset
+select ((:'cfwd'::uuid[]) || '93fffff0-0000-0000-0000-000000000000'::uuid)::text as cextra \gset
+select (array[(:'cfwd'::uuid[])[1], (:'cfwd'::uuid[])[1]] || (:'cfwd'::uuid[])[2:])::text as cdup \gset
+select test.defids(:'S2', 'Account', false) as s2ids \gset
+select test.check('rd_ids_shape', (:'cfwd' ~ '^\{[0-9a-f-]{36}(,[0-9a-f-]{36})+\}$')::text, 'true');
+select test.check('rd_denied_writer',   test.reorder(:'wr',   :'S1', 'Contact', :'crev'), 'error:42501');
+select test.check('rd_denied_reader',   test.reorder(:'ro',   :'S1', 'Contact', :'crev'), 'error:42501');
+select test.check('rd_denied_member',   test.reorder(:'mem',  :'S1', 'Contact', :'crev'), 'error:42501');
+select test.check('rd_denied_client',   test.reorder(:'cl',   :'S1', 'Contact', :'crev'), 'error:42501');
+select test.check('rd_denied_other_org', test.reorder(:'o2',  :'S1', 'Contact', :'crev'), 'error:42501');
+select test.check('rd_denied_other_space_admin', test.reorder(:'s2adm', :'S1', 'Contact', :'crev'), 'error:42501');
+select test.check('rd_denied_unknown_space', test.reorder(:'sadm', :'NONE', 'Contact', :'crev'), 'error:42501');
+select test.check('rd_denied_anon', test.as('anon', null, format('select count(*)::text from public.rpc_crm_custom_field_def_reorder(%L::uuid, ''Contact'', %L::uuid[])', :'S1', :'crev')), 'error:42501');
+select test.check('rd_denied_no_user', test.as('authenticated', null, format('select count(*)::text from public.rpc_crm_custom_field_def_reorder(%L::uuid, ''Contact'', %L::uuid[])', :'S1', :'crev')), 'error:42501');
+select test.check('rd_denied_mfa_aal1', test.reorder(:'madm', :'S1', 'Contact', :'crev', 'aal1'), 'error:42501');
+select test.check('rd_denied_nothing_changed', test.defids(:'S1', 'Contact', false), :'cfwd');
+select test.check('rd_bad_sobject', test.reorder(:'sadm', :'S1', 'Event', :'cfwd'), 'error:22023');
+select test.check('rd_null_ids', test.as('authenticated', :'sadm', format('select count(*)::text from public.rpc_crm_custom_field_def_reorder(%L::uuid, ''Contact'', null)', :'S1')), 'error:22023');
+select test.check('rd_missing_id', test.reorder(:'sadm', :'S1', 'Contact', :'cshort'), 'error:22023');
+select test.check('rd_unknown_id', test.reorder(:'sadm', :'S1', 'Contact', :'cextra'), 'error:22023');
+select test.check('rd_duplicate_id', test.reorder(:'sadm', :'S1', 'Contact', :'cdup'), 'error:22023');
+select test.check('rd_other_space_ids', test.reorder(:'sadm', :'S1', 'Contact', :'s2ids'), 'error:22023');
+select test.check('rd_other_sobject_ids', test.reorder(:'sadm', :'S1', 'Contact', :'afwd'), 'error:22023');
+select test.check('rd_rejected_nothing_changed', test.defids(:'S1', 'Contact', false), :'cfwd');
+select test.check('rd_ok_returns_all', test.reorder(:'sadm', :'S1', 'Contact', :'crev'),
+  test.pg(format('select count(*) from public.crm_custom_field_defs where space_id = %L::uuid and sobject = ''Contact''', :'S1')));
+select test.check('rd_order_reversed', test.defids(:'S1', 'Contact', false), :'crev');
+select test.check('rd_sort_order_consecutive', test.pg(format(
+  'select (min(sort_order) = 1 and max(sort_order) = count(*) and count(distinct sort_order) = count(*))::text from public.crm_custom_field_defs where space_id = %L::uuid and sobject = ''Contact''', :'S1')), 'true');
+select test.check('rd_returns_in_new_order', test.as('authenticated', :'sadm', format(
+  'select (string_agg(id::text, '','' order by sort_order) = array_to_string(%L::uuid[], '',''))::text from public.rpc_crm_custom_field_def_reorder(%L::uuid, ''Contact'', %L::uuid[])', :'cfwd', :'S1', :'cfwd')), 'true');
+select test.check('rd_back_to_original', test.defids(:'S1', 'Contact', false), :'cfwd');
+select test.check('rd_other_sobject_untouched', test.defids(:'S1', 'Account', false), :'afwd');
+select test.check('rd_mfa_aal2_ok', test.reorder(:'madm', :'S1', 'Contact', :'cfwd', 'aal2'),
+  test.pg(format('select count(*) from public.crm_custom_field_defs where space_id = %L::uuid and sobject = ''Contact''', :'S1')));
+select test.check('rd_priv_authenticated', test.fn_priv('authenticated', 'public.rpc_crm_custom_field_def_reorder(uuid,text,uuid[])'), 'true');
+select test.check('rd_priv_anon', test.fn_priv('anon', 'public.rpc_crm_custom_field_def_reorder(uuid,text,uuid[])'), 'false');
+select test.check('rd_priv_service_role', test.fn_priv('service_role', 'public.rpc_crm_custom_field_def_reorder(uuid,text,uuid[])'), 'false');
+select test.check('rd_priv_public', test.fn_public('public.rpc_crm_custom_field_def_reorder(uuid,text,uuid[])'), 'false');
+
+
+-- -----------------------------------------------------------------------------
 -- 7) 表の制約・change_log・space の削除
 -- -----------------------------------------------------------------------------
 \set ins 'insert into public.crm_custom_field_defs (space_id, org_id, sobject, api_name, label, data_type, picklist_values, sort_order) values (%L::uuid, %L::uuid, %L, %L, %L, %L, %L::jsonb, 1)'
@@ -607,11 +754,15 @@ select test.check('fp_helper_public',        test.fn_public('public.crm_custom_p
 select test.check('fp_shapes', (
   select string_agg(format('%s:%s:%s', p.proname, p.prosecdef, coalesce(array_to_string(p.proconfig, ';'), '')), ',' order by p.proname)
     from pg_proc p where p.pronamespace = 'public'::regnamespace
-     and p.proname in ('rpc_crm_custom_field_def_create', 'rpc_crm_custom_field_def_update', 'rpc_crm_custom_field_def_delete', 'crm_merge_custom_fields')),
-  'crm_merge_custom_fields:f:search_path=public,rpc_crm_custom_field_def_create:t:search_path=public,rpc_crm_custom_field_def_delete:t:search_path=public,rpc_crm_custom_field_def_update:t:search_path=public');
+     and p.proname in ('rpc_crm_custom_field_def_create', 'rpc_crm_custom_field_def_update', 'rpc_crm_custom_field_def_delete', 'rpc_crm_custom_field_def_reorder',
+                       'crm_merge_custom_fields', 'crm_check_custom_fields', 'crm_custom_fields_guard')),
+  'crm_check_custom_fields:f:search_path=pg_catalog, public,crm_custom_fields_guard:f:search_path=pg_catalog, public,crm_merge_custom_fields:f:search_path=public,'
+  || 'rpc_crm_custom_field_def_create:t:search_path=pg_catalog, pg_temp,rpc_crm_custom_field_def_delete:t:search_path=pg_catalog, pg_temp,'
+  || 'rpc_crm_custom_field_def_reorder:t:search_path=pg_catalog, pg_temp,rpc_crm_custom_field_def_update:t:search_path=pg_catalog, pg_temp');
 select test.check('fp_single_overload', (
   select count(*)::text from pg_proc p where p.pronamespace = 'public'::regnamespace
-     and p.proname in ('rpc_crm_custom_field_def_create', 'rpc_crm_custom_field_def_update', 'rpc_crm_custom_field_def_delete', 'crm_merge_custom_fields')), '4');
+     and p.proname in ('rpc_crm_custom_field_def_create', 'rpc_crm_custom_field_def_update', 'rpc_crm_custom_field_def_delete', 'rpc_crm_custom_field_def_reorder',
+                       'crm_merge_custom_fields', 'crm_check_custom_fields', 'crm_custom_fields_guard')), '7');
 
 select test.check('tp_select',  test.tbl_priv('authenticated', 'public.crm_custom_field_defs', 'select'), 'true');
 select test.check('tp_no_insert', test.tbl_priv('authenticated', 'public.crm_custom_field_defs', 'insert'), 'false');

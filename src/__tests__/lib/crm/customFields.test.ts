@@ -323,6 +323,23 @@ describe('定義と値の突き合わせ', () => {
     ])
   })
 
+  it('綴りだけ違うキーが複数あるときは、定義の名前のキーを読む（キーの並び順に左右されない）', () => {
+    const one = [def({ api_name: 'Rank__c' })]
+    expect(splitCustomFieldValues(one, { Rank__c: 'A', rank__C: 'old' }).defined[0].value).toBe('A')
+    expect(splitCustomFieldValues(one, { rank__C: 'old', Rank__c: 'A' }).defined[0].value).toBe('A')
+    expect(splitCustomFieldValues(one, { RANK__C: 'x', rank__C: 'old', Rank__c: 'A' }).defined[0].value).toBe('A')
+  })
+
+  it('定義の名前のキーが無いときは、綴りの違うキーを読む', () => {
+    const one = [def({ api_name: 'Rank__c' })]
+    expect(splitCustomFieldValues(one, { rank__C: 'old' }).defined[0].value).toBe('old')
+  })
+
+  it('綴りの違うキーは「定義の無い項目」に出さない', () => {
+    const one = [def({ api_name: 'Rank__c' })]
+    expect(splitCustomFieldValues(one, { Rank__c: 'A', rank__C: 'old' }).orphans).toEqual([])
+  })
+
   it('custom_fields が null・配列でも落ちない', () => {
     expect(splitCustomFieldValues(defs, null).orphans).toEqual([])
     expect(splitCustomFieldValues(defs, [1] as never).orphans).toEqual([])

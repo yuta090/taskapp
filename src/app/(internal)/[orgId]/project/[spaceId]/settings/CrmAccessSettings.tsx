@@ -265,7 +265,7 @@ function CrmAccessPanel({ orgId, spaceId, meId }: { orgId: string; spaceId: stri
             </div>
           )}
 
-          <CustomFieldDefsSettings spaceId={spaceId} />
+          <CustomFieldDefsSettings spaceId={spaceId} canRead={meId != null && (levelByUser.get(meId) ?? 'none') !== 'none'} />
         </>
       )}
     </div>

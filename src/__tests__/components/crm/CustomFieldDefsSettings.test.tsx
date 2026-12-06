@@ -38,7 +38,7 @@ function def(over: Partial<CrmCustomFieldDef>): CrmCustomFieldDef {
   }
 }
 
-function setup(defs: CrmCustomFieldDef[] = [], extra: Record<string, unknown> = {}) {
+function setup(defs: CrmCustomFieldDef[] = [], extra: Record<string, unknown> = {}, canRead = true) {
   mockDefs.mockReturnValue({
     defs,
     defsOf: (sobject: string) => defs.filter((d) => d.sobject === sobject).sort((a, b) => a.sort_order - b.sort_order),
@@ -51,7 +51,7 @@ function setup(defs: CrmCustomFieldDef[] = [], extra: Record<string, unknown> = 
     moveDef,
     ...extra,
   })
-  return render(<CustomFieldDefsSettings spaceId="space-1" />)
+  return render(<CustomFieldDefsSettings spaceId="space-1" canRead={canRead} />)
 }
 
 beforeEach(() => {
@@ -243,5 +243,25 @@ describe('CustomFieldDefsSettings — 足す', () => {
     fireEvent.click(screen.getByRole('button', { name: '追加' }))
     expect(await screen.findByText('Rank__c は既にあります')).toBeInTheDocument()
     expect((screen.getByLabelText('新しい項目の表示名') as HTMLInputElement).value).toBe('ランク')
+  })
+})
+
+describe('CRM の閲覧権限が無い管理者', () => {
+  it('「CRM の閲覧権限が必要です」を出し、種類のタブ・一覧・追加の欄は出さない。定義も取りに行かない', () => {
+    setup([def({})], {}, false)
+    const root = screen.getByTestId('crm-custom-field-defs-settings')
+    expect(within(root).getByText('項目の設定')).toBeInTheDocument()
+    expect(within(root).getByText('CRM の閲覧権限が必要です')).toBeInTheDocument()
+    expect(screen.queryByRole('tablist')).toBeNull()
+    expect(screen.queryByTestId('crm-custom-field-def-Rank__c')).toBeNull()
+    expect(screen.queryByTestId('crm-custom-field-def-add')).toBeNull()
+    expect(mockDefs).toHaveBeenCalledWith(expect.objectContaining({ spaceId: 'space-1', enabled: false }))
+  })
+
+  it('閲覧権限があれば、これまでどおり出る', () => {
+    setup([def({})])
+    expect(screen.queryByText('CRM の閲覧権限が必要です')).toBeNull()
+    expect(screen.getByRole('tablist')).toBeInTheDocument()
+    expect(mockDefs).toHaveBeenCalledWith(expect.objectContaining({ enabled: true }))
   })
 })
