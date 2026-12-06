@@ -219,3 +219,32 @@ describe('isLeadUntouched（リードの未着手 3 日超）', () => {
     expect(isLeadUntouched(lead({ created_at: '' }), '未対応', NOW)).toBe(false)
   })
 })
+
+describe('行動（Event）は抜け漏れの判定に入らない', () => {
+  const base = { isClosed: false, isPostWin: false, closeDate: '2026-12-31' }
+  // 行動に期日（activity_date）は無いが、念のため古い日付が入っていても期限切れに数えない
+  const event = (over: Partial<FollowUpTask> = {}) => todo({ sobject: 'Event', activity_date: '2026-11-01', subject: '打ち合わせ', ...over })
+
+  it('期限切れの ToDo に数えない', () => {
+    expect(detectFollowUpIssues({ ...base, tasks: [event(), todo({ activity_date: '2026-12-20' })] }, TODAY)).toEqual([])
+  })
+
+  it('行動しかない商談は「次の ToDo が未設定」のまま（行動は次の ToDo ではない）', () => {
+    expect(detectFollowUpIssues({ ...base, tasks: [event({ activity_date: null })] }, TODAY)).toEqual(['no_next_task'])
+  })
+
+  it('商談ごとにまとめるときも、行動は期限切れにしない', () => {
+    const result = followUpIssuesByOpportunity(
+      [{ id: 'o1', stage_name: '見積提出', is_closed: false, close_date: '2026-12-31' }],
+      [event(), todo({ activity_date: '2026-12-20' })],
+      [],
+      new Date('2026-12-04T03:00:00Z')
+    )
+    expect(result.get('o1')).toEqual([])
+  })
+
+  it('いちばん近い未完了の ToDo に、行動を選ばない', () => {
+    const t = todo({ activity_date: '2026-12-20', subject: 'ToDo' })
+    expect(nextOpenTodo([event(), t])).toBe(t)
+  })
+})
