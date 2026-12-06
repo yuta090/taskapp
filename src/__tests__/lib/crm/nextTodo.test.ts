@@ -55,6 +55,16 @@ describe('nextTodoSuggestion（完了したあとの「次の ToDo を作る」�
     expect(nextTodoSuggestion(done, [done])).toEqual({ who_contact_id: 'c1' })
   })
 
+  it('商談・取引先・責任者が空で account_id だけある ToDo（責任者を消した直後など）は、account_id を what_account_id に入れる', () => {
+    const done = row({ id: 'a', is_closed: true, account_id: 'ac1' })
+    expect(nextTodoSuggestion(done, [done])).toEqual({ what_account_id: 'ac1' })
+  })
+
+  it('商談つきで what_account_id が null の ToDo は、商談だけを引き継ぐ（what_account_id は渡さない）', () => {
+    const done = row({ id: 'a', is_closed: true, what_opportunity_id: 'o1', what_account_id: null, account_id: 'ac1' })
+    expect(nextTodoSuggestion(done, [done])).toEqual({ what_opportunity_id: 'o1' })
+  })
+
   it('別の関連先の未完了・同じ関連先の完了済み・行動は数えない', () => {
     const done = row({ id: 'a', is_closed: true, what_opportunity_id: 'o1' })
     const others = [

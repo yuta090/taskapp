@@ -35,6 +35,7 @@ const CARRIED_KEYS = ['what_opportunity_id', 'what_account_id', 'who_contact_id'
  * 完了した ToDo から、次の ToDo に引き継ぐ値を返す。出さないときは null。
  * - 完了した ToDo でない（行動・未完了）、商談・取引先・リードのどれも付いていない: null
  * - 同じ商談・取引先・リードに、ほかの未完了の ToDo が 1 件でもある: null
+ * - 商談・取引先・責任者・リードの値が何も無く account_id だけある: what_account_id に account_id を入れる
  * @param all 手元の ToDo（未完了の一覧でよい）。完了した ToDo 自身が入っていても数えない
  */
 export function nextTodoSuggestion(completed: NextTodoRow, all: readonly NextTodoRow[]): NextTodoRelation | null {
@@ -50,5 +51,8 @@ export function nextTodoSuggestion(completed: NextTodoRow, all: readonly NextTod
     const v = completed[k]
     if (v != null) relation[k] = v
   }
+  // 何も引き継げないとき（責任者を消した直後など、取引先が account_id にだけ残っている）は、取引先を関連先にする。
+  // 商談があるときは what_account_id を渡さない（制約 crm_activities_one_what）
+  if (Object.keys(relation).length === 0 && completed.account_id != null) relation.what_account_id = completed.account_id
   return relation
 }
