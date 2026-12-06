@@ -181,8 +181,9 @@ describe('useCrmActivities — 作る（楽観的）', () => {
 
     await waitFor(() => expect(mock.calls.some((c) => hasOp(c, 'insert'))).toBe(true))
     const payload = opArgs(mock.calls.find((c) => hasOp(c, 'insert'))!, 'insert')![0] as Record<string, unknown>
-    expect(payload).toMatchObject({ id: created.id, space_id: SPACE, org_id: ORG, sobject: 'Task', subject: '電話する', status: '未着手' })
-    for (const key of ['account_id', 'is_closed', 'completed_at', 'created_by', 'updated_at', 'who_lead_id']) expect(payload).not.toHaveProperty(key)
+    expect(payload).toMatchObject({ id: created.id, space_id: SPACE, org_id: ORG, sobject: 'Task', subject: '電話する' })
+    // 状況は選ばれなかったので送らない（既定は DB が入れる）
+    for (const key of ['status', 'account_id', 'is_closed', 'completed_at', 'created_by', 'updated_at', 'who_lead_id']) expect(payload).not.toHaveProperty(key)
 
     release({ data: { ...created, updated_at: '2030-01-01T00:00:00+09:00' }, error: null })
     await act(async () => { await promise })
@@ -213,18 +214,65 @@ describe('useCrmActivities — 作る（楽観的）', () => {
     expect(result.current.activities.map((c) => c.id)).toEqual(['old'])
   })
 
-  it('件名が空なら通信せず断る。状況が分からないときも断る', async () => {
+  it('件名が空なら通信せず断る', async () => {
     const mock = setup(() => ({ data: [], error: null }))
     const { result } = render(newClient())
     await waitFor(() => expect(mock.calls).toHaveLength(1))
     await act(async () => { await expect(result.current.createTodo({ subject: '  ' })).rejects.toThrow() })
     expect(mock.calls.some((c) => hasOp(c, 'insert'))).toBe(false)
+  })
 
-    const mock2 = setup(() => ({ data: [], error: null }))
-    const r2 = render(newClient(false))
-    await waitFor(() => expect(mock2.calls).toHaveLength(1))
-    await act(async () => { await expect(r2.result.current.createTodo({ subject: 'x' })).rejects.toThrow() })
-    expect(mock2.calls.some((c) => hasOp(c, 'insert'))).toBe(false)
+  it('状況を選んだときは、その状況を送る', async () => {
+    const mock = setup((call) => (hasOp(call, 'insert') ? { data: act1({ id: 'x', status: '進行中' }), error: null } : { data: [], error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    await act(async () => { await result.current.createTodo({ subject: 'x', status: '進行中' }) })
+    const payload = opArgs(mock.calls.find((c) => hasOp(c, 'insert'))!, 'insert')![0] as Record<string, unknown>
+    expect(payload.status).toBe('進行中')
+  })
+
+  it('手元の既定の状況が古くても、古い既定は送らず、返ってきた行（DB が決めた既定）を画面に出す', async () => {
+    // 手元は「未着手」が既定。別の人が既定を「進行中」に変えたあと
+    const mock = setup((call) => (hasOp(call, 'insert') ? { data: act1({ id: 'x', status: '進行中' }), error: null } : { data: [], error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    let created: CrmActivity | undefined
+    await act(async () => { created = await result.current.createTodo({ subject: 'x' }) })
+    const payload = opArgs(mock.calls.find((c) => hasOp(c, 'insert'))!, 'insert')![0] as Record<string, unknown>
+    expect(payload).not.toHaveProperty('status')
+    await waitFor(() => expect(result.current.activities.find((a) => a.id === payload.id)?.status).toBe('進行中'))
+    expect(created?.status).toBe('進行中')
+  })
+
+  it('状況を読めていなくても、通信して作る（既定は DB が入れる）', async () => {
+    const mock = setup((call) => (hasOp(call, 'insert') ? { data: act1({ id: 'x', status: '未着手' }), error: null } : { data: [], error: null }))
+    const { result } = render(newClient(false))
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    await act(async () => { await result.current.createTodo({ subject: 'x' }) })
+    const insert = mock.calls.find((c) => hasOp(c, 'insert'))!
+    const payload = opArgs(insert, 'insert')![0] as Record<string, unknown>
+    expect(payload).not.toHaveProperty('status')
+    await waitFor(() => expect(result.current.activities.find((a) => a.id === payload.id)?.status).toBe('未着手'))
+  })
+
+  it('返事が遅れて届いても、通信中に直した状況は上書きしない', async () => {
+    const d = deferred()
+    setup((call) => {
+      if (hasOp(call, 'insert')) return d.promise
+      if (hasOp(call, 'update')) return new Promise(() => {})
+      return { data: [], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    let promise: Promise<CrmActivity> | undefined
+    act(() => { promise = result.current.createTodo({ subject: 'x' }) })
+    await waitFor(() => expect(result.current.activities).toHaveLength(1))
+    const created = result.current.activities[0]
+    act(() => { void result.current.updateActivity(created.id, { status: '完了' }).catch(() => {}) })
+    await waitFor(() => expect(result.current.activities[0].status).toBe('完了'))
+    d.resolve({ data: { ...created, status: '進行中', is_closed: false }, error: null })
+    await act(async () => { await promise })
+    expect(result.current.activities[0].status).toBe('完了')
   })
 
   it('空白だけの項目は null にして送り、件名は前後の空白を取る', async () => {

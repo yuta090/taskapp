@@ -24,6 +24,9 @@ vi.mock('@/components/crm/CustomFieldDefsSettings', () => ({
     <div data-testid="custom-field-defs-stub" data-can-read={String(canRead)} />
   ),
 }))
+vi.mock('@/components/crm/PicklistSettings', () => ({
+  PicklistSettings: ({ canRead }: { canRead: boolean }) => <div data-testid="picklist-settings-stub" data-can-read={String(canRead)} />,
+}))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 
 const ME = 'user-me'
@@ -111,6 +114,18 @@ describe('CrmAccessSettings — 項目の設定に渡す閲覧権限', () => {
   it('自分にチェックが無い管理者は canRead=false', () => {
     setup({ rows: [{ user_id: 'u-yamada', can_write: true }] })
     expect(screen.getByTestId('custom-field-defs-stub')).toHaveAttribute('data-can-read', 'false')
+  })
+})
+
+describe('CrmAccessSettings — 選択肢の設定に渡す閲覧権限', () => {
+  it('自分にチェック（見る以上）があれば canRead=true', () => {
+    setup({ rows: [{ user_id: ME, can_write: false }] })
+    expect(screen.getByTestId('picklist-settings-stub')).toHaveAttribute('data-can-read', 'true')
+  })
+
+  it('自分にチェックが無い管理者は canRead=false', () => {
+    setup({ rows: [{ user_id: 'u-yamada', can_write: true }] })
+    expect(screen.getByTestId('picklist-settings-stub')).toHaveAttribute('data-can-read', 'false')
   })
 })
 

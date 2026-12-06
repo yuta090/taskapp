@@ -304,10 +304,13 @@ export function useCrmActivities({
       const subject = input.subject.trim()
       if (subject === '') throw new Error('件名を入力してください')
 
+      // 状況は、選ばれたときだけ送る。選ばれなければ送らず、DB のトリガーが今の既定の状況を入れる
+      // （手元の既定は古いことがある。別の人が既定を変えたあとも、古い既定を送って断られないため）。
+      // 手元の行には、読めている既定の状況を仮に入れ、返事が来たら DB が決めた値に差し替える
+      const chosenStatus = sobject === 'Task' ? ((input as CreateTodoInput).status ?? null) : null
       let statusName: string | null = null
       if (sobject === 'Task') {
-        statusName = (input as CreateTodoInput).status ?? defaultTodoStatusOf(statusesNow())?.api_name ?? null
-        if (!statusName) throw new Error('状況を読み込めていません。少し待ってからもう一度お試しください')
+        statusName = chosenStatus ?? defaultTodoStatusOf(statusesNow())?.api_name ?? null
       } else {
         const event = input as CreateEventInput
         if (!event.start_at || !event.end_at) throw new Error('開始と終了を入力してください')
@@ -322,7 +325,7 @@ export function useCrmActivities({
         space_id: spaceId,
         org_id: orgId,
         sobject,
-        ...(sobject === 'Task' ? { status: statusName } : {}),
+        ...(chosenStatus ? { status: chosenStatus } : {}),
       }
 
       const closed = sobject === 'Task' ? (statusesNow().find((s) => s.api_name === statusName)?.is_closed ?? false) : false
@@ -336,7 +339,6 @@ export function useCrmActivities({
         what_account_id: null,
         what_opportunity_id: null,
         activity_date: null,
-        status: null,
         priority: null,
         task_subtype: null,
         call_type: null,
@@ -349,6 +351,7 @@ export function useCrmActivities({
         ...payload,
         id,
         subject,
+        status: statusName,
         account_id: accountOf({
           what_account_id: payload.what_account_id ?? null,
           what_opportunity_id: payload.what_opportunity_id ?? null,
@@ -379,10 +382,13 @@ export function useCrmActivities({
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? fallback)
       }
 
+      // 更新時刻などに加え、選ばれなかった状況は DB が決めた値を取り込む（通信中に状況を直していたら、その値を残す）
       const serverOwned = pickServerOwned(created as CrmActivity)
-      replaceRow(id, (r) => ({ ...r, ...serverOwned }))
+      const serverStatus = (created as CrmActivity).status
+      const adoptStatus = sobject === 'Task' && !chosenStatus && serverStatus !== undefined
+      replaceRow(id, (r) => ({ ...r, ...serverOwned, ...(adoptStatus && r.status === optimistic.status ? { status: serverStatus } : {}) }))
       void markListStale(neverLoaded)
-      return { ...optimistic, ...serverOwned }
+      return { ...optimistic, ...serverOwned, ...(adoptStatus ? { status: serverStatus } : {}) }
     },
     [spaceId, orgId, meId, supabase, statusesNow, accountOf, patchList, patchOpen, replaceRow, cancelInFlightList, markListStale]
   )

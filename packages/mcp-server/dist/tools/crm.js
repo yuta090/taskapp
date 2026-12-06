@@ -299,6 +299,10 @@ function mapWriteError(error, context) {
             if (message.includes('lead already converted')) {
                 return new ToolUserError('取引開始済みのリードには、ToDo を付けられません', 409, { cause: error });
             }
+            // 無効にしたフェーズへ商談を置こうとした（設定画面で無効にしたもの）
+            if (message.includes('is not active')) {
+                return new ToolUserError('このフェーズは無効です。有効なフェーズを指定してください', 400, { cause: error });
+            }
             if (message.includes('does not match is_converted')) {
                 return new ToolUserError('この値は設定できません。取引開始済みの状況へ変えるには crm_convert_lead を使ってください', 400, { cause: error });
             }

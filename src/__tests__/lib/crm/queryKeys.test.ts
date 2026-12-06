@@ -53,3 +53,34 @@ describe('カスタム項目のキー', () => {
     expect(crmCustomFieldListKeys(S, 'Task')).toEqual([crmQueryKeys.activities(S), crmQueryKeys.openActivities(S)])
   })
 })
+
+describe('選択肢（フェーズ・リード状況・ToDo の状況）のキー', () => {
+  const S = 'space-1'
+  it('古い順のまま IndexedDB に残ったキャッシュを使わないよう、版が v1 ではない', () => {
+    expect(crmQueryKeys.opportunityStages(S)).not.toEqual(['crm', 'opportunity-stages', S, 'v1'])
+    expect(crmQueryKeys.leadStatuses(S)).not.toEqual(['crm', 'lead-statuses', S, 'v1'])
+    expect(crmQueryKeys.taskStatuses(S)).not.toEqual(['crm', 'task-statuses', S, 'v1'])
+  })
+  it('横断検索のキーの先頭（space まで）は、その space の横断検索すべてに当たり、種類別のサーバー検索には当たらない', () => {
+    const prefix = crmQueryKeys.globalSearchAll(S)
+    expect(crmQueryKeys.globalSearch(S, 'abc').slice(0, prefix.length)).toEqual([...prefix])
+    expect(crmQueryKeys.search('leads', S, 'abc').slice(0, prefix.length)).not.toEqual([...prefix])
+  })
+  it('設定画面専用の選択肢のキーは、ほかの画面が読む選択肢のキーと、どちらの向きでも先頭が重ならない', () => {
+    const pairs = [
+      [crmQueryKeys.picklistSettings('stage', S), crmQueryKeys.opportunityStages(S)],
+      [crmQueryKeys.picklistSettings('lead_status', S), crmQueryKeys.leadStatuses(S)],
+      [crmQueryKeys.picklistSettings('task_status', S), crmQueryKeys.taskStatuses(S)],
+    ] as const
+    for (const [settings, shared] of pairs) {
+      expect(settings.slice(0, shared.length)).not.toEqual([...shared])
+      expect(shared.slice(0, settings.length)).not.toEqual([...settings])
+    }
+    expect(crmQueryKeys.picklistSettings('stage', S)).not.toEqual(crmQueryKeys.picklistSettings('lead_status', S))
+  })
+  it('サーバー検索のキーの先頭（種類・space まで）は、その種類の検索結果すべてに当たる', () => {
+    const prefix = crmQueryKeys.searchOf('leads', S)
+    expect(crmQueryKeys.search('leads', S, 'abc', 'converted').slice(0, prefix.length)).toEqual([...prefix])
+    expect(crmQueryKeys.search('opportunities', S, 'abc').slice(0, prefix.length)).not.toEqual([...prefix])
+  })
+})

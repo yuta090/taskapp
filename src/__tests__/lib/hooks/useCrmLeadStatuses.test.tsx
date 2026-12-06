@@ -78,4 +78,11 @@ describe('useCrmLeadStatuses', () => {
     expect(result.current.statuses).toBe(first)
     expect(result.current.defaultStatus).toBeNull()
   })
+
+  it('並べ替えの RPC が比べる並びと同じ order by sort_order, api_name で読む（設定画面と同じキャッシュのため）', async () => {
+    const mock = setup(() => ({ data: [], error: null }))
+    render(newClient())
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    expect(mock.calls[0].ops.filter((o) => o.op === 'order').map((o) => o.args[0])).toEqual(['sort_order', 'api_name'])
+  })
 })
