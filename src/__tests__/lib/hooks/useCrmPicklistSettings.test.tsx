@@ -42,7 +42,9 @@ const KEYS: Record<PicklistKind, (s: string) => readonly unknown[]> = {
 }
 
 function setup(kind: PicklistKind, rows: Row[], extra: (qc: QueryClient) => void = () => {}) {
-  const mock = makeSupabaseMock(() => ({ data: rows, error: null }))
+  // db: 「DB の今の中身」（一覧の取得・並べ替えの前の並びの読み取りは、ここから返す）
+  const db = { rows }
+  const mock = makeSupabaseMock(() => ({ data: [...db.rows].sort((x, y) => x.sort_order - y.sort_order || x.api_name.localeCompare(y.api_name)), error: null }))
   mocks.client = mock.client
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   qc.setQueryData(KEYS[kind](SPACE), rows)
@@ -51,12 +53,57 @@ function setup(kind: PicklistKind, rows: Row[], extra: (qc: QueryClient) => void
   const { result } = renderHook(() => useCrmPicklistSettings({ spaceId: SPACE, kind, enabled: false }), { wrapper })
   const cached = () => qc.getQueryData<Row[]>(KEYS[kind](SPACE)) ?? []
   const order = () => [...cached()].sort((a, b) => a.sort_order - b.sort_order).map((r) => r.id)
-  return { mock, qc, result, cached, order }
+  return { mock, qc, result, cached, order, db }
 }
 
 /** 非同期の続きが進むまで、マイクロタスクを何回か回す */
 const flush = async () => {
   for (let i = 0; i < 20; i++) await Promise.resolve()
+}
+
+/**
+ * 「DB」を真似る RPC の受け口。足す・消す・並べ替えを db.rows に反映する。
+ * 並べ替えは、渡された p_prev_ids が DB の今の並びと違えば 40001 を返す（本物と同じ）。
+ * hold した RPC は、release するまで返事を返さない。
+ */
+function installFakeDb(mock: ReturnType<typeof setup>['mock'], db: { rows: Row[] }) {
+  const gates = new Map<string, { promise: Promise<void>; open: () => void }>()
+  const sorted = () => [...db.rows].sort((x, y) => x.sort_order - y.sort_order || x.api_name.localeCompare(y.api_name))
+  const renumber = (rows: Row[]) => rows.map((r, i) => ({ ...r, sort_order: i + 1 }))
+  mock.setRpc(async (name, rawArgs) => {
+    const gate = gates.get(name)
+    if (gate) await gate.promise
+    const args = rawArgs as Record<string, unknown>
+    if (name === 'rpc_crm_stage_create') {
+      const row = stage('d', db.rows.length + 1)
+      db.rows = [...db.rows, row]
+      return { data: row, error: null }
+    }
+    if (name === 'rpc_crm_stage_delete') {
+      db.rows = renumber(sorted().filter((r) => r.id !== args.p_id))
+      return { data: null, error: null }
+    }
+    if (name === 'rpc_crm_stage_reorder') {
+      const current = sorted().map((r) => r.id)
+      if (JSON.stringify(args.p_prev_ids) !== JSON.stringify(current)) {
+        return { data: null, error: { code: '40001', message: 'picklist: ほかの操作で並びが変わっています' } }
+      }
+      db.rows = renumber((args.p_ids as string[]).map((id) => db.rows.find((r) => r.id === id) as Row))
+      return { data: [], error: null }
+    }
+    return { data: null, error: null }
+  })
+  return {
+    hold(name: string) {
+      let open!: () => void
+      const promise = new Promise<void>((resolve) => (open = resolve))
+      gates.set(name, { promise, open })
+    },
+    release(name: string) {
+      gates.get(name)?.open()
+      gates.delete(name)
+    },
+  }
 }
 
 const stages = () => [stage('a', 1, { is_default: true }), stage('b', 2), stage('c', 3)]
@@ -93,8 +140,9 @@ describe('useCrmPicklistSettings.moveRow', () => {
     expect(mock.rpcCalls).toHaveLength(0)
   })
 
-  it('先に画面へ反映し、失敗したら元の並びへ戻して例外を投げる', async () => {
-    const { mock, result, order } = setup('stage', stages())
+  it('先に画面へ反映し、失敗したら例外を投げて、保存が終わったとき一覧を取り直す（前の並びへは戻さない）', async () => {
+    const { mock, qc, result, order } = setup('stage', stages())
+    const invalidate = vi.spyOn(qc, 'invalidateQueries')
     let settle!: (r: MockResult) => void
     mock.setRpc(() => new Promise<MockResult>((resolve) => (settle = resolve)))
     let promise!: Promise<void>
@@ -109,10 +157,10 @@ describe('useCrmPicklistSettings.moveRow', () => {
       await caught
     })
     expect(await caught).toMatchObject({ code: '42501' })
-    expect(order()).toEqual(['a', 'b', 'c'])
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunityStages(SPACE) })
   })
-  it('今の並びが画面の見ていた並びと違えば（40001）、元の並びへ戻し、一覧を取り直し、例外を投げる', async () => {
-    const { mock, qc, result, order } = setup('stage', stages())
+  it('今の並びが読んだ並びと違えば（40001）、例外を投げて、一覧を取り直す', async () => {
+    const { mock, qc, result } = setup('stage', stages())
     const invalidate = vi.spyOn(qc, 'invalidateQueries')
     mock.setRpc(() => ({ data: null, error: { code: '40001', message: 'picklist: ほかの操作で並びが変わっています。読み込み直してからもう一度並べ替えてください' } }))
     let caught: unknown
@@ -120,14 +168,13 @@ describe('useCrmPicklistSettings.moveRow', () => {
       await result.current.moveRow('c', 'up').catch((e) => (caught = e))
     })
     expect(caught).toMatchObject({ code: '40001' })
-    expect(order()).toEqual(['a', 'b', 'c'])
     expect(invalidate).toHaveBeenCalledWith({ queryKey: crmQueryKeys.opportunityStages(SPACE) })
   })
 
-  it('続けて 2 回並べ替えると、2 回目は 1 回目が終わってから、1 回目の結果の並びを「見ていた並び」として渡す（1 つずつ送る）', async () => {
-    const { mock, result, order } = setup('stage', stages())
-    const settles: Array<(r: MockResult) => void> = []
-    mock.setRpc(() => new Promise<MockResult>((resolve) => settles.push(resolve)))
+  it('続けて 2 回並べ替えると、画面はどちらもすぐ動き、2 回目は 1 回目が済んだあとの DB の並びを「読んだ並び」として渡す（1 つずつ送る）', async () => {
+    const { mock, db, result, order } = setup('stage', stages())
+    const fake = installFakeDb(mock, db)
+    fake.hold('rpc_crm_stage_reorder')
     let first!: Promise<void>
     let second!: Promise<void>
     await act(async () => {
@@ -135,57 +182,85 @@ describe('useCrmPicklistSettings.moveRow', () => {
       second = result.current.moveRow('c', 'up')
       await flush()
     })
-    // 2 回目の並びは、1 回目が終わるまで決めない（間に足す・消すが入っても、その結果の並びで送るため）
+    // 画面は 2 回ともすぐ動く。送るのは 1 つずつ
+    expect(order()).toEqual(['c', 'a', 'b'])
     expect(mock.rpcCalls).toHaveLength(1)
-    expect(order()).toEqual(['a', 'c', 'b'])
+    expect(mock.rpcCalls[0].args).toEqual({ p_space: SPACE, p_ids: ['a', 'c', 'b'], p_prev_ids: ['a', 'b', 'c'] })
     await act(async () => {
-      settles[0]({ data: [], error: null })
+      fake.release('rpc_crm_stage_reorder')
       await first
       await flush()
     })
     expect(mock.rpcCalls).toHaveLength(2)
-    expect(order()).toEqual(['c', 'a', 'b'])
     expect(mock.rpcCalls[1].args).toEqual({ p_space: SPACE, p_ids: ['c', 'a', 'b'], p_prev_ids: ['a', 'c', 'b'] })
     await act(async () => {
-      settles[1]({ data: [], error: null })
       await second
     })
+    expect(db.rows.sort((x, y) => x.sort_order - y.sort_order).map((r) => r.id)).toEqual(['c', 'a', 'b'])
   })
 
-  it('足す通信の返事を待っている間に並べ替えても、並べ替えは足した行を含む並びで送る（40001 にならない）', async () => {
-    const { mock, result, order } = setup('stage', stages())
-    const created = stage('d', 4)
-    let settleCreate!: (r: MockResult) => void
-    mock.setRpc((name) => {
-      if (name === 'rpc_crm_stage_create') return new Promise<MockResult>((resolve) => (settleCreate = resolve))
-      return { data: [], error: null }
-    })
+  it('足す通信の返事を待っている間に「並べ替え → 消す」と押しても、並べ替えは消す前の DB の並び（足した行・消す行を含む）で送る（40001 にならない）', async () => {
+    const { mock, db, result, order } = setup('stage', stages())
+    const fake = installFakeDb(mock, db)
+    fake.hold('rpc_crm_stage_create')
     let create!: Promise<unknown>
     let move!: Promise<void>
+    let del!: Promise<void>
     await act(async () => {
       create = result.current.createRow({ apiName: 'd', label: 'd' })
-      move = result.current.moveRow('c', 'down')
+      move = result.current.moveRow('c', 'up')
+      del = result.current.deleteRow('b')
       await flush()
     })
-    // 足す通信の返事がまだ。並べ替えは送っていない
+    // 画面は、並べ替えも消すもすぐ反映する（まだ何も DB に届いていない）
     expect(mock.rpcCalls.map((c) => c.name)).toEqual(['rpc_crm_stage_create'])
+    expect(order()).toEqual(['a', 'c'])
     await act(async () => {
-      settleCreate({ data: created, error: null })
+      fake.release('rpc_crm_stage_create')
       await create
       await move
+      await del
     })
-    expect(mock.rpcCalls.map((c) => c.name)).toEqual(['rpc_crm_stage_create', 'rpc_crm_stage_reorder'])
-    expect(mock.rpcCalls[1].args).toEqual({ p_space: SPACE, p_ids: ['a', 'b', 'd', 'c'], p_prev_ids: ['a', 'b', 'c', 'd'] })
-    expect(order()).toEqual(['a', 'b', 'd', 'c'])
+    expect(mock.rpcCalls.map((c) => c.name)).toEqual(['rpc_crm_stage_create', 'rpc_crm_stage_reorder', 'rpc_crm_stage_delete'])
+    expect(mock.rpcCalls[1].args).toEqual({ p_space: SPACE, p_ids: ['a', 'c', 'b', 'd'], p_prev_ids: ['a', 'b', 'c', 'd'] })
+    expect(db.rows.sort((x, y) => x.sort_order - y.sort_order).map((r) => r.id)).toEqual(['a', 'c', 'd'])
+  })
+
+  it('並べ替えが失敗しても（別の人が先に並べ替えていた）、次の並べ替えは失敗した並びではなく、DB の今の並びで送る', async () => {
+    const { mock, db, result } = setup('stage', stages())
+    const fake = installFakeDb(mock, db)
+    fake.hold('rpc_crm_stage_reorder')
+    let first!: Promise<void>
+    let second!: Promise<void>
+    let caught: unknown
+    await act(async () => {
+      first = result.current.moveRow('c', 'up').catch((e) => {
+        caught = e
+      })
+      second = result.current.moveRow('a', 'up')
+      await flush()
+    })
+    // 通信の途中で、別の人が a と b を入れ替えた（DB は b, a, c になる）
+    db.rows = [stage('b', 1), stage('a', 2, { is_default: true }), stage('c', 3)]
+    await act(async () => {
+      fake.release('rpc_crm_stage_reorder')
+      await first
+      await flush()
+    })
+    expect(caught).toMatchObject({ code: '40001' })
+    // 2 回目は DB の今の並び（b, a, c）を読み、そこから a を上へ
+    expect(mock.rpcCalls).toHaveLength(2)
+    expect(mock.rpcCalls[1].args).toEqual({ p_space: SPACE, p_ids: ['a', 'b', 'c'], p_prev_ids: ['b', 'a', 'c'] })
+    await act(async () => {
+      await second
+    })
+    expect(db.rows.sort((x, y) => x.sort_order - y.sort_order).map((r) => r.id)).toEqual(['a', 'b', 'c'])
   })
 
   it('端の並べ替え（何もしない）が間に入っても、あとの保存は前の保存が終わるまで送らない（追い越さない）', async () => {
-    const { mock, result } = setup('stage', stages())
-    let settleCreate!: (r: MockResult) => void
-    mock.setRpc((name) => {
-      if (name === 'rpc_crm_stage_create') return new Promise<MockResult>((resolve) => (settleCreate = resolve))
-      return { data: [], error: null }
-    })
+    const { mock, db, result } = setup('stage', stages())
+    const fake = installFakeDb(mock, db)
+    fake.hold('rpc_crm_stage_create')
     let create!: Promise<unknown>
     let noop!: Promise<void>
     let later!: Promise<void>
@@ -197,7 +272,7 @@ describe('useCrmPicklistSettings.moveRow', () => {
     })
     expect(mock.rpcCalls.map((c) => c.name)).toEqual(['rpc_crm_stage_create'])
     await act(async () => {
-      settleCreate({ data: stage('d', 4), error: null })
+      fake.release('rpc_crm_stage_create')
       await create
       await noop
       await later

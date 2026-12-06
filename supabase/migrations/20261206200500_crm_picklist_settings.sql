@@ -79,7 +79,9 @@ declare
   v_name text;
 begin
   set local lock_timeout = '3s';
-  foreach v_name in array array['crm_opportunities', 'crm_leads', 'crm_activities'] loop
+  -- 順番はリードの変換（リード → 商談 → 活動の順に書く）と同じ。逆に取ると、再実行のときに変換とデッドロックする
+  -- （設定の関数は 1 つの表しか押さえないので、ほかの順序とは交わらない）
+  foreach v_name in array array['crm_leads', 'crm_opportunities', 'crm_activities'] loop
     execute format('lock table public.%I in share row exclusive mode', v_name);
   end loop;
 end $$;

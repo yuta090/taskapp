@@ -59,7 +59,7 @@ export interface UseCrmPicklistSettingsResult {
   updateRow: (id: string, patch: UpdatePicklistRowPatch) => Promise<void>
   /** 消す（使われていないものだけ）。先に画面から消し、失敗したら戻して例外 */
   deleteRow: (id: string) => Promise<void>
-  /** 1 つ上げる・下げる。先に画面へ反映し、失敗したら戻して例外 */
+  /** 1 つ上げる・下げる。先に画面へ反映する。送る並びは前の保存が終わってから DB で読み直す。失敗したら例外（画面は取り直して DB に合わせる） */
   moveRow: (id: string, direction: 'up' | 'down') => Promise<void>
 }
 
@@ -373,31 +373,37 @@ export function useCrmPicklistSettings({
       const slot = takeSlot(queueKey)
       try {
         await cancelInFlightList()
-        // 前の保存（足す・消すなど）が終わって一覧に反映されてから、並びを決める
-        // （先に決めると、足した行が抜けた並びを p_prev_ids に渡して 40001 で断られる）
+        // 画面には押した時点ですぐ反映する（見せるだけ。DB に送る並びには使わない）
+        const shown = sortPicklistRows(queryClient.getQueryData<PicklistRow[]>(queryKey) ?? EMPTY_ROWS).map((r) => r.id)
+        const shownIds = moveId(shown, id, direction)
+        if (shownIds) {
+          const orderOf = new Map(shownIds.map((rid, i) => [rid, i + 1]))
+          patchList((list) => list.map((r) => (orderOf.has(r.id) ? { ...r, sort_order: orderOf.get(r.id) as number } : r)))
+        }
+
+        // 前の保存（足す・消す・並べ替える）が終わってから、DB の今の並びを読み、それを基に並べ替える。
+        // 手元の一覧は、あとの保存の先取り（消した行が無い）や失敗した並びを含むので、送る並びには使わない
         await slot.previous
-        const sorted = sortPicklistRows(queryClient.getQueryData<PicklistRow[]>(queryKey) ?? EMPTY_ROWS)
-        const seenIds = sorted.map((r) => r.id)
+        const { data: dbRows, error: readError } = await supabase
+          .from(TABLES[kind])
+          .select('id')
+          .eq('space_id', spaceId)
+          .order('sort_order', { ascending: true })
+          .order('api_name', { ascending: true })
+        if (readError) throw readError
+        const seenIds = ((dbRows ?? []) as Array<{ id: string }>).map((r) => r.id)
         const ids = moveId(seenIds, id, direction)
         if (!ids) return
 
         // 全件の id を新しい順に並べて、1 回の RPC で並べ替える（DB は 1 から振り直す。途中で止まって半端な並びにならない）
-        // 画面が見ていた並び（p_prev_ids）も渡す。DB の今の並びと違えば 40001 で断られる（別の人が並べ替えた・追加した）
-        const before = new Map(sorted.map((r) => [r.id, r.sort_order]))
-        const orderOf = new Map(ids.map((rid, i) => [rid, i + 1]))
-        patchList((list) => list.map((r) => (orderOf.has(r.id) ? { ...r, sort_order: orderOf.get(r.id) as number } : r)))
-
+        // 読んだ並び（p_prev_ids）も渡す。そのあいだにほかの人が並べ替えた・足した・消したなら、DB が 40001 で断る
         const { error: rpcError } = await supabase.rpc(`${RPC_PREFIX[kind]}_reorder`, {
           p_space: spaceId,
           p_ids: ids,
           p_prev_ids: seenIds,
         })
-        if (rpcError) {
-          if (slot.isNewest()) {
-            patchList((list) => list.map((r) => (before.has(r.id) ? { ...r, sort_order: before.get(r.id) as number } : r)))
-          }
-          throw rpcError
-        }
+        // 失敗したときは前の並びに戻さない（前の値は古いことがある）。保存が全部終わったとき、DB の並びに取り直す
+        if (rpcError) throw rpcError
       } finally {
         settle(slot)
       }

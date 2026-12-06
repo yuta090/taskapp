@@ -550,6 +550,8 @@ select test.check('bf_setup_access', test.pg(format(
   'insert into public.crm_space_access (space_id, org_id, user_id, can_write) values (%L, %L, %L, true)', :'S5', :'O1', :'sadm')), 'rows:1');
 select test.check('bf_before', test.pg(format('select count(*) from public.crm_lead_statuses where space_id = %L', :'S5')), '0');
 \i :target_migration
+-- さらに後続の PR13（選択肢の設定）も流し直す（リードのトリガー関数・変換の本体の最終の定義に戻す）
+\i :picklist_migration
 select test.check('bf_after', test.pg(format('select count(*) from public.crm_lead_statuses where space_id = %L', :'S5')), '4');
 select test.check('bf_after_default', test.pg(format(
   'select api_name from public.crm_lead_statuses where space_id = %L and is_default', :'S5')), '未対応');
@@ -605,7 +607,7 @@ select test.check('fp_service_role_crm_functions', (
      and has_function_privilege('service_role', p.oid, 'execute')), 'crm_authorize,crm_check_custom_fields,crm_confirm_delete,crm_consume_write_quota,crm_dry_run_delete,crm_merge_custom_fields,crm_owner_eligible,crm_update_record,rpc_crm_import,rpc_crm_lead_convert_as');
 select test.check('fp_definer_three', (select string_agg(format('%s:%s:%s', p.proname, p.prosecdef, array_to_string(p.proconfig, ';')), ',' order by p.proname collate "C")
   from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname like '%crm_lead_convert%'),
-  '_crm_lead_convert_impl:t:search_path=public,rpc_crm_lead_convert:t:search_path=public,rpc_crm_lead_convert_as:t:search_path=public');
+  '_crm_lead_convert_impl:t:search_path=pg_catalog, pg_temp,rpc_crm_lead_convert:t:search_path=public,rpc_crm_lead_convert_as:t:search_path=public');
 
 select test.check('tp_select',  test.tbl_priv('authenticated', 'public.crm_leads', 'select'), 'true');
 select test.check('tp_delete',  test.tbl_priv('authenticated', 'public.crm_leads', 'delete'), 'true');
