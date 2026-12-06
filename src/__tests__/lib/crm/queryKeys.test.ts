@@ -84,3 +84,9 @@ describe('選択肢（フェーズ・リード状況・ToDo の状況）のキ�
     expect(crmQueryKeys.search('opportunities', S, 'abc').slice(0, prefix.length)).not.toEqual([...prefix])
   })
 })
+
+describe('未完了の ToDo の一覧のキー', () => {
+  it('形を { rows, truncated } に変えたので、保存済みの古い配列（v1）とは別のキーになる', () => {
+    expect(crmQueryKeys.openActivities('s1')).toEqual(['crm', 'activities-open', 's1', 'v2'])
+  })
+})
