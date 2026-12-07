@@ -1,12 +1,13 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { focusManager, hashKey, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { hashKey, useQuery, useQueryClient } from '@tanstack/react-query'
+import type { QueryKey } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
-import { getFetchTracker, refetchAfter } from '@/lib/crm/fetchTracker'
-import { useFetchStamp } from '@/lib/hooks/useFetchStamp'
+import { refetchAfter } from '@/lib/crm/fetchTracker'
+import { useSettledFetch } from '@/lib/hooks/useFetchEpoch'
 
 interface CrossSpaceRow {
   id: string
@@ -21,22 +22,33 @@ export interface CrossSpaceInfo {
   ok: boolean
 }
 
+/** 確認済みの表（どの query のものか）と、いまも対象に残っている space */
+interface Kept {
+  orgId: string | null
+  queryKey: QueryKey
+  hash: string
+  retained: string[]
+}
+
+const sameIds = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((id, i) => id === b[i])
+
 /**
  * 横断の顧客一覧の対象にする space の名前と、対象にしてよいか（この組織・アーカイブしていない）。
  * チェックのある space の id 群を 1 本の select で読む。space_memberships（所属）は経由しない:
  * 所属していない社内メンバーも、チェックがあれば取引先を読めて、組織の space の行は読める（spaces の RLS）ため。
  * enabled=false の間は取りに行かず、info は null。
- * refreshOnOpen（横断の顧客一覧）: 開いたときとタブに戻ったときに必ず取り直す（別のタブでのアーカイブを、手元の新しい値で見落とさない）。
- * 開いたあとに始まった取得が成功するまでは、手元の値（LeftNav が先に取ったもの・復元したもの）を info にしない。
- * 確認が済んだ表だけを持ち、現在の組み合わせが確認できるまでは、直前に確認した表を使う（isPlaceholder。
- * 前の表に無い space は、名前が取れるまで info に無い）。確認した表が無ければ info は null。
- * 失敗は isError（手元の値が残っていても true）。LeftNav は既定のまま。
+ * epoch（横断の顧客一覧）: 基準時刻。epoch 以後に始まった取得が成功するまでは、手元の値（LeftNav が先に取ったもの・
+ * 復元したもの・前に同じ組み合わせで取ったもの）を info にしない。epoch を進める側（開いた・フォーカス復帰・読み直し・
+ * 組み合わせが変わった）が決める。進めたとき、epoch より前に始まった進行中の取得は取り消して取り直し、後に始まったものには相乗りする。
+ * 確認が済むまでは、直前に確認した表のうち、いまも対象に残っている space の行だけを使う（isPlaceholder。
+ * 新しく入った space は、確認が済むまで info に無い）。確認した表が無ければ info は null。
+ * isError は、最新の epoch 以後の取得が失敗したときだけ true（古い取得の失敗は引きずらない）。LeftNav は epoch なし（既定のまま）。
  */
 export function useCrmCrossSpaces(
   orgId: string | null,
   spaceIds: readonly string[],
   enabled: boolean,
-  { refreshOnOpen = false }: { refreshOnOpen?: boolean } = {}
+  { epoch }: { epoch?: number } = {}
 ) {
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null)
   if (supabaseRef.current == null) supabaseRef.current = createClient()
@@ -46,10 +58,12 @@ export function useCrmCrossSpaces(
   const idsKey = useMemo(() => Array.from(new Set(spaceIds)).sort().join(','), [spaceIds])
   const ids = useMemo(() => (idsKey ? idsKey.split(',') : []), [idsKey])
   const active = !!orgId && enabled && ids.length > 0
+  const withEpoch = epoch !== undefined
 
   const queryClient = useQueryClient()
   const queryKey = crmQueryKeys.crossSpaces(orgId ?? '', ids)
-  const { data, isLoadingError, isError, dataUpdatedAt, refetch } = useQuery<CrossSpaceRow[]>({
+  const keyHash = hashKey(queryKey)
+  const { data, isLoadingError, isError, refetch } = useQuery<CrossSpaceRow[]>({
     queryKey,
     queryFn: async () => {
       const { data: rows, error } = await supabase.from('spaces').select('id, name, org_id, archived_at').in('id', ids)
@@ -57,46 +71,44 @@ export function useCrmCrossSpaces(
       return (rows ?? []) as CrossSpaceRow[]
     },
     enabled: active,
-    // 開いたとき・タブに戻ったときの取り直しは、下の effect が自分で行う（きっかけより前に始まった取得に相乗りしないため）
-    ...(refreshOnOpen ? { refetchOnMount: false as const, refetchOnWindowFocus: false as const } : {}),
+    // epoch があるときの取得は、下の effect が epoch 以後に始まるように起こす（自動の再取得で古い取得に相乗りしない）
+    ...(withEpoch ? { refetchOnMount: false as const, refetchOnWindowFocus: false as const } : {}),
   })
 
-  // 確認のきっかけ: 開いたとき（この画面がこの組織で始まったとき）とタブに戻ったとき。
-  // きっかけより後に始まった取得の結果だけを確認として認める。進行中の取得が前に始まったものなら取り消して取り直し、
-  // 後に始まったもの（この画面の自動取得など）なら新しく送らずそれを待つ
-  const keyHash = hashKey(queryKey)
-  const openStamp = useFetchStamp(queryClient, refreshOnOpen ? (orgId ?? '') : null)
-  const confirmed =
-    refreshOnOpen && active && data !== undefined && dataUpdatedAt >= 0 && getFetchTracker(queryClient).succeededAfter(keyHash, openStamp)
-  // 確認が済んだ表（直前までの組み合わせのものを含む）。確認できていない現在の組み合わせの手元の値は入れない
-  const [kept, setKept] = useState<{ orgId: string | null; data: CrossSpaceRow[] } | null>(null)
-  if (refreshOnOpen) {
-    if (!active) {
-      if (kept) setKept(null)
-    } else if (confirmed && data && (kept?.data !== data || kept.orgId !== orgId)) {
-      setKept({ orgId, data })
-    } else if (kept && kept.orgId !== orgId) {
-      setKept(null)
-    }
-  }
+  // epoch が進んだ・組み合わせが変わったとき、epoch 以後に始まった取得にする
   useEffect(() => {
-    if (!refreshOnOpen || !active) return
-    void refetchAfter(queryClient, queryKey, openStamp, (options) => refetch(options))
+    if (!withEpoch || !active) return
+    void refetchAfter(queryClient, queryKey, epoch, (options) => refetch(options))
     // queryKey は keyHash から決まる
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshOnOpen, active, keyHash, openStamp, queryClient, refetch])
-  useEffect(() => {
-    if (!refreshOnOpen || !active) return
-    return focusManager.subscribe((focused) => {
-      if (!focused) return
-      void refetchAfter(queryClient, queryKey, getFetchTracker(queryClient).seq(), (options) => refetch(options))
-    })
-    // queryKey は keyHash から決まる
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshOnOpen, active, keyHash, queryClient, refetch])
+  }, [withEpoch, active, keyHash, epoch, queryClient, refetch])
 
-  const shown = refreshOnOpen ? (confirmed ? data : kept?.orgId === orgId ? kept.data : undefined) : data
-  const isPlaceholder = refreshOnOpen && active && !confirmed && shown !== undefined
+  // epoch 以後に始まった最新の取得の結果（これだけで、確認とエラーを決める）
+  const settled = useSettledFetch(queryClient, queryKey)
+  const fresh = withEpoch && active && settled && settled.start > epoch ? settled : undefined
+  // 取得が終わった直後の描画で、useQuery の値より先に取得の終了が届くことがある。手元の値は QueryCache から直接読む
+  const live = withEpoch ? (queryClient.getQueryData<CrossSpaceRow[]>(queryKey) ?? data) : data
+  const confirmed = !!fresh && fresh.ok && live !== undefined
+
+  // 確認済みの表。確認が済んだ表は、いまも対象に残っている space だけを保つ（外れた space は、再び入っても確認が済むまで出さない）
+  const [kept, setKept] = useState<Kept | null>(null)
+  if (withEpoch) {
+    let next: Kept | null = kept
+    if (!active || (kept && kept.orgId !== orgId)) next = null
+    else if (confirmed) {
+      if (!(kept && kept.hash === keyHash && sameIds(kept.retained, ids))) next = { orgId, queryKey, hash: keyHash, retained: ids }
+    } else if (kept && kept.retained.some((id) => !ids.includes(id))) {
+      const retained = kept.retained.filter((id) => ids.includes(id))
+      next = retained.length > 0 ? { ...kept, retained } : null
+    }
+    if (next !== kept) setKept(next)
+  }
+  // 保っている表の中身は、その query の手元の値（アーカイブ・復元で書き換えた値）を読む
+  const keptData = withEpoch && kept ? queryClient.getQueryData<CrossSpaceRow[]>(kept.queryKey) : undefined
+  const keptRetained = kept?.retained
+  const keptRows = useMemo(() => (keptData && keptRetained ? keptData.filter((r) => keptRetained.includes(r.id)) : undefined), [keptData, keptRetained])
+  const shown = withEpoch ? (confirmed ? live : keptRows) : data
+  const isPlaceholder = withEpoch && active && !confirmed && shown !== undefined
 
   const info = useMemo(() => {
     if (!active || !shown) return null
@@ -105,20 +117,12 @@ export function useCrmCrossSpaces(
     return map
   }, [active, shown, orgId])
 
-  const retry = useCallback(async () => {
-    // 読み直しも新しいきっかけ。進行中の古い取得があれば取り消して取り直す
-    await refetchAfter(queryClient, queryKey, getFetchTracker(queryClient).seq(), (options) => refetch(options))
-    // queryKey は keyHash から決まる
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queryClient, keyHash, refetch])
-
   return {
     info,
-    isLoadingError: active && isLoadingError,
-    /** 取得に失敗した（手元の値が残っていても true） */
-    isError: active && isError,
-    /** info は、直前に確認した表（現在の組み合わせは、開いたあとの取得がまだ成功していない） */
+    isLoadingError: active && (withEpoch ? !!fresh && !fresh.ok : isLoadingError),
+    /** 最新の epoch 以後の取得が失敗した（epoch なしでは、取得の失敗。手元の値が残っていても true） */
+    isError: active && (withEpoch ? !!fresh && !fresh.ok : isError),
+    /** info は、直前に確認した表（現在の組み合わせは、epoch 以後に始まった取得がまだ成功していない） */
     isPlaceholder,
-    retry,
   }
 }

@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { focusManager, hashKey, useIsRestoring, useQueries, useQueryClient } from '@tanstack/react-query'
+import { focusManager, useIsRestoring, useQueries, useQueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
@@ -10,8 +10,8 @@ import { groupCompanies, type CrossCompany, type CrossSpaceAccounts } from '@/li
 import type { OpenActivitiesData } from '@/lib/crm/activityCache'
 import { useCrmAccessMine, type CrmMyAccessRow } from '@/lib/hooks/useCrmAccess'
 import { useCrmCrossSpaces } from '@/lib/hooks/useCrmCrossSpaces'
-import { getFetchTracker, refetchAfter } from '@/lib/crm/fetchTracker'
-import { useFetchStamp } from '@/lib/hooks/useFetchStamp'
+import { refetchAfter } from '@/lib/crm/fetchTracker'
+import { useFetchEpoch, useSettledFetch } from '@/lib/hooks/useFetchEpoch'
 import { fetchAccounts, CRM_ACCOUNTS_MAX_ROWS } from '@/lib/hooks/useCrmAccounts'
 import { isListTruncated, shareTruncatedMark } from '@/lib/crm/fetchTruncated'
 import { fetchOpportunities, CRM_OPPORTUNITIES_MAX_ROWS } from '@/lib/hooks/useCrmOpportunities'
@@ -24,8 +24,6 @@ const EMPTY_IDS: string[] = []
 const EMPTY_MINE_ROWS: readonly CrmMyAccessRow[] = []
 const EMPTY_OPPORTUNITIES: CrmOpportunity[] = []
 const EMPTY_ACTIVITIES: CrmActivity[] = []
-/** 開いたあとの取り直しが別の取得に取って代わられたときの、取り直しの上限 */
-const MAX_VERIFY_TRIES = 3
 
 export type CrmCrossStatus =
   /** 許可リストにない組織（何も取りに行かない） */
@@ -73,68 +71,48 @@ export function useCrmCrossAccounts(orgId: string | null) {
   if (supabaseRef.current == null) supabaseRef.current = createClient()
   const supabase = supabaseRef.current as unknown as SupabaseClient
 
-  // 開くたびに取り直す（refreshOnOpen）。確認できるまでは、手元（IndexedDB から復元）のチェックを信じない。
-  // 「確認できた」は、このフックが開いたあとに自分で呼んだ取り直しが、成功で返ったこと（組織が変われば確認し直す）。
-  // 取得済みかどうかの印や時刻では、復元だけで通ってしまう（復元した値は保存時の時刻のまま・未来の時刻のこともある）。
+  // 基準時刻（epoch）以後に始まった取得の成功だけを確認として認める。確認できるまでは、手元（IndexedDB から復元）の
+  // チェックを信じない。端末の時計や保存時刻は当てにしない（復元した値は保存時の時刻のまま・未来の時刻のこともある）。
+  // - epoch は、開いた・復元が終わった・読み直した（retry）・タブに戻ったときに進める（取得の通し番号の値）。
+  //   進めたとき、epoch より前に始まった進行中の取得は取り消して取り直し、後に始まったものには相乗りする。
+  //   取り消された取得・setQueryData・復元は確認に数えない
   // - 復元の最中は取り直しを始めない。確認に成功したあとで復元が入ると、キャッシュのチェックが古い値に差し替わるため
-  // - 対象の space は、サーバーから取れたチェックの行で決める（キャッシュの値は使わない）。確認に成功した取り直しの結果で始め、
-  //   そのあと画面に戻ったときなどの取り直しが成功するたびに更新する（開いたままチェックを取り消された space を、すぐ外す）。
-  //   復元・setQueryData は「サーバーから取れた」ではないので対象にしない
+  // - 対象の space は、確認できた取得の行で決める（キャッシュの値は使わない）。そのあと epoch が進んで取り直しが成功するたびに更新する
+  //   （開いたままチェックを取り消された space を、すぐ外す）。取り直しの途中は、直前に確認できた行を使う。
+  //   エラーは、まだ確認できた行が無いときの、最新の epoch 以後の取得の失敗だけで決める（古い取得の失敗は引きずらない）
   const isRestoring = useIsRestoring()
   const mine = useCrmAccessMine(orgId, { enabled: enabledForOrg, refreshOnOpen: true, fetchOnMountByCaller: true })
   const refetchMine = mine.refetch // observer に結び付いた関数で、同じ組織の間は変わらない
   const [attempt, setAttempt] = useState(0)
-  const [verify, setVerify] = useState<{ key: string; ok: boolean } | null>(null)
-  const [serverRows, setServerRows] = useState<{ orgId: string; rows: readonly CrmMyAccessRow[] } | null>(null)
-  const verifyKey = `${orgId ?? ''}:${attempt}`
-  // 確認のきっかけ（開いた・復元が終わった・読み直す）の通し番号。これより後に始まった取得だけを確認として認める
-  const mineStamp = useFetchStamp(queryClient, enabledForOrg && orgId && !isRestoring ? verifyKey : null)
+  const [spacesAttempt, setSpacesAttempt] = useState(0)
+  const confirming = enabledForOrg && !!orgId && !isRestoring
+  const { epoch: mineEpoch, advance: advanceEpoch } = useFetchEpoch(queryClient, confirming ? `${orgId}:${attempt}` : null)
+  const mineKey = crmQueryKeys.accessMine(orgId ?? '')
+  // 開いた・復元が終わった・読み直した・タブに戻った、いずれの epoch でも、epoch 以後に始まった取得にする
   useEffect(() => {
-    if (!enabledForOrg || !orgId || isRestoring) return
-    let alive = true
-    const key = `${orgId}:${attempt}`
-    void (async () => {
-      // 別の取り直し（画面に戻った・開いた直後の取得）に取って代わられたとき（結果がまだ取得中）は、数回まで取り直す
-      for (let i = 0; i < MAX_VERIFY_TRIES; i++) {
-        // きっかけより前に始まった取得（別の画面のもの）は取り消して取り直す。後に始まったもの（復元後の LeftNav の自動取得）は待つ
-        const res = await refetchAfter(queryClient, crmQueryKeys.accessMine(orgId), mineStamp, (options) => refetchMine(options))
-        if (!alive) return
-        if (res.isFetching) continue
-        if (res.isSuccess) setServerRows({ orgId, rows: res.data ?? EMPTY_MINE_ROWS })
-        setVerify({ key, ok: res.isSuccess })
-        return
-      }
-      if (alive) setVerify({ key, ok: false })
-    })()
-    return () => {
-      alive = false
-    }
-  }, [enabledForOrg, orgId, attempt, refetchMine, isRestoring, queryClient, mineStamp])
-  // タブに戻ったときも新しいきっかけ。進行中の取得が戻る前に始まったものなら、取り消して取り直す
-  // （同じ取得に相乗りすると、戻る前の古いチェックで対象が決まる）。取れた行は、下の購読が持つ
+    if (!confirming || !orgId) return
+    void refetchAfter(queryClient, crmQueryKeys.accessMine(orgId), mineEpoch, (options) => refetchMine(options))
+  }, [confirming, orgId, mineEpoch, refetchMine, queryClient])
+  // タブに戻ったときも epoch を進める（戻る前に始まった取得に相乗りすると、古いチェックで対象が決まる）
   useEffect(() => {
-    if (!enabledForOrg || !orgId || isRestoring) return
+    if (!confirming) return
     return focusManager.subscribe((focused) => {
-      if (!focused) return
-      void refetchAfter(queryClient, crmQueryKeys.accessMine(orgId), getFetchTracker(queryClient).seq(), (options) => refetchMine(options))
+      if (focused) advanceEpoch()
     })
-  }, [queryClient, enabledForOrg, orgId, isRestoring, refetchMine])
-  // サーバーからの取得が成功するたびに、取れた行を持つ（開いたあとに始まった取得の成功だけ。manual は setQueryData の書き込み）
-  useEffect(() => {
-    if (!enabledForOrg || !orgId || isRestoring) return
-    const hash = hashKey(crmQueryKeys.accessMine(orgId))
-    const tracker = getFetchTracker(queryClient)
-    return queryClient.getQueryCache().subscribe((event) => {
-      if (event.type !== 'updated' || event.action.type !== 'success' || event.action.manual) return
-      if (event.query.queryHash !== hash) return
-      if (!tracker.succeededAfter(hash, mineStamp)) return
-      const rows = (event.query.state.data as CrmMyAccessRow[] | undefined) ?? EMPTY_MINE_ROWS
-      setServerRows((prev) => (prev?.orgId === orgId && prev.rows === rows ? prev : { orgId, rows }))
-    })
-  }, [queryClient, enabledForOrg, orgId, isRestoring, mineStamp])
-  const mineVerified = enabledForOrg && verify?.key === verifyKey && verify.ok
-  const mineFailed = enabledForOrg && verify?.key === verifyKey && !verify.ok
-  const verifiedRows = serverRows?.orgId === orgId ? serverRows.rows : undefined
+  }, [confirming, advanceEpoch])
+  const mineSettled = useSettledFetch(queryClient, mineKey)
+  const mineFresh = confirming && mineSettled && mineSettled.start > mineEpoch ? mineSettled : undefined
+  // 確認できた行（直前までの epoch で確認できたものを含む。復元・setQueryData は入らない）
+  const [confirmedMine, setConfirmedMine] = useState<{ orgId: string; rows: readonly CrmMyAccessRow[] } | null>(null)
+  if (confirmedMine && confirmedMine.orgId !== orgId) {
+    setConfirmedMine(null)
+  } else if (mineFresh?.ok && orgId) {
+    const rows = (mineFresh.data as CrmMyAccessRow[] | undefined) ?? EMPTY_MINE_ROWS
+    if (confirmedMine?.rows !== rows) setConfirmedMine({ orgId, rows })
+  }
+  const verifiedRows = confirmedMine && confirmedMine.orgId === orgId ? confirmedMine.rows : undefined
+  const mineVerified = enabledForOrg && verifiedRows !== undefined
+  const mineFailed = enabledForOrg && !mineVerified && !!mineFresh && !mineFresh.ok
 
   // チェックのある space（サーバーから取れた行だけ。復元しただけの値・setQueryData で差し替わった値は使わない）
   const mineIds = useMemo(
@@ -144,7 +122,11 @@ export function useCrmCrossAccounts(orgId: string | null) {
 
   // space の名前と「対象にしてよいか」（この組織・アーカイブしていない）。読み込み中は info が null
   // （名前が無いので会社は出さないが、取引先の取得は待たない）
-  const spaces = useCrmCrossSpaces(orgId, mineIds, mineIds.length > 0, { refreshOnOpen: true })
+  // 組み合わせが変わったときも epoch を進める（新しい組み合わせの取得は、LeftNav などが先に始めたものに相乗りしない）。
+  // mineEpoch が進んだとき（開いた・タブに戻った・読み直した）にも進む。読み直し（spacesAttempt）も同じ
+  const mineIdsKey = useMemo(() => mineIds.slice().sort().join(','), [mineIds])
+  const { epoch: spacesEpoch } = useFetchEpoch(queryClient, `${mineEpoch}:${mineIdsKey}:${spacesAttempt}`)
+  const spaces = useCrmCrossSpaces(orgId, mineIds, mineIds.length > 0, { epoch: spacesEpoch })
   const spaceInfo = spaces.info
 
   // 取りに行く space。自分のチェックの space_id だけで始め（space の名前を待たない）、
@@ -210,12 +192,12 @@ export function useCrmCrossAccounts(orgId: string | null) {
   const retry = useCallback(async () => {
     const jobs: Array<Promise<unknown>> = []
     if (mineFailed) setAttempt((n) => n + 1)
-    if (spaces.isError) jobs.push(spaces.retry())
+    if (spaces.isError) setSpacesAttempt((n) => n + 1)
     for (const s of states) {
       if (s.failed) jobs.push(queryClient.refetchQueries({ queryKey: crmQueryKeys.accounts(s.spaceId) }))
     }
     await Promise.all(jobs)
-  }, [queryClient, mineFailed, spaces, states, setAttempt])
+  }, [queryClient, mineFailed, spaces, states, setAttempt, setSpacesAttempt])
 
   return {
     status,

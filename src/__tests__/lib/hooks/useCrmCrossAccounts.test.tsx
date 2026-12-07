@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useEffect } from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderHook, waitFor, act } from '@testing-library/react'
 import { QueryClient, QueryClientProvider, hashKey, focusManager } from '@tanstack/react-query'
@@ -765,7 +765,11 @@ describe('useCrmCrossAccounts — 確認のきっかけより後に始まった�
     const { result } = renderHook(
       () => {
         const r = useCrmCrossAccounts(ORG)
-        statuses.push(`${r.status}:${r.companies.length}`)
+        const entry = `${r.status}:${r.companies.length}`
+        // 画面に出た描画だけを記録する（描画の途中で状態を直して捨てた描画は入れない）
+        useEffect(() => {
+          statuses.push(entry)
+        })
         return r
       },
       { wrapper: wrap(qc) }
@@ -790,6 +794,191 @@ describe('useCrmCrossAccounts — 確認のきっかけより後に始まった�
   })
 })
 
+describe('useCrmCrossAccounts — 基準時刻（epoch）以後に始まった取得の成功だけを確認にする（codex 9 回目）', () => {
+  const idsOf = (r: ReturnType<typeof useCrmCrossAccounts>) =>
+    Array.from(new Set(r.companies.flatMap((c) => c.entries.map((e) => e.spaceId)))).sort()
+  const archivedS2 = () => [spaceRow('s1', '営業A'), spaceRow('s2', '営業B', ORG, '2026-12-01T00:00:00Z')]
+
+  it('初回の権限確認中にタブへ戻っても（キャッシュなし）、取り消した取得で確認を確定せず、取り直しの成功で出す。エラーを出さない', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    const gate = deferred()
+    holdMine = gate.promise
+    const statuses: string[] = []
+    const { result } = renderHook(
+      () => {
+        const r = useCrmCrossAccounts(ORG)
+        statuses.push(`${r.status}:${idsOf(r).join('+')}`)
+        return r
+      },
+      { wrapper: wrap(qc) }
+    )
+    await waitFor(() => expect(qc.isFetching({ queryKey: crmQueryKeys.accessMine(ORG) })).toBe(1))
+    holdMine = null
+    mine = [{ space_id: 's1', can_write: false }] // そのあと s2 のチェックが外れた
+    await act(async () => {
+      focusManager.setFocused(false)
+      focusManager.setFocused(true)
+    })
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    gate.resolve() // 取り消した古い取得（s1・s2）があとから返る
+    await new Promise((r) => setTimeout(r, 60))
+    expect(idsOf(result.current)).toEqual(['s1'])
+    expect(statuses.some((x) => x.startsWith('error'))).toBe(false)
+    expect(statuses.join('|')).not.toContain('s1+s2')
+  })
+
+  it('初回の権限確認中にタブへ戻っても（キャッシュあり）、取り消した取得の手元の値で確定せず、外されたチェックの顧客を出さない', async () => {
+    setup()
+    const qc = newClient(0)
+    qc.setQueryData(crmQueryKeys.accessMine(ORG), mine) // 古い権限キャッシュ（s1・s2）
+    const gate = deferred()
+    holdMine = gate.promise
+    const seen: string[] = []
+    const { result } = renderHook(
+      () => {
+        const r = useCrmCrossAccounts(ORG)
+        seen.push(idsOf(r).join('+'))
+        return r
+      },
+      { wrapper: wrap(qc) }
+    )
+    await waitFor(() => expect(qc.isFetching({ queryKey: crmQueryKeys.accessMine(ORG) })).toBe(1))
+    holdMine = null
+    mine = [{ space_id: 's1', can_write: false }]
+    await act(async () => {
+      focusManager.setFocused(false)
+      focusManager.setFocused(true)
+    })
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    gate.resolve()
+    await new Promise((r) => setTimeout(r, 60))
+    expect(idsOf(result.current)).toEqual(['s1'])
+    expect(seen).not.toContain('s1+s2')
+  })
+
+  it('対象が A+B → A → A+B と戻っても、最初の A+B の取得（B はそのあとアーカイブ）を確認済みとして通さない', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    const seen: string[] = []
+    const { result } = renderHook(
+      () => {
+        const r = useCrmCrossAccounts(ORG)
+        seen.push(idsOf(r).join('+'))
+        return r
+      },
+      { wrapper: wrap(qc) }
+    )
+    await waitFor(() => expect(idsOf(result.current)).toEqual(['s1', 's2'])) // 最初の A+B（確認済み）
+
+    mine = [{ space_id: 's1', can_write: false }] // A
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.accessMine(ORG) })
+    })
+    await waitFor(() => expect(idsOf(result.current)).toEqual(['s1']))
+
+    spaceRows = archivedS2() // そのあと B がアーカイブされた
+    const gate = deferred()
+    holdSpaces = gate.promise // 戻った A+B の確認を止める
+    const settled = seen.length
+    mine = [
+      { space_id: 's1', can_write: false },
+      { space_id: 's2', can_write: true },
+    ] // A+B に戻る
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.accessMine(ORG) })
+    })
+    await new Promise((r) => setTimeout(r, 60))
+    expect(seen.slice(settled)).not.toContain('s1+s2') // 古い A+B の名前では B を出さない
+    expect(result.current.status).toBe('ready')
+    expect(result.current.isLoadingMore).toBe(true) // B は確認が済むまで待機
+
+    holdSpaces = null
+    gate.resolve()
+    await waitFor(() => expect(result.current.isLoadingMore).toBe(false))
+    expect(idsOf(result.current)).toEqual(['s1'])
+    expect(seen.slice(settled)).not.toContain('s1+s2')
+  })
+
+  it('対象が A+B → A → A+B と戻り、会社が 0 件のとき、戻った組み合わせの確認中に「取引先はまだありません」を出さない', async () => {
+    accountsBySpace = { s1: [], s2: [], s3: [] }
+    setup()
+    const qc = newClient(Infinity)
+    const statuses: string[] = []
+    const { result } = renderHook(
+      () => {
+        const r = useCrmCrossAccounts(ORG)
+        const entry = `${r.status}:${r.companies.length}:${r.spaceCount}`
+        useEffect(() => {
+          statuses.push(entry)
+        })
+        return r
+      },
+      { wrapper: wrap(qc) }
+    )
+    await waitFor(() => expect(result.current.spaceCount).toBe(2))
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+
+    mine = [{ space_id: 's1', can_write: false }]
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.accessMine(ORG) })
+    })
+    await waitFor(() => expect(result.current.spaceCount).toBe(1))
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+
+    const gate = deferred()
+    holdSpaces = gate.promise
+    const settled = statuses.length
+    mine = [
+      { space_id: 's1', can_write: false },
+      { space_id: 's2', can_write: true },
+    ]
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.accessMine(ORG) })
+    })
+    await new Promise((r) => setTimeout(r, 60))
+    expect(result.current.status).toBe('loading') // 会社が 0 件で待機があるので、空とは言わず読み込み中
+    expect(statuses.slice(settled).some((x) => x.startsWith('ready:0'))).toBe(false)
+
+    holdSpaces = null
+    gate.resolve()
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(result.current.spaceCount).toBe(2)
+  })
+
+  it('フォーカス復帰後の権限取得で対象が A → A+B に変わったとき、LeftNav が復帰前に始めた A+B の取得に合流せず、取り直す（古い応答を採用しない）', async () => {
+    mine = [{ space_id: 's1', can_write: false }]
+    setup()
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(idsOf(result.current)).toEqual(['s1']))
+
+    // LeftNav: 復帰の前に A+B の名前の取得を始め、応答を保留する（この時点で B は未アーカイブ）
+    const gate = deferred()
+    holdSpaces = gate.promise
+    renderHook(() => useCrmCrossSpaces(ORG, ['s1', 's2'], true), { wrapper: wrap(qc) })
+    await waitFor(() => expect(qc.isFetching({ queryKey: crmQueryKeys.crossSpacesAll })).toBe(1))
+    holdSpaces = null
+    spaceRows = archivedS2() // そのあと B がアーカイブされた
+    mine = [
+      { space_id: 's1', can_write: false },
+      { space_id: 's2', can_write: true },
+    ] // 対象が A+B に増えた
+    const seen: string[] = []
+    await act(async () => {
+      focusManager.setFocused(false)
+      focusManager.setFocused(true)
+    })
+    await waitFor(() => expect(result.current.spaceCount).toBe(1))
+    await waitFor(() => expect(result.current.isLoadingMore).toBe(false))
+    gate.resolve() // 古い応答（B は未アーカイブ）があとから返る
+    await new Promise((r) => setTimeout(r, 60))
+    seen.push(idsOf(result.current).join('+'))
+    expect(seen).toEqual(['s1'])
+    expect(result.current.spaceCount).toBe(1)
+  })
+})
+
 describe('useCrmCrossAccounts — チェックが増えたあとの確認中', () => {
   it('既存の space の取引先が 0 件でチェックが増えたとき、新しい space の名前を待つ間は「まだありません」を出さず loading', async () => {
     mine = [{ space_id: 's1', can_write: false }]
@@ -800,7 +989,11 @@ describe('useCrmCrossAccounts — チェックが増えたあとの確認中', (
     const { result } = renderHook(
       () => {
         const r = useCrmCrossAccounts(ORG)
-        statuses.push(`${r.status}:${r.companies.length}`)
+        const entry = `${r.status}:${r.companies.length}`
+        // 画面に出た描画だけを記録する（描画の途中で状態を直して捨てた描画は入れない）
+        useEffect(() => {
+          statuses.push(entry)
+        })
         return r
       },
       { wrapper: wrap(qc) }
