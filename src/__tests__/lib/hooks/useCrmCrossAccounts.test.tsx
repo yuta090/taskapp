@@ -791,6 +791,84 @@ describe('useCrmCrossAccounts — 権限の状態は今の epoch だけで決め
   })
 })
 
+describe('useCrmCrossAccounts — 権限の取得中は確認中として扱う（codex 16 回目）', () => {
+  const reconnect = async () => {
+    await act(async () => {
+      onlineManager.setOnline(false)
+    })
+    await act(async () => {
+      onlineManager.setOnline(true)
+    })
+  }
+  const blur = async () => {
+    await act(async () => {
+      focusManager.setFocused(false)
+      focusManager.setFocused(true)
+    })
+  }
+
+  it('権限 0 件の画面で、再接続の自動の再取得が応答待ちの間は checking（noAccess の確定ではない）。応答で confirmed', async () => {
+    setup()
+    mine = []
+    const qc = newClient(0)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('noAccess'))
+    await waitFor(() => expect(result.current.mineStatus).toBe('confirmed'))
+
+    const gate = deferred()
+    holdMine = gate.promise
+    await reconnect()
+    await waitFor(() => expect(result.current.mineStatus).toBe('checking'))
+    expect(result.current.status).toBe('noAccess')
+
+    holdMine = null
+    gate.resolve()
+    await waitFor(() => expect(result.current.mineStatus).toBe('confirmed'))
+  })
+
+  it('前回の再確認の失敗が残っていても、再接続の再取得中は failed を引きずらず checking。応答で confirmed', async () => {
+    setup()
+    const qc = newClient(0)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    failMine = true
+    await blur()
+    await waitFor(() => expect(result.current.mineStatus).toBe('failed'))
+    failMine = false
+
+    const gate = deferred()
+    holdMine = gate.promise
+    await reconnect()
+    await waitFor(() => expect(result.current.mineStatus).toBe('checking'))
+    expect(result.current.status).toBe('ready')
+
+    holdMine = null
+    gate.resolve()
+    await waitFor(() => expect(result.current.mineStatus).toBe('confirmed'))
+  })
+
+  it('初回の確認の失敗（error 画面）も mineStatus から決まる。再接続の再取得中は error ではなく loading・checking', async () => {
+    setup()
+    failMine = true
+    const qc = newClient(0)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('error'))
+    expect(result.current.mineStatus).toBe('failed')
+    failMine = false
+
+    const gate = deferred()
+    holdMine = gate.promise
+    await reconnect()
+    await waitFor(() => expect(result.current.mineStatus).toBe('checking'))
+    expect(result.current.status).toBe('loading')
+
+    holdMine = null
+    gate.resolve()
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(result.current.mineStatus).toBe('confirmed')
+  })
+})
+
 describe('useCrmCrossAccounts — space の名前（アーカイブ）の再確認', () => {
   const spacesOf = (r: { current: ReturnType<typeof useCrmCrossAccounts> }) =>
     Array.from(new Set(r.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId)))).sort()

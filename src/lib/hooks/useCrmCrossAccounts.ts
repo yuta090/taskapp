@@ -115,19 +115,24 @@ export function useCrmCrossAccounts(orgId: string | null) {
   }
   const verifiedRows = confirmedMine && confirmedMine.orgId === orgId ? confirmedMine.rows : undefined
   const mineVerified = enabledForOrg && verifiedRows !== undefined
-  const mineFailed = enabledForOrg && !mineVerified && !!mineFresh && !mineFresh.ok
-  // 権限の確認の状態は、今の epoch の取得だけで決める（手動の読み直し・タブに戻った・復元完了・開いた・組み合わせの変化はどれも epoch が進む）。
-  // confirmed=今の epoch 以降に始まった取得が成功 / failed=その取得が失敗 / paused=その取得が保留中（オフラインなど）/ checking=まだ返っていない。
-  // 一覧は直前に確認できた表のまま出し、案内だけこの値に従う。画面はこの値だけで分岐する
+  // 権限の確認の状態。取得の最中・保留中は、前の結果（失敗の案内・0 件）より優先して決める。
+  // 自動の再取得（再接続・タブに戻った）でも、手動の読み直しでも同じ。画面はこの値だけで分岐する
+  // - 取得の最中 → checking / 保留中（オフラインなど）→ paused
+  // - 止まっているとき: 今の epoch 以降に始まった取得が成功 → confirmed・失敗 → failed・まだ無い → checking
+  // 一覧は直前に確認できた表のまま出し、案内だけこの値に従う
   const mineStatus: CrmMineStatus = !enabledForOrg
     ? 'confirmed'
-    : mineFresh
-      ? mineFresh.ok
-        ? 'confirmed'
-        : 'failed'
+    : mine.isFetching
+      ? 'checking'
       : mine.isPaused
         ? 'paused'
-        : 'checking'
+        : mineFresh
+          ? mineFresh.ok
+            ? 'confirmed'
+            : 'failed'
+          : 'checking'
+  // 初回の確認の失敗（確認できた表がまだ無い）は error 画面。上の mineStatus と同じ値から決める
+  const mineFailed = enabledForOrg && !mineVerified && mineStatus === 'failed'
 
   // チェックのある space（サーバーから取れた行だけ。復元しただけの値・setQueryData で差し替わった値は使わない）
   const mineIds = useMemo(

@@ -98,6 +98,8 @@ export function useCrmAccessMine(
     isPending: !!orgId && enabled && isPending && !data,
     /** オフラインなどで取得が止まっている（再開を待っている）間だけ true */
     isPaused: fetchStatus === 'paused',
+    /** 取得の最中（通信している間）だけ true */
+    isFetching: fetchStatus === 'fetching',
     isLoadingError,
     /** 取り直す（成功・失敗の結果を返す）。開いたあとに 1 回取れたかの確認に使う */
     refetch,
