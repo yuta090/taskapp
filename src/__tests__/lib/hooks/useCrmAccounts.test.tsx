@@ -16,6 +16,7 @@ vi.mock('@/lib/supabase/cached-auth', () => ({
 }))
 
 import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
+import { CrmUpdateSkipped } from '@/lib/crm/bulkUpdate'
 
 const SPACE = 'space-1'
 const ORG = 'org-1'
@@ -474,5 +475,51 @@ describe('useCrmAccounts — まとめて変更から呼ぶとき（requireRow�
     await waitFor(() => expect(mock.calls.length).toBeGreaterThan(0))
     await expect(result.current.updateAccount('missing', { name: 'x' }, { requireRow: true })).rejects.toThrow('一覧に無い行は変えられません')
     expect(mock.calls.some((c) => hasOp(c, 'update'))).toBe(false)
+  })
+})
+
+describe('useCrmAccounts — 同じ行の変更が重なったとき', () => {
+  it('先に送った変更が後から失敗しても、あとの変更（成功済み）を前の値で消さない', async () => {
+    const first = deferred()
+    let updates = 0
+    setup((call) => {
+      if (hasOp(call, 'update')) {
+        updates += 1
+        return updates === 1 ? first.promise : { data: account({ id: 'a', owner_id: 'C' }), error: null }
+      }
+      return { data: [account({ id: 'a', owner_id: 'A' })], error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(1))
+
+    let b: Promise<void> | undefined
+    act(() => {
+      b = result.current.updateAccount('a', { owner_id: 'B' })
+      b.catch(() => {})
+    })
+    await waitFor(() => expect(updates).toBe(1))
+    await act(async () => {
+      await result.current.updateAccount('a', { owner_id: 'C' })
+    })
+    first.resolve({ data: null, error: new Error('boom') })
+    await act(async () => {
+      await expect(b).rejects.toThrow('boom')
+    })
+    expect(result.current.accounts[0].owner_id).toBe('C')
+  })
+})
+
+describe('useCrmAccounts — まとめて変更から呼ぶとき（shouldSend）', () => {
+  it('送る直前に shouldSend が false なら、書かずに CrmUpdateSkipped で断り、表示も変えない', async () => {
+    const mock = setup(() => ({ data: [account({ id: 'a', owner_id: 'A' })], error: null }))
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(1))
+    await act(async () => {
+      await expect(result.current.updateAccount('a', { owner_id: 'B' }, { shouldSend: () => false })).rejects.toBeInstanceOf(CrmUpdateSkipped)
+    })
+    expect(mock.calls.some((c) => hasOp(c, 'update'))).toBe(false)
+    expect(result.current.accounts[0].owner_id).toBe('A')
   })
 })

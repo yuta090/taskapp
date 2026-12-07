@@ -10,7 +10,7 @@ import { syncActivitiesAfterAccountMove, syncActivitiesAfterContactDelete } from
 import { localTimestamp } from '@/lib/crm/time'
 import { buildContactName, buildContactPhoneDigits, nullIfBlank } from '@/lib/crm/contactFields'
 import type { CrmContact, CrmContactInsert, CrmContactUpdate } from '@/types/database'
-import { CRM_ROW_MISSING_MESSAGE, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
+import { CRM_ROW_MISSING_MESSAGE, CrmUpdateSkipped, revertUnchanged, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
 
 /**
  * 責任者を読む上限。10,000 件までを手元に持ち、検索・絞り込みは手元の全件に対して行う。
@@ -218,7 +218,7 @@ export function useCrmContacts({ spaceId, orgId, meId = null, enabled = true }: 
   )
 
   const updateContact = useCallback(
-    async (id: string, rawPatch: CrmContactUpdate, { requireRow = false }: CrmUpdateOptions = {}): Promise<void> => {
+    async (id: string, rawPatch: CrmContactUpdate, { requireRow = false, shouldSend }: CrmUpdateOptions = {}): Promise<void> => {
       const patch = normalizeText(rawPatch)
       if (typeof patch.last_name === 'string') {
         patch.last_name = patch.last_name.trim()
@@ -229,8 +229,15 @@ export function useCrmContacts({ spaceId, orgId, meId = null, enabled = true }: 
       const current = queryClient.getQueryData<CrmContact[]>(queryKey)?.find((r) => r.id === id)
       if (!current) {
         // まとめて変更からは、一覧に無い行を「変えられた」と数えないよう失敗にする
-        if (requireRow) throw new Error(CRM_ROW_MISSING_MESSAGE)
+        if (requireRow) {
+          void markListStale(neverLoaded)
+          throw new Error(CRM_ROW_MISSING_MESSAGE)
+        }
         return
+      }
+      if (shouldSend && !shouldSend()) {
+        void markListStale(neverLoaded)
+        throw new CrmUpdateSkipped()
       }
       // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）。
       // 表示名・電話の数字も、直した項目から作り直した分だけ一緒に戻す
@@ -241,10 +248,14 @@ export function useCrmContacts({ spaceId, orgId, meId = null, enabled = true }: 
 
       const now = localTimestamp()
       // 直した行は先頭へ（読み込みの並び＝updated_at の新しい順に合わせる）
+      // 手元へ入れた行（失敗して戻すとき、あとから別の変更が入った項目を見分ける比べ元）
+      const appliedRef: { row: CrmContact | null } = { row: null }
       patchList((rows) => {
         const target = rows.find((r) => r.id === id)
         if (!target) return rows
-        return [{ ...withDerived(target, patch), updated_at: now }, ...rows.filter((r) => r.id !== id)]
+        const next = { ...withDerived(target, patch), updated_at: now }
+        appliedRef.row = next
+        return [next, ...rows.filter((r) => r.id !== id)]
       })
 
       const { data: updated, error: err } = await supabase
@@ -255,7 +266,8 @@ export function useCrmContacts({ spaceId, orgId, meId = null, enabled = true }: 
         .single()
 
       if (err) {
-        patchList((rows) => rows.map((r) => (r.id === id ? ({ ...r, ...previous } as CrmContact) : r)))
+        const mine = appliedRef.row
+        patchList((rows) => rows.map((r) => (r.id === id && mine ? revertUnchanged(r, mine, previous) : r)))
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
       }
 

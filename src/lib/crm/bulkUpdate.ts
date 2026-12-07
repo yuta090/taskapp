@@ -53,7 +53,9 @@ export async function runBulkUpdate(
         await update(ids[index])
         outcomes[index] = { ok: true }
       } catch (err) {
-        outcomes[index] = { ok: false, message: err instanceof Error && err.message ? err.message : '変更できませんでした' }
+        // 更新関数が送る直前にやめた行は、失敗でなく「送らなかった」に数える
+        if (err instanceof CrmUpdateSkipped) outcomes[index] = { skipped: true }
+        else outcomes[index] = { ok: false, message: err instanceof Error && err.message ? err.message : '変更できませんでした' }
       }
       done += 1
       onProgress?.(done)
@@ -77,6 +79,31 @@ export async function runBulkUpdate(
 export interface CrmUpdateOptions {
   /** 手元の一覧に無い行なら、何もせずに終わらせず失敗にする（まとめて変更で「変えられた」と数えないため） */
   requireRow?: boolean
+  /**
+   * 送る直前（前の保存の返事を待ったあと）に、まだ送ってよいか確かめる。false なら書かずに CrmUpdateSkipped を投げる
+   * （まとめて変更のバーが消えた・行が対象から外れたあとに、待っていた行を送らないため）
+   */
+  shouldSend?: () => boolean
+}
+
+/** shouldSend が false で、送らずにやめたことを表す */
+export class CrmUpdateSkipped extends Error {
+  constructor() {
+    super('送る前にやめました')
+    this.name = 'CrmUpdateSkipped'
+  }
+}
+
+/**
+ * 保存に失敗したとき、楽観更新で入れた値を直す前に戻す。ただし、いまも自分が入れた値のままの項目だけ
+ * （あとから同じ行に別の変更が入っていたら、その値を前の値で消さない）
+ */
+export function revertUnchanged<T extends object>(row: T, applied: Partial<T>, previous: Partial<T>): T {
+  const next = { ...row }
+  for (const key of Object.keys(previous) as Array<keyof T>) {
+    if (Object.is(row[key], applied[key])) next[key] = previous[key] as T[keyof T]
+  }
+  return next
 }
 
 export const CRM_ROW_MISSING_MESSAGE = '一覧に無い行は変えられません（一覧を読み直してください）'

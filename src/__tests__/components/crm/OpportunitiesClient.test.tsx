@@ -1100,8 +1100,8 @@ describe('OpportunitiesClient — まとめて変更（選択モード）', () =
     expect(screen.getByText('2 件選択')).toBeInTheDocument()
     fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: ME } })
     await waitFor(() => expect(updateOpportunity).toHaveBeenCalledTimes(2))
-    expect(updateOpportunity).toHaveBeenCalledWith('p1', { owner_id: ME }, { requireRow: true })
-    expect(updateOpportunity).toHaveBeenCalledWith('p2', { owner_id: ME }, { requireRow: true })
+    expect(updateOpportunity).toHaveBeenCalledWith('p1', { owner_id: ME }, expect.objectContaining({ requireRow: true }))
+    expect(updateOpportunity).toHaveBeenCalledWith('p2', { owner_id: ME }, expect.objectContaining({ requireRow: true }))
   })
 
   it('「選択をやめる」でバーが消え、行は元の押すと Inspector が開く形に戻る', () => {
@@ -1127,7 +1127,7 @@ describe('OpportunitiesClient — まとめて変更（選択モード）', () =
     expect(labels).toEqual(['フェーズを変える', '見積提出', '契約手続き', '受注', '失注'])
     fireEvent.change(select, { target: { value: 'procedure' } })
     await waitFor(() => expect(updateOpportunity).toHaveBeenCalledTimes(2))
-    expect(updateOpportunity).toHaveBeenCalledWith('p1', { stage_name: 'procedure' }, { requireRow: true })
-    expect(updateOpportunity).toHaveBeenCalledWith('p2', { stage_name: 'procedure' }, { requireRow: true })
+    expect(updateOpportunity).toHaveBeenCalledWith('p1', { stage_name: 'procedure' }, expect.objectContaining({ requireRow: true }))
+    expect(updateOpportunity).toHaveBeenCalledWith('p2', { stage_name: 'procedure' }, expect.objectContaining({ requireRow: true }))
   })
 })

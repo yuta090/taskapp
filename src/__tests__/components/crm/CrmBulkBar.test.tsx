@@ -57,8 +57,8 @@ describe('CrmBulkBar', () => {
     const props = renderBar()
     fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: 'u2' } })
     await waitFor(() => expect(props.onDeselect).toHaveBeenCalledWith(['a', 'b']))
-    expect(props.updateOwner).toHaveBeenCalledWith('a', 'u2')
-    expect(props.updateOwner).toHaveBeenCalledWith('b', 'u2')
+    expect(props.updateOwner).toHaveBeenCalledWith('a', 'u2', expect.objectContaining({ requireRow: true }))
+    expect(props.updateOwner).toHaveBeenCalledWith('b', 'u2', expect.objectContaining({ requireRow: true }))
     expect(toast.success).toHaveBeenCalledWith('2 件の担当を「鈴木」にしました')
     // 選んだあとは「担当を変える」に戻る（同じ人をもう一度選べる）
     expect(screen.getByRole('combobox', { name: '担当をまとめて変える' })).toHaveValue('')
@@ -166,6 +166,37 @@ describe('CrmBulkBar', () => {
     expect(toast.success).toHaveBeenCalledWith('4 件の担当を「佐藤」にしました')
   })
 
+  it('更新関数に渡す shouldSend は、バーが消えたら false を返す（更新関数の中で待っている行も送らない）', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => {
+      release = r
+    })
+    const seen: Array<() => boolean> = []
+    const updateOwner = vi.fn((_id: string, _owner: string, options: { shouldSend?: () => boolean }) => {
+      if (options.shouldSend) seen.push(options.shouldSend)
+      return gate
+    })
+    const { unmount } = render(
+      <CrmBulkBar
+        selectedIds={['a']}
+        visibleCount={1}
+        allChecked
+        onToggleAll={vi.fn()}
+        onExit={vi.fn()}
+        onDeselect={vi.fn()}
+        onBusyChange={vi.fn()}
+        owners={owners}
+        updateOwner={updateOwner}
+      />
+    )
+    fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: 'u1' } })
+    await waitFor(() => expect(seen).toHaveLength(1))
+    expect(seen[0]()).toBe(true)
+    unmount()
+    expect(seen[0]()).toBe(false)
+    release()
+  })
+
   it('1 件も選んでいないときは変えられない', () => {
     renderBar({ selectedIds: [] })
     expect(screen.getByRole('combobox', { name: '担当をまとめて変える' })).toBeDisabled()
@@ -198,7 +229,7 @@ describe('CrmBulkBar', () => {
     })
     fireEvent.change(screen.getByRole('combobox', { name: 'フェーズをまとめて変える' }), { target: { value: 'ClosedWon' } })
     await waitFor(() => expect(props.onDeselect).toHaveBeenCalledWith(['a', 'b']))
-    expect(updateStage).toHaveBeenCalledWith('a', 'ClosedWon')
+    expect(updateStage).toHaveBeenCalledWith('a', 'ClosedWon', expect.objectContaining({ requireRow: true }))
     expect(toast.success).toHaveBeenCalledWith('2 件のフェーズを「受注」にしました')
   })
 

@@ -16,7 +16,7 @@ import type {
   CrmOpportunityStage,
   CrmOpportunityUpdate,
 } from '@/types/database'
-import { CRM_ROW_MISSING_MESSAGE, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
+import { CRM_ROW_MISSING_MESSAGE, CrmUpdateSkipped, revertUnchanged, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
 
 /**
  * 商談を読む上限。10,000 件までを手元に持ち、見方・検索・絞り込みは手元の全件に対して行う。
@@ -327,7 +327,7 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
   )
 
   const updateOpportunity = useCallback(
-    async (id: string, rawPatch: CrmOpportunityUpdate, { requireRow = false }: CrmUpdateOptions = {}): Promise<void> => {
+    async (id: string, rawPatch: CrmOpportunityUpdate, { requireRow = false, shouldSend }: CrmUpdateOptions = {}): Promise<void> => {
       const patch = normalizeText(rawPatch)
       if (typeof patch.name === 'string') {
         patch.name = patch.name.trim()
@@ -338,8 +338,15 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
       const current = queryClient.getQueryData<CrmOpportunity[]>(queryKey)?.find((r) => r.id === id)
       if (!current) {
         // まとめて変更からは、一覧に無い行を「変えられた」と数えないよう失敗にする
-        if (requireRow) throw new Error(CRM_ROW_MISSING_MESSAGE)
+        if (requireRow) {
+          void markListStale(neverLoaded)
+          throw new Error(CRM_ROW_MISSING_MESSAGE)
+        }
         return
+      }
+      if (shouldSend && !shouldSend()) {
+        void markListStale(neverLoaded)
+        throw new CrmUpdateSkipped()
       }
       // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）。
       // フェーズから作り直した完了・受注・確度・予想区分も、一緒に戻す
@@ -365,12 +372,26 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
         return [next, ...rows.filter((r) => r.id !== id)]
       })
 
-      const { data: updated, error: err } = await enqueueUpdate(id, () =>
-        supabase.from('crm_opportunities').update(patch).eq('id', id).select('*').single()
-      )
+      const revert = () => {
+        const mine = appliedRef.row
+        patchList((rows) => rows.map((r) => (r.id === id && mine ? revertUnchanged(r, mine, previous) : r)))
+      }
+      let response: Awaited<ReturnType<typeof sendUpdate>>
+      const sendUpdate = () => supabase.from('crm_opportunities').update(patch).eq('id', id).select('*').single()
+      try {
+        response = await enqueueUpdate(id, () => {
+          // 前の保存の返事を待つ間に、まとめて変更がやめていたら送らない
+          if (shouldSend && !shouldSend()) throw new CrmUpdateSkipped()
+          return sendUpdate()
+        })
+      } catch (skipped) {
+        revert()
+        throw skipped
+      }
+      const { data: updated, error: err } = response
 
       if (err) {
-        patchList((rows) => rows.map((r) => (r.id === id ? ({ ...r, ...previous } as CrmOpportunity) : r)))
+        revert()
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
       }
 

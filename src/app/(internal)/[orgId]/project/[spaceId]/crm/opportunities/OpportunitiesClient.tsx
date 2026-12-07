@@ -312,8 +312,8 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
   useCrmInspector({
     orgId,
     spaceId,
-    // まとめて変えている間は詳細を閉じる（詳細で直した値を、まとめて変更が後から上書きしないように）
-    selection: selectedId && !selection.locked ? { kind: 'opportunity', id: selectedId } : null,
+    // 選択モードの間は詳細を閉じる（まとめて変更と詳細での変更が、同じ行で重ならないように）
+    selection: selectedId && !selection.selectMode ? { kind: 'opportunity', id: selectedId } : null,
     onClose: () => select(null),
   })
 
@@ -566,9 +566,9 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
           onDeselect={selection.deselect}
           onBusyChange={selection.setLocked}
           owners={owners}
-          updateOwner={(id, ownerId) => updateOpportunity(id, { owner_id: ownerId }, { requireRow: true })}
+          updateOwner={(id, ownerId, options) => updateOpportunity(id, { owner_id: ownerId }, options)}
           stages={stageOptions}
-          updateStage={(id, stageName) => updateOpportunity(id, { stage_name: stageName }, { requireRow: true })}
+          updateStage={(id, stageName, options) => updateOpportunity(id, { stage_name: stageName }, options)}
         />
       )}
     </div>

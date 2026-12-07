@@ -13,6 +13,7 @@ vi.mock('@/lib/supabase/client', () => ({
 }))
 
 import { useCrmOpportunities, resetOpportunityUpdateQueuesForTest } from '@/lib/hooks/useCrmOpportunities'
+import { CrmUpdateSkipped } from '@/lib/crm/bulkUpdate'
 
 beforeEach(() => resetOpportunityUpdateQueuesForTest())
 
@@ -631,5 +632,42 @@ describe('useCrmOpportunities — まとめて変更から呼ぶとき（require
     await waitFor(() => expect(mock.calls.length).toBeGreaterThan(0))
     await expect(result.current.updateOpportunity('missing', { owner_id: 'u2' }, { requireRow: true })).rejects.toThrow('一覧に無い行は変えられません')
     expect(mock.calls.some((c) => hasOp(c, 'update'))).toBe(false)
+  })
+})
+
+describe('useCrmOpportunities — まとめて変更から呼ぶとき（shouldSend）', () => {
+  it('前の保存の返事を待つ間に shouldSend が false になったら、送らずに CrmUpdateSkipped で断り、表示を戻す', async () => {
+    const first = deferred()
+    let updates = 0
+    setup((call) => {
+      if (hasOp(call, 'update')) {
+        updates += 1
+        return first.promise
+      }
+      return { data: [opp({ id: 'p', owner_id: 'A' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+
+    let send = true
+    let inspector: Promise<void> | undefined
+    let bulk: Promise<void> | undefined
+    act(() => {
+      inspector = result.current.updateOpportunity('p', { name: '個別の保存' })
+      inspector.catch(() => {})
+    })
+    await waitFor(() => expect(updates).toBe(1))
+    act(() => {
+      bulk = result.current.updateOpportunity('p', { owner_id: 'C' }, { shouldSend: () => send })
+      bulk.catch(() => {})
+    })
+    await waitFor(() => expect(result.current.opportunities[0].owner_id).toBe('C'))
+    send = false
+    first.resolve({ data: opp({ id: 'p', owner_id: 'A', name: '個別の保存' }), error: null })
+    await act(async () => {
+      await expect(bulk).rejects.toBeInstanceOf(CrmUpdateSkipped)
+    })
+    expect(updates).toBe(1)
+    await waitFor(() => expect(result.current.opportunities[0].owner_id).toBe('A'))
   })
 })

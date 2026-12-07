@@ -18,7 +18,7 @@ import type {
   CrmOpportunity,
   CrmTaskStatus,
 } from '@/types/database'
-import { CRM_ROW_MISSING_MESSAGE, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
+import { CRM_ROW_MISSING_MESSAGE, CrmUpdateSkipped, revertUnchanged, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
 
 /**
  * 活動を読む上限。10,000 件までを手元に持ち、見方・絞り込みは手元の全件に対して行う。
@@ -416,7 +416,7 @@ export function useCrmActivities({
   const createEvent = useCallback((input: CreateEventInput) => createActivity('Event', input), [createActivity])
 
   const updateActivity = useCallback(
-    async (id: string, rawPatch: CrmActivityUpdate, { requireRow = false }: CrmUpdateOptions = {}): Promise<void> => {
+    async (id: string, rawPatch: CrmActivityUpdate, { requireRow = false, shouldSend }: CrmUpdateOptions = {}): Promise<void> => {
       const patch = normalizeText(rawPatch)
       if (typeof patch.subject === 'string') {
         patch.subject = patch.subject.trim()
@@ -427,8 +427,15 @@ export function useCrmActivities({
       const current = findRow(id)
       if (!current) {
         // まとめて変更からは、一覧に無い行を「変えられた」と数えないよう失敗にする
-        if (requireRow) throw new Error(CRM_ROW_MISSING_MESSAGE)
+        if (requireRow) {
+          void markListStale(neverLoaded)
+          throw new Error(CRM_ROW_MISSING_MESSAGE)
+        }
         return
+      }
+      if (shouldSend && !shouldSend()) {
+        void markListStale(neverLoaded)
+        throw new CrmUpdateSkipped()
       }
       // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）。
       // 状況から作り直した完了・完了した時刻と、関連先から作り直した取引先も、一緒に戻す
@@ -444,6 +451,8 @@ export function useCrmActivities({
       const statuses = statusesNow()
       const now = localTimestamp()
       // 並び（作った新しい順）は変えない。直した行をその場で差し替える（未完了の一覧は、完了にすると外れ、戻すと入る）
+      // 手元へ入れた行（失敗して戻すとき、あとから別の変更が入った項目を見分ける比べ元）
+      const appliedRef: { row: CrmActivity | null } = { row: null }
       replaceRow(id, (r) => {
         const next = withDerivedActivity(r, patch, statuses, now)
         if (relationChanged) {
@@ -451,7 +460,9 @@ export function useCrmActivities({
           // 責任者を外しただけで他に関連先が無いときは、いまの取引先を残す（DB と同じ）
           next.account_id = account ?? (r.who_contact_id && !next.who_contact_id && !next.what_account_id && !next.what_opportunity_id ? r.account_id : null)
         }
-        return { ...next, updated_at: now }
+        const row = { ...next, updated_at: now }
+        appliedRef.row = row
+        return row
       })
 
       const { data: updated, error: err } = await supabase
@@ -462,7 +473,8 @@ export function useCrmActivities({
         .single()
 
       if (err) {
-        replaceRow(id, (r) => ({ ...r, ...previous }) as CrmActivity)
+        const mine = appliedRef.row
+        replaceRow(id, (r) => (mine ? revertUnchanged(r, mine, previous) : r))
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
       }
 

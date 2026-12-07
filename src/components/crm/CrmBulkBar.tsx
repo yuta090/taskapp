@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { CheckSquare, X as XIcon } from '@phosphor-icons/react'
 import { toast } from 'sonner'
-import { BULK_UPDATE_MAX, runBulkUpdate } from '@/lib/crm/bulkUpdate'
+import { BULK_UPDATE_MAX, runBulkUpdate, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
 
 /** 一覧のツールバーに置く「選択」ボタン（編集できる人にだけ出す） */
 export function CrmSelectModeButton({ active, onClick }: { active: boolean; onClick: () => void }) {
@@ -42,10 +42,11 @@ interface CrmBulkBarProps {
   /** まとめて変えている間は true（一覧側で選び直し・抜けるのを止める） */
   onBusyChange: (busy: boolean) => void
   owners: ReadonlyArray<{ id: string; name: string }>
-  updateOwner: (id: string, ownerId: string) => Promise<unknown>
+  /** options はフックの 1 件の更新関数へそのまま渡す（一覧に無い行は失敗にし、送る直前にまだ対象か確かめる） */
+  updateOwner: (id: string, ownerId: string, options: CrmUpdateOptions) => Promise<unknown>
   /** フェーズ（商談だけ）。渡したときだけ出す */
   stages?: readonly Option[]
-  updateStage?: (id: string, stageName: string) => Promise<unknown>
+  updateStage?: (id: string, stageName: string, options: CrmUpdateOptions) => Promise<unknown>
 }
 
 const SELECT_CLASS =
@@ -88,16 +89,21 @@ export function CrmBulkBar({
   const overLimit = selectedIds.length > BULK_UPDATE_MAX
   const disabled = busy || selectedIds.length === 0 || overLimit
 
-  const run = async (what: string, label: string, update: (id: string) => Promise<unknown>) => {
+  const stillTargeted = (id: string) => mounted.current && latestSelected.current.has(id)
+
+  const run = async (what: string, label: string, update: (id: string, options: CrmUpdateOptions) => Promise<unknown>) => {
     const ids = [...selectedIds]
     if (ids.length === 0 || ids.length > BULK_UPDATE_MAX) return
     setBusy(true)
     onBusyChange(true)
     setFailure(null)
     try {
-      const { succeeded, failed, skipped } = await runBulkUpdate(ids, update, {
-        shouldRun: (id) => mounted.current && latestSelected.current.has(id),
-      })
+      const { succeeded, failed, skipped } = await runBulkUpdate(
+        ids,
+        // 更新関数の中で前の保存を待つ行もあるので、送る直前にもう一度確かめてもらう
+        (id) => update(id, { requireRow: true, shouldSend: () => stillTargeted(id) }),
+        { shouldRun: stillTargeted }
+      )
       if (succeeded.length > 0) {
         onDeselect(succeeded)
         toast.success(`${succeeded.length} 件の${what}を「${label}」にしました`)
@@ -142,7 +148,7 @@ export function CrmBulkBar({
           const ownerId = e.target.value
           if (ownerId === '') return
           const name = owners.find((o) => o.id === ownerId)?.name ?? ''
-          void run('担当', name, (id) => updateOwner(id, ownerId))
+          void run('担当', name, (id, options) => updateOwner(id, ownerId, options))
         }}
         className={SELECT_CLASS}
       >
@@ -163,7 +169,7 @@ export function CrmBulkBar({
             const stageName = e.target.value
             if (stageName === '') return
             const label = stages.find((s) => s.value === stageName)?.label ?? stageName
-            void run('フェーズ', label, (id) => updateStage(id, stageName))
+            void run('フェーズ', label, (id, options) => updateStage(id, stageName, options))
           }}
           className={SELECT_CLASS}
         >

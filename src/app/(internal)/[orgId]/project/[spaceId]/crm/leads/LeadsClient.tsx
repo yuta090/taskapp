@@ -253,8 +253,8 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
   useCrmInspector({
     orgId,
     spaceId,
-    // まとめて変えている間は詳細を閉じる（詳細で直した値を、まとめて変更が後から上書きしないように）
-    selection: selectedId && !selection.locked ? { kind: 'lead', id: selectedId } : null,
+    // 選択モードの間は詳細を閉じる（まとめて変更と詳細での変更が、同じ行で重ならないように）
+    selection: selectedId && !selection.selectMode ? { kind: 'lead', id: selectedId } : null,
     onClose: () => select(null),
     includeConvertedLeads: includeConverted,
   })
@@ -482,7 +482,7 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
           onDeselect={selection.deselect}
           onBusyChange={selection.setLocked}
           owners={owners}
-          updateOwner={(id, ownerId) => updateLead(id, { owner_id: ownerId })}
+          updateOwner={(id, ownerId, options) => updateLead(id, { owner_id: ownerId }, options)}
         />
       )}
     </div>

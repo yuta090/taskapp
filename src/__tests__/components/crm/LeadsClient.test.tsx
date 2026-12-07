@@ -748,8 +748,8 @@ describe('LeadsClient — まとめて変更（選択モード）', () => {
     expect(screen.getByText('2 件選択')).toBeInTheDocument()
     fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: ME } })
     await waitFor(() => expect(updateLead).toHaveBeenCalledTimes(2))
-    expect(updateLead).toHaveBeenCalledWith('l1', { owner_id: ME })
-    expect(updateLead).toHaveBeenCalledWith('l2', { owner_id: ME })
+    expect(updateLead).toHaveBeenCalledWith('l1', { owner_id: ME }, expect.objectContaining({ requireRow: true }))
+    expect(updateLead).toHaveBeenCalledWith('l2', { owner_id: ME }, expect.objectContaining({ requireRow: true }))
   })
 
   it('「選択をやめる」でバーが消え、行は元の押すと Inspector が開く形に戻る', () => {

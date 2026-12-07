@@ -11,6 +11,7 @@ import { buildContactName, buildContactPhoneDigits, nullIfBlank } from '@/lib/cr
 import { convertedLeadStatusOf, defaultLeadStatusOf } from '@/lib/crm/leadFields'
 import { todayJstYmd } from '@/lib/crm/followUp'
 import type { CrmLead, CrmLeadInsert, CrmLeadStatus, CrmLeadUpdate } from '@/types/database'
+import { CrmUpdateSkipped, revertUnchanged, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
 
 /**
  * 未変換のリード・取引開始済みのリードを、それぞれ読む上限。5,000 件までを手元に持ち、
@@ -131,7 +132,7 @@ export interface UseCrmLeadsResult {
   /** 上限（5,000 件）まで読んで、まだ続きがありうる */
   truncated: boolean
   createLead: (input: CreateLeadInput) => Promise<CrmLead>
-  updateLead: (id: string, patch: CrmLeadUpdate) => Promise<void>
+  updateLead: (id: string, patch: CrmLeadUpdate, options?: CrmUpdateOptions) => Promise<void>
   deleteLead: (id: string) => Promise<void>
   convertLead: (id: string, input: ConvertLeadInput) => Promise<ConvertLeadResult>
 }
@@ -279,7 +280,7 @@ export function useCrmLeads({ spaceId, orgId, meId = null, enabled = true, inclu
   )
 
   const updateLead = useCallback(
-    async (id: string, rawPatch: CrmLeadUpdate): Promise<void> => {
+    async (id: string, rawPatch: CrmLeadUpdate, { shouldSend }: CrmUpdateOptions = {}): Promise<void> => {
       const patch = normalizeText(rawPatch)
       if (typeof patch.last_name === 'string') {
         patch.last_name = patch.last_name.trim()
@@ -298,6 +299,10 @@ export function useCrmLeads({ spaceId, orgId, meId = null, enabled = true, inclu
         void markListStale(neverLoaded)
         throw new Error('取引開始済みのリードは更新できません')
       }
+      if (shouldSend && !shouldSend()) {
+        void markListStale(neverLoaded)
+        throw new CrmUpdateSkipped()
+      }
       // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）。
       // 表示名・電話の数字も、直した項目から作り直した分だけ一緒に戻す
       const previous: Partial<CrmLead> = {}
@@ -309,10 +314,14 @@ export function useCrmLeads({ spaceId, orgId, meId = null, enabled = true, inclu
 
       const now = localTimestamp()
       // 直した行は先頭へ（読み込みの並び＝updated_at の新しい順に合わせる）
+      // 手元へ入れた行（失敗して戻すとき、あとから別の変更が入った項目を見分ける比べ元）
+      const appliedRef: { row: CrmLead | null } = { row: null }
       patchList((rows) => {
         const target = rows.find((r) => r.id === id)
         if (!target) return rows
-        return [{ ...withDerived(target, patch), updated_at: now }, ...rows.filter((r) => r.id !== id)]
+        const next = { ...withDerived(target, patch), updated_at: now }
+        appliedRef.row = next
+        return [next, ...rows.filter((r) => r.id !== id)]
       })
 
       const { data: updated, error: err } = await supabase
@@ -323,7 +332,8 @@ export function useCrmLeads({ spaceId, orgId, meId = null, enabled = true, inclu
         .single()
 
       if (err) {
-        patchList((rows) => rows.map((r) => (r.id === id ? ({ ...r, ...previous } as CrmLead) : r)))
+        const mine = appliedRef.row
+        patchList((rows) => rows.map((r) => (r.id === id && mine ? revertUnchanged(r, mine, previous) : r)))
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
       }
 
