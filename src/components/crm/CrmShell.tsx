@@ -16,12 +16,12 @@ interface CrmShellProps {
   children: ReactNode
 }
 
-// タブの並びは Portal と同じ（ToDo / 商談 / リード / 取引先 / 責任者）。まだ作っていないタブは implemented を false にして出さない
-// （後の PR で true にするだけで、並びは変わらない）
+// タブの並び: ToDo / リード / 商談 / 取引先 / 責任者。リードは商談の前の段階なので、商談より左に置く
+// （2026-12-07 ユーザー指定。Portal・SF の既定の並びとは違う）。まだ作っていないタブは implemented を false にして出さない
 const TABS = [
   { key: 'todos', label: 'ToDo', implemented: true },
-  { key: 'opportunities', label: '商談', implemented: true },
   { key: 'leads', label: 'リード', implemented: true },
+  { key: 'opportunities', label: '商談', implemented: true },
   { key: 'accounts', label: '取引先', implemented: true },
   { key: 'contacts', label: '責任者', implemented: true },
 ] as const

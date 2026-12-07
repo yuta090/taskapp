@@ -46,7 +46,7 @@ beforeEach(() => {
 })
 
 describe('CrmShell', () => {
-  it('見出し「営業」と、タブ（ToDo・商談・リード・取引先・責任者）を Portal の並びで出す', () => {
+  it('見出し「営業」と、タブを ToDo・リード・商談・取引先・責任者の順で出す（リードは商談より前。2026-12-07 ユーザー指定）', () => {
     setup()
     expect(screen.getByRole('heading', { name: '営業' })).toBeInTheDocument()
     const tab = screen.getByRole('link', { name: '取引先' })
@@ -58,7 +58,7 @@ describe('CrmShell', () => {
     const labels = within(screen.getByRole('navigation', { name: '営業のタブ' }))
       .getAllByRole('link')
       .map((a) => a.textContent)
-    expect(labels).toEqual(['ToDo', '商談', 'リード', '取引先', '責任者'])
+    expect(labels).toEqual(['ToDo', 'リード', '商談', '取引先', '責任者'])
     expect(screen.getByRole('link', { name: 'ToDo' })).toHaveAttribute('href', '/o1/project/s1/crm/todos')
     expect(screen.getByRole('link', { name: '商談' })).toHaveAttribute('href', '/o1/project/s1/crm/opportunities')
     expect(screen.getByRole('link', { name: 'リード' })).toHaveAttribute('href', '/o1/project/s1/crm/leads')
@@ -131,7 +131,7 @@ describe('CrmShell', () => {
       const labels = within(screen.getByRole('navigation', { name: '営業のタブ' }))
         .getAllByRole('link')
         .map((a) => a.textContent)
-      expect(labels).toEqual(['ToDo', '商談', 'リード', '取引先', '責任者', '取り込み'])
+      expect(labels).toEqual(['ToDo', 'リード', '商談', '取引先', '責任者', '取り込み'])
     })
 
     it.each([
@@ -159,7 +159,7 @@ describe('CrmShell', () => {
       mockPathname.mockReturnValue('/o1/project/s1/crm/import')
       setup()
       const nav = within(screen.getByRole('navigation', { name: '営業のタブ' }))
-      for (const name of ['ToDo', '商談', 'リード', '取引先', '責任者']) {
+      for (const name of ['ToDo', 'リード', '商談', '取引先', '責任者']) {
         expect(nav.getByRole('link', { name })).not.toHaveAttribute('aria-current')
       }
       const link = nav.getByRole('link', { name: '取り込み' })
