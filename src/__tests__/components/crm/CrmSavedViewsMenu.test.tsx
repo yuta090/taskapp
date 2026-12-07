@@ -223,6 +223,17 @@ describe('CrmSavedViewsMenu', () => {
     expect(hook.refetch).toHaveBeenCalled()
   })
 
+  it('読み込みに失敗している間は、名前を入れても保存できない', () => {
+    hook.isLoadingError = true
+    renderMenu({ view: 'all' })
+    open()
+    const input = screen.getByRole('textbox', { name: '見方の名前' })
+    fireEvent.change(input, { target: { value: '私の' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(hook.createView).not.toHaveBeenCalled()
+    expect((screen.getByRole('button', { name: '保存' }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
   it('上書きする見方がもう無いときは、その旨を知らせる', async () => {
     hook.views = [view('a', '今月の受注', { view: 'won_90' })]
     hook.updateViewFilters.mockRejectedValue(new SavedViewNotUpdatedError())

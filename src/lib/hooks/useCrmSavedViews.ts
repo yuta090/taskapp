@@ -26,7 +26,7 @@ export interface UseCrmSavedViewsResult {
   views: CrmSavedView[]
   /** 読み込みの途中の間 true（その間は保存させない。失敗したら false になり isLoadingError が立つ） */
   isLoading: boolean
-  /** まだ一度も読めておらず、最後の読み込みが失敗した間 true（「まだありません」と見分ける） */
+  /** 最後の読み込み（読み直しを含む）が失敗した間 true（「まだありません」と見分け、保存させない） */
   isLoadingError: boolean
   /** 読み直す（読み込みに失敗したあとの「読み直す」） */
   refetch: () => Promise<unknown>
@@ -122,7 +122,7 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
   const userId = meId ?? ''
   const queryKey = useMemo(() => crmQueryKeys.savedViews(spaceId, userId), [spaceId, userId])
 
-  const { data, isPending, isLoadingError, refetch } = useQuery<CrmSavedView[]>({
+  const { data, isPending, isError, refetch } = useQuery<CrmSavedView[]>({
     queryKey,
     queryFn: async () =>
       overlayPending(await fetchViews(supabase, spaceId, userId), writesFor(queryClient), writesPrefix(spaceId, userId)),
@@ -131,7 +131,9 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
 
   const all = meId ? (data ?? EMPTY_VIEWS) : EMPTY_VIEWS
   const views = useMemo(() => all.filter((v) => v.sobject === sobject).sort(byName), [all, sobject])
-  const isLoading = !!meId && isPending && !isLoadingError
+  // 最初の読み込みだけでなく読み直しの失敗も含める（空の一覧が残っていても「まだありません」と見せて保存させない）
+  const isLoadingError = !!meId && isError
+  const isLoading = !!meId && isPending && !isError
 
   const patchList = useCallback(
     (updater: (rows: CrmSavedView[]) => CrmSavedView[]) => {
@@ -219,14 +221,19 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
             .maybeSingle()
           if (error) throw error
           if (!row) {
-            // RLS で書けないときもエラーにならず 0 件になる。もう無いか見えない行なので、一覧から外したまま知らせる
+            // RLS で書けないときもエラーにならず 0 件になる。もう無いか見えない行なので、すぐ一覧から外して知らせる
+            // （後ろに上書きが並んでいても、それが終わるまで保存されていない条件を選ばせない）
             state.deleted = true
+            state.shown = null
+            patchList((rows) => rows.filter((r) => r.id !== id))
             throw new SavedViewNotUpdatedError()
           }
+          // 後ろの上書きが通ったら（権限が戻ったなど）、DB が返した行で戻す
+          state.deleted = false
           state.confirmed = row as CrmSavedView
         }
       ),
-    [runWrite, supabase]
+    [patchList, runWrite, supabase]
   )
 
   const deleteView = useCallback(
@@ -250,7 +257,7 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
   )
 
   return useMemo(
-    () => ({ views, isLoading, isLoadingError: !!meId && isLoadingError, refetch, createView, updateViewFilters, deleteView }),
-    [views, isLoading, meId, isLoadingError, refetch, createView, updateViewFilters, deleteView]
+    () => ({ views, isLoading, isLoadingError, refetch, createView, updateViewFilters, deleteView }),
+    [views, isLoading, isLoadingError, refetch, createView, updateViewFilters, deleteView]
   )
 }

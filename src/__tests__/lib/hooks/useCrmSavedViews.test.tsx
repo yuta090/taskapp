@@ -114,6 +114,18 @@ describe('useCrmSavedViews の読み込みの失敗', () => {
     await waitFor(() => expect(result.current.views.map((v) => v.id)).toEqual(['a']))
     expect(result.current.isLoadingError).toBe(false)
   })
+
+  it('空の一覧を読めたあとの読み直しが失敗しても isLoadingError を立てる（「まだありません」と出して保存させない）', async () => {
+    let fail = false
+    const { result } = setup(null, () => (fail ? { data: null, error: { message: 'network' } } : { data: [], error: null }))
+    await waitFor(() => expect(result.current.isLoading).toBe(false))
+    expect(result.current.isLoadingError).toBe(false)
+    fail = true
+    await act(async () => {
+      await result.current.refetch()
+    })
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+  })
 })
 
 describe('useCrmSavedViews.createView', () => {
@@ -212,6 +224,33 @@ describe('useCrmSavedViews.updateViewFilters', () => {
     })
     expect(mock.calls[0].ops.some((o) => o.op === 'maybeSingle')).toBe(true)
     expect(cached().map((v) => v.id)).toEqual(['b'])
+  })
+
+  it('上書きが 2 本並び 1 本目が 0 件なら、その場で一覧から外す。2 本目が通れば DB の行で戻す', async () => {
+    const settles: Array<(r: MockResult) => void> = []
+    const { mock, result, cached } = setup(
+      [view('a', 'Account', 'あ', { owner: 'me' }), view('b', 'Account', 'い')],
+      () => new Promise<MockResult>((r) => settles.push(r))
+    )
+    let first!: Promise<void>
+    let second!: Promise<void>
+    act(() => {
+      first = result.current.updateViewFilters('a', { owner: 'u1' })
+      second = result.current.updateViewFilters('a', { owner: 'u2' })
+    })
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    await act(async () => {
+      settles[0]({ data: null, error: null })
+      await expect(first).rejects.toBeInstanceOf(SavedViewNotUpdatedError)
+    })
+    // 2 本目が終わる前に外す（保存されていない条件を選ばせない）
+    expect(cached().map((v) => v.id)).toEqual(['b'])
+    await waitFor(() => expect(mock.calls).toHaveLength(2))
+    await act(async () => {
+      settles[1]({ data: view('a', 'Account', 'あ', { owner: 'u2' }), error: null })
+      await second
+    })
+    expect(cached().find((v) => v.id === 'a')?.filters).toEqual({ owner: 'u2' })
   })
 
   it('同じ行の上書きは 1 本ずつ送る。後の上書きが失敗したら、DB が受けた前の条件にそろえる', async () => {
