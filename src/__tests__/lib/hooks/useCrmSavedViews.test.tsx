@@ -12,7 +12,7 @@ vi.mock('@/lib/supabase/client', () => ({
   createClient: () => mocks.client,
 }))
 
-import { useCrmSavedViews, SavedViewNotDeletedError } from '@/lib/hooks/useCrmSavedViews'
+import { useCrmSavedViews, SavedViewNotDeletedError, SavedViewNotUpdatedError } from '@/lib/hooks/useCrmSavedViews'
 
 const SPACE = 'space-1'
 const ORG = 'org-1'
@@ -95,6 +95,24 @@ describe('useCrmSavedViews の読み込み', () => {
 
   it('キーに本人の id を入れる（同じ端末の別の人の見方を出さない）', () => {
     expect(crmQueryKeys.savedViews(SPACE, 'u1')).not.toEqual(crmQueryKeys.savedViews(SPACE, 'u2'))
+  })
+})
+
+describe('useCrmSavedViews の読み込みの失敗', () => {
+  it('最初の読み込みが失敗したら isLoadingError を立て、refetch で読み直せる', async () => {
+    let fail = true
+    const { result } = setup(null, () =>
+      fail ? { data: null, error: { message: 'network' } } : { data: [view('a', 'Account', 'あ')], error: null }
+    )
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    expect(result.current.isLoading).toBe(false)
+    expect(result.current.views).toEqual([])
+    fail = false
+    await act(async () => {
+      await result.current.refetch()
+    })
+    await waitFor(() => expect(result.current.views.map((v) => v.id)).toEqual(['a']))
+    expect(result.current.isLoadingError).toBe(false)
   })
 })
 
@@ -182,6 +200,18 @@ describe('useCrmSavedViews.updateViewFilters', () => {
       await expect(pending).rejects.toEqual({ code: '42501' })
     })
     expect(cached()[0].filters).toEqual({ owner: 'me' })
+  })
+
+  it('0 件（別のタブで消した・権限が外れた）なら一覧から外したまま例外を投げる', async () => {
+    const { mock, result, cached } = setup([view('a', 'Account', 'あ', { owner: 'me' }), view('b', 'Account', 'い')], () => ({
+      data: null,
+      error: null,
+    }))
+    await act(async () => {
+      await expect(result.current.updateViewFilters('a', { owner: 'all' })).rejects.toBeInstanceOf(SavedViewNotUpdatedError)
+    })
+    expect(mock.calls[0].ops.some((o) => o.op === 'maybeSingle')).toBe(true)
+    expect(cached().map((v) => v.id)).toEqual(['b'])
   })
 
   it('同じ行の上書きは 1 本ずつ送る。後の上書きが失敗したら、DB が受けた前の条件にそろえる', async () => {

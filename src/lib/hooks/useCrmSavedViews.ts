@@ -24,11 +24,15 @@ export interface UseCrmSavedViewsOptions {
 export interface UseCrmSavedViewsResult {
   /** その種類の自分の見方（名前順） */
   views: CrmSavedView[]
-  /** まだ一度も読めていない間 true（その間は保存させない） */
+  /** 読み込みの途中の間 true（その間は保存させない。失敗したら false になり isLoadingError が立つ） */
   isLoading: boolean
+  /** まだ一度も読めておらず、最後の読み込みが失敗した間 true（「まだありません」と見分ける） */
+  isLoadingError: boolean
+  /** 読み直す（読み込みに失敗したあとの「読み直す」） */
+  refetch: () => Promise<unknown>
   /** 作る。DB が決める id が要るので、返ってきてから一覧に足し、読み直す（失敗は例外） */
   createView: (name: string, filters: SavedViewFilters) => Promise<CrmSavedView>
-  /** 今の条件で上書きする。先に画面へ反映する。同じ行への書き込みは 1 本ずつ送り、全部終わったら DB が受けた値にそろえる（失敗は例外） */
+  /** 今の条件で上書きする。先に画面へ反映する。同じ行への書き込みは 1 本ずつ送り、全部終わったら DB が受けた値にそろえる。0 件なら外したまま（どちらも例外） */
   updateViewFilters: (id: string, filters: SavedViewFilters) => Promise<void>
   /** 消す。先に画面から消す。同じ行の上書きのあとに送り、失敗したら DB が受けた値で戻す。0 件なら外したまま（どちらも例外） */
   deleteView: (id: string) => Promise<void>
@@ -96,6 +100,14 @@ export class SavedViewNotDeletedError extends Error {
   }
 }
 
+/** 上書きした件数が 0 件だった（別のタブで消した・RLS で書けない）ときの例外 */
+export class SavedViewNotUpdatedError extends Error {
+  constructor() {
+    super('見方を上書きできませんでした')
+    this.name = 'SavedViewNotUpdatedError'
+  }
+}
+
 /**
  * 一覧の保存する見方（自分の分だけ）。space の全種類を 1 回で読み、種類で絞って返す。
  * 読めるのも書けるのも、その space の CRM を読める人の自分の行だけ（DB の RLS が確かめる）。
@@ -110,7 +122,7 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
   const userId = meId ?? ''
   const queryKey = useMemo(() => crmQueryKeys.savedViews(spaceId, userId), [spaceId, userId])
 
-  const { data, isPending } = useQuery<CrmSavedView[]>({
+  const { data, isPending, isLoadingError, refetch } = useQuery<CrmSavedView[]>({
     queryKey,
     queryFn: async () =>
       overlayPending(await fetchViews(supabase, spaceId, userId), writesFor(queryClient), writesPrefix(spaceId, userId)),
@@ -119,7 +131,7 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
 
   const all = meId ? (data ?? EMPTY_VIEWS) : EMPTY_VIEWS
   const views = useMemo(() => all.filter((v) => v.sobject === sobject).sort(byName), [all, sobject])
-  const isLoading = !!meId && isPending
+  const isLoading = !!meId && isPending && !isLoadingError
 
   const patchList = useCallback(
     (updater: (rows: CrmSavedView[]) => CrmSavedView[]) => {
@@ -204,9 +216,14 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
             .update({ filters })
             .eq('id', id)
             .select('*')
-            .single()
+            .maybeSingle()
           if (error) throw error
-          state.confirmed = (row as CrmSavedView | null) ?? { ...state.confirmed, filters }
+          if (!row) {
+            // RLS で書けないときもエラーにならず 0 件になる。もう無いか見えない行なので、一覧から外したまま知らせる
+            state.deleted = true
+            throw new SavedViewNotUpdatedError()
+          }
+          state.confirmed = row as CrmSavedView
         }
       ),
     [runWrite, supabase]
@@ -233,7 +250,7 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
   )
 
   return useMemo(
-    () => ({ views, isLoading, createView, updateViewFilters, deleteView }),
-    [views, isLoading, createView, updateViewFilters, deleteView]
+    () => ({ views, isLoading, isLoadingError: !!meId && isLoadingError, refetch, createView, updateViewFilters, deleteView }),
+    [views, isLoading, meId, isLoadingError, refetch, createView, updateViewFilters, deleteView]
   )
 }

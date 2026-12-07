@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookmarkSimple, CaretDown, Check, ArrowsClockwise, X } from '@phosphor-icons/react'
 import { toast } from 'sonner'
-import { useCrmSavedViews, SavedViewNotDeletedError } from '@/lib/hooks/useCrmSavedViews'
+import { useCrmSavedViews, SavedViewNotDeletedError, SavedViewNotUpdatedError } from '@/lib/hooks/useCrmSavedViews'
 import { replaceQuery } from '@/components/crm/replaceQuery'
 import { notifyUrlSearchChanged } from '@/components/crm/urlSearchStore'
 import {
@@ -45,7 +45,7 @@ export function CrmSavedViewsMenu({ spaceId, orgId, meId, sobject, current, onAp
   const rootRef = useRef<HTMLDivElement>(null)
 
   // 開いていない間も、ボタンに今の見方の名前を出すので読む（一覧の全件より小さい・30 件まで）
-  const { views, isLoading, createView, updateViewFilters, deleteView } = useCrmSavedViews({ spaceId, orgId, meId, sobject })
+  const { views, isLoading, isLoadingError, refetch, createView, updateViewFilters, deleteView } = useCrmSavedViews({ spaceId, orgId, meId, sobject })
   const activeId = useMemo(() => views.find((v) => isSameViewFilters(v.filters, current))?.id ?? null, [views, current])
   const activeName = views.find((v) => v.id === activeId)?.name ?? null
 
@@ -82,7 +82,7 @@ export function CrmSavedViewsMenu({ spaceId, orgId, meId, sobject, current, onAp
   )
 
   const save = useCallback(async () => {
-    if (saving || isLoading) return
+    if (saving || isLoading || isLoadingError) return
     const name = normalizeSavedViewName(draft)
     if (!name) {
       setError(`名前は 1〜${SAVED_VIEW_NAME_MAX} 文字で入れてください`)
@@ -98,14 +98,14 @@ export function CrmSavedViewsMenu({ spaceId, orgId, meId, sobject, current, onAp
     } finally {
       setSaving(false)
     }
-  }, [saving, isLoading, draft, createView, current])
+  }, [saving, isLoading, isLoadingError, draft, createView, current])
 
   const overwrite = useCallback(
     async (id: string) => {
       try {
         await updateViewFilters(id, current)
       } catch (e) {
-        toast.error(savedViewErrorMessage(e))
+        toast.error(e instanceof SavedViewNotUpdatedError ? '見方はもう無いか、上書きする権限がありません' : savedViewErrorMessage(e))
       }
     },
     [updateViewFilters, current]
@@ -141,6 +141,19 @@ export function CrmSavedViewsMenu({ spaceId, orgId, meId, sobject, current, onAp
         <div className="absolute left-0 top-full mt-1 z-30 w-72 bg-surface border border-gray-200 rounded-lg shadow-lg">
           {isLoading ? (
             <p className="px-3 py-3 text-xs text-gray-500">読み込み中…</p>
+          ) : isLoadingError ? (
+            <div className="flex items-center justify-between gap-2 px-3 py-3">
+              <p role="alert" className="text-xs text-red-600">
+                見方を読み込めませんでした
+              </p>
+              <button
+                type="button"
+                onClick={() => void refetch()}
+                className="shrink-0 h-7 px-2.5 text-xs font-medium text-gray-700 bg-surface border border-gray-200 rounded-md hover:bg-gray-50"
+              >
+                読み直す
+              </button>
+            </div>
           ) : views.length === 0 ? (
             <p className="px-3 py-3 text-xs text-gray-500">保存した見方はまだありません</p>
           ) : (
@@ -207,7 +220,7 @@ export function CrmSavedViewsMenu({ spaceId, orgId, meId, sobject, current, onAp
               <button
                 type="button"
                 onClick={() => void save()}
-                disabled={saving || isLoading}
+                disabled={saving || isLoading || isLoadingError}
                 className="shrink-0 h-7 px-2.5 text-xs font-medium text-white bg-indigo-600 rounded-md hover:bg-indigo-700 disabled:opacity-50"
               >
                 保存

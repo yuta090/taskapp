@@ -6,6 +6,8 @@ import type { CrmSavedView } from '@/types/database'
 const hook = vi.hoisted(() => ({
   views: [] as unknown[],
   isLoading: false,
+  isLoadingError: false,
+  refetch: vi.fn(),
   createView: vi.fn(),
   updateViewFilters: vi.fn(),
   deleteView: vi.fn(),
@@ -14,11 +16,14 @@ const hook = vi.hoisted(() => ({
 
 vi.mock('@/lib/hooks/useCrmSavedViews', () => ({
   SavedViewNotDeletedError: class SavedViewNotDeletedError extends Error {},
+  SavedViewNotUpdatedError: class SavedViewNotUpdatedError extends Error {},
   useCrmSavedViews: (args: unknown) => {
     hook.args = args
     return {
       views: hook.views,
       isLoading: hook.isLoading,
+      isLoadingError: hook.isLoadingError,
+      refetch: hook.refetch,
       createView: hook.createView,
       updateViewFilters: hook.updateViewFilters,
       deleteView: hook.deleteView,
@@ -29,7 +34,7 @@ vi.mock('@/lib/hooks/useCrmSavedViews', () => ({
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 
 import { CrmSavedViewsMenu } from '@/components/crm/CrmSavedViewsMenu'
-import { SavedViewNotDeletedError } from '@/lib/hooks/useCrmSavedViews'
+import { SavedViewNotDeletedError, SavedViewNotUpdatedError } from '@/lib/hooks/useCrmSavedViews'
 import { toast } from 'sonner'
 
 const view = (id: string, name: string, filters: Record<string, string>): CrmSavedView =>
@@ -52,6 +57,8 @@ const open = () => fireEvent.click(screen.getByRole('button', { name: /見方/ }
 beforeEach(() => {
   hook.views = []
   hook.isLoading = false
+  hook.isLoadingError = false
+  hook.refetch.mockReset()
   hook.createView.mockReset()
   hook.updateViewFilters.mockReset()
   hook.deleteView.mockReset()
@@ -205,5 +212,25 @@ describe('CrmSavedViewsMenu', () => {
     renderMenu()
     open()
     expect(screen.getByText('保存した見方はまだありません')).toBeTruthy()
+  })
+  it('読み込みに失敗したら「まだありません」ではなく失敗を出し、押すと読み直す', () => {
+    hook.isLoadingError = true
+    renderMenu()
+    open()
+    expect(screen.queryByText('保存した見方はまだありません')).toBeNull()
+    expect(screen.getByText('見方を読み込めませんでした')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '読み直す' }))
+    expect(hook.refetch).toHaveBeenCalled()
+  })
+
+  it('上書きする見方がもう無いときは、その旨を知らせる', async () => {
+    hook.views = [view('a', '今月の受注', { view: 'won_90' })]
+    hook.updateViewFilters.mockRejectedValue(new SavedViewNotUpdatedError())
+    renderMenu({ view: 'all' })
+    open()
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '「今月の受注」を今の条件で上書き' }))
+    })
+    expect(toast.error).toHaveBeenCalledWith('見方はもう無いか、上書きする権限がありません')
   })
 })
