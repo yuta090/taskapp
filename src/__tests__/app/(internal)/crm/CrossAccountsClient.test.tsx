@@ -249,6 +249,44 @@ describe('CrossAccountsClient', () => {
     expect(row.queryByText('なし')).toBeNull()
   })
 
+  it('商談は成功・ToDo は失敗なら、商談は出したまま、ToDo にだけ「読み込めませんでした」と再試行を出す', () => {
+    const base = mocks.details()
+    const detailRetry = vi.fn()
+    mocks.details.mockReturnValue(new Map([...base, ['s1', { ...base.get('s1'), openActivities: [], todosError: true, isError: true, retry: detailRetry }]]))
+    render(<CrossAccountsClient orgId="org1" />)
+    fireEvent.click(within(screen.getAllByTestId('crm-cross-company')[1]).getByRole('button'))
+    const row = within(screen.getByRole('link', { name: '株式会社ソレカラ' }).closest('li') as HTMLElement)
+    expect(row.getByText('導入商談')).toBeInTheDocument()
+    expect(row.getByText('読み込めませんでした')).toBeInTheDocument()
+    fireEvent.click(row.getByRole('button', { name: '再試行' }))
+    expect(detailRetry).toHaveBeenCalledWith('todos')
+  })
+
+  it('ToDo は成功・商談は失敗なら、ToDo は出したまま、商談にだけ「読み込めませんでした」と再試行を出す', () => {
+    const base = mocks.details()
+    const detailRetry = vi.fn()
+    mocks.details.mockReturnValue(new Map([...base, ['s1', { ...base.get('s1'), opportunities: [], opportunitiesError: true, isError: true, retry: detailRetry }]]))
+    render(<CrossAccountsClient orgId="org1" />)
+    fireEvent.click(within(screen.getAllByTestId('crm-cross-company')[1]).getByRole('button'))
+    const row = within(screen.getByRole('link', { name: '株式会社ソレカラ' }).closest('li') as HTMLElement)
+    expect(row.getByText('見積を送る')).toBeInTheDocument()
+    expect(row.getByText('読み込めませんでした')).toBeInTheDocument()
+    fireEvent.click(row.getByRole('button', { name: '再試行' }))
+    expect(detailRetry).toHaveBeenCalledWith('opportunities')
+  })
+
+  it('noAccess での再確認失敗の案内は「読み直すと、追加されたプロジェクトが表示される場合があります」。一覧がある画面は今の文面のまま', () => {
+    mocks.cross.mockReturnValue({ status: 'noAccess', companies: [], hasError: false, spaceCount: 0, mineRecheckFailed: true, retry })
+    const { unmount } = render(<CrossAccountsClient orgId="org1" />)
+    expect(screen.getByText('最新の権限を確認できませんでした。読み直すと、追加されたプロジェクトが表示される場合があります。')).toBeInTheDocument()
+    expect(screen.queryByText(/直前に確認できた内容/)).toBeNull()
+    unmount()
+
+    ready({ mineRecheckFailed: true })
+    render(<CrossAccountsClient orgId="org1" />)
+    expect(screen.getByText('最新の権限を確認できませんでした。表示は直前に確認できた内容です。')).toBeInTheDocument()
+  })
+
   it('取引先が 1 つも無ければ 0 件の表示', () => {
     ready({ companies: [] })
     render(<CrossAccountsClient orgId="org1" />)

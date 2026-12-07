@@ -20,6 +20,18 @@ const OUT_OF_RANGE = '取得範囲内にはありません'
 const SKELETON_ROWS = 6
 const ROW_HEIGHT = 44
 
+/** 商談・ToDo の片方だけ失敗したときの表示（もう片方は出したまま） */
+function DetailError({ onRetry }: { onRetry: () => void }) {
+  return (
+    <span className="text-gray-500">
+      読み込めませんでした
+      <button type="button" onClick={onRetry} className="ml-2 text-indigo-ink hover:underline">
+        再試行
+      </button>
+    </span>
+  )
+}
+
 function CompanyDetail({ orgId, company }: { orgId: string; company: CrossCompany }) {
   const spaceIds = useMemo(() => Array.from(new Set(company.entries.map((e) => e.spaceId))), [company])
   const details = useCrmCompanyDetails(spaceIds, true)
@@ -44,13 +56,13 @@ function CompanyDetail({ orgId, company }: { orgId: string; company: CrossCompan
             </div>
             {!detail ? (
               <p className="mt-1 text-gray-400">読み込み中...</p>
-            ) : detail.isError ? (
-              <p className="mt-1 text-gray-500">商談・ToDo を読み込めませんでした</p>
             ) : (
               <dl className="mt-1 grid grid-cols-[72px_minmax(0,1fr)] gap-x-3 gap-y-1 text-gray-700">
                 <dt className="text-gray-500">未完了の商談</dt>
                 <dd>
-                  {opportunities.length === 0 ? (
+                  {detail.opportunitiesError ? (
+                    <DetailError onRetry={() => detail.retry('opportunities')} />
+                  ) : opportunities.length === 0 ? (
                     <span className="text-gray-400">
                       {detail.opportunitiesPending ? '読み込み中...' : detail.opportunitiesTruncated ? OUT_OF_RANGE : 'なし'}
                     </span>
@@ -67,7 +79,9 @@ function CompanyDetail({ orgId, company }: { orgId: string; company: CrossCompan
                 </dd>
                 <dt className="text-gray-500">次の ToDo</dt>
                 <dd className="truncate">
-                  {nextTodo ? (
+                  {detail.todosError ? (
+                    <DetailError onRetry={() => detail.retry('todos')} />
+                  ) : nextTodo ? (
                     <>
                       {nextTodo.subject}
                       {nextTodo.activity_date && <span className="ml-2 tabular-nums text-gray-500">{nextTodo.activity_date}</span>}
@@ -167,7 +181,11 @@ export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
   // 前回の権限確認がチェック 0 件（noAccess）でも、再確認に失敗したら案内と読み直すを出す
   const recheckNotice = mineRecheckFailed ? (
     <div role="alert" className="flex items-center gap-3 px-4 py-2 border-b border-gray-100 text-xs text-gray-600">
-      <span>最新の権限を確認できませんでした。表示は直前に確認できた内容です。</span>
+      <span>
+        {status === 'noAccess'
+          ? '最新の権限を確認できませんでした。読み直すと、追加されたプロジェクトが表示される場合があります。'
+          : '最新の権限を確認できませんでした。表示は直前に確認できた内容です。'}
+      </span>
       <button type="button" onClick={() => void retry()} className="text-indigo-ink hover:underline">
         読み直す
       </button>

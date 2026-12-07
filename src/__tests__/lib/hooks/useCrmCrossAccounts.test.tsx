@@ -1901,6 +1901,38 @@ describe('useCrmCompanyDetails', () => {
       }
     })
 
+    it.each([
+      ['商談は成功・ToDo は失敗', 'crm_activities', { opportunitiesError: false, todosError: true, opportunitiesPending: false, todosPending: false }],
+      ['ToDo は成功・商談は失敗', 'crm_opportunities', { opportunitiesError: true, todosError: false, opportunitiesPending: false, todosPending: false }],
+    ])('失敗も商談と ToDo で分けて返す（%s）。成功した方は表示できる', async (_name, failTable, expected) => {
+      let failing = true
+      const mock = setup((call) => {
+        if (call.table === failTable && failing) return { data: null, error: new Error('detail boom') }
+        if (call.table === 'crm_opportunities') return { data: [{ id: 'o1', space_id: 's1', account_id: 'a1', is_closed: false }], error: null }
+        if (call.table === 'crm_activities') {
+          return { data: [{ id: 't1', space_id: 's1', account_id: 'a1', is_closed: false, sobject: 'Task', activity_date: null }], error: null }
+        }
+        return undefined
+      })
+      const qc = newClient(0)
+      const { result } = renderHook(() => useCrmCompanyDetails(['s1'], true), { wrapper: wrap(qc) })
+      await waitFor(() => expect(result.current.get('s1')).toMatchObject(expected))
+      const ok = result.current.get('s1')
+      if (failTable === 'crm_activities') expect(ok?.opportunities).toHaveLength(1)
+      else expect(ok?.openActivities).toHaveLength(1)
+
+      // 失敗した項目だけ取り直せる
+      failing = false
+      const before = mock.calls.filter((c) => c.table === failTable).length
+      await act(async () => {
+        result.current.get('s1')?.retry(failTable === 'crm_activities' ? 'todos' : 'opportunities')
+      })
+      await waitFor(() => expect(result.current.get('s1')).toMatchObject({ opportunitiesError: false, todosError: false }))
+      expect(mock.calls.filter((c) => c.table === failTable).length).toBeGreaterThan(before)
+      expect(result.current.get('s1')?.opportunities).toHaveLength(1)
+      expect(result.current.get('s1')?.openActivities).toHaveLength(1)
+    })
+
     it('オフラインで取り直しが paused の間も、空のキャッシュを「なし」と確定させない', async () => {
       setup()
       const qc = newClient(0)

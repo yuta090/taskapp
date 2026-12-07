@@ -230,7 +230,14 @@ export interface CompanySpaceDetail {
   opportunitiesPending: boolean
   /** 未完了の ToDo がまだ確定していない（データが無い・取得中・保留中） */
   todosPending: boolean
+  /** 商談の取得に失敗した（ToDo の表示には影響しない） */
+  opportunitiesError: boolean
+  /** 未完了の ToDo の取得に失敗した（商談の表示には影響しない） */
+  todosError: boolean
+  /** どちらかが失敗した */
   isError: boolean
+  /** 失敗した項目だけ取り直す */
+  retry: (kind: 'opportunities' | 'todos') => void
 }
 
 /**
@@ -238,6 +245,7 @@ export interface CompanySpaceDetail {
  * enabled=false の間は取りに行かない。キーは各 space の既存のキャッシュ（商談・未完了の ToDo の画面と共有）
  */
 export function useCrmCompanyDetails(spaceIds: readonly string[], enabled: boolean) {
+  const queryClient = useQueryClient()
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null)
   if (supabaseRef.current == null) supabaseRef.current = createClient()
   const supabase = supabaseRef.current as unknown as SupabaseClient
@@ -274,8 +282,10 @@ export function useCrmCompanyDetails(spaceIds: readonly string[], enabled: boole
     ids.forEach((id, i) => {
       const o = opps[i]
       const a = acts[i]
-      const opportunitiesPending = enabled && !o?.isError && !a?.isError && (!o?.data || o.fetchStatus !== 'idle')
-      const todosPending = enabled && !o?.isError && !a?.isError && (!a?.data || a.fetchStatus !== 'idle')
+      const opportunitiesError = !!o?.isError
+      const todosError = !!a?.isError
+      const opportunitiesPending = enabled && !opportunitiesError && (!o?.data || o.fetchStatus !== 'idle')
+      const todosPending = enabled && !todosError && (!a?.data || a.fetchStatus !== 'idle')
       map.set(id, {
         opportunities: o?.data ?? EMPTY_OPPORTUNITIES,
         openActivities: a?.data?.rows ?? EMPTY_ACTIVITIES,
@@ -285,9 +295,15 @@ export function useCrmCompanyDetails(spaceIds: readonly string[], enabled: boole
         isPending: enabled && (opportunitiesPending || todosPending),
         opportunitiesPending,
         todosPending,
-        isError: !!(o?.isError || a?.isError),
+        opportunitiesError,
+        todosError,
+        isError: opportunitiesError || todosError,
+        retry: (kind) =>
+          void queryClient.refetchQueries({
+            queryKey: kind === 'opportunities' ? crmQueryKeys.opportunities(id) : crmQueryKeys.openActivities(id),
+          }),
       })
     })
     return map
-  }, [ids, opps, acts, enabled])
+  }, [ids, opps, acts, enabled, queryClient])
 }
