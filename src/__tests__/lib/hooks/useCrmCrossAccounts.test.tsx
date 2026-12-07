@@ -1,7 +1,7 @@
 import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderHook, waitFor, act } from '@testing-library/react'
-import { QueryClient, QueryClientProvider, hashKey } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, hashKey, focusManager } from '@tanstack/react-query'
 import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client'
 import type { Persister, PersistedClient } from '@tanstack/react-query-persist-client'
 import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
@@ -42,6 +42,9 @@ let holdAccountsFor: Partial<Record<string, Promise<void>>> = {}
 /** 自分のチェックの取得を、resolve するまで止める・失敗させる */
 let holdMine: Promise<void> | null = null
 let failMine = false
+/** space の名前の取得を、resolve するまで止める・失敗させる */
+let holdSpaces: Promise<void> | null = null
+let failSpaces = false
 
 function setup(extra?: (call: RecordedCall) => Result | Promise<Result> | undefined) {
   const mock = makeSupabaseMock((call) => {
@@ -56,7 +59,11 @@ function setup(extra?: (call: RecordedCall) => Result | Promise<Result> | undefi
     }
     if (call.table === 'spaces') {
       const ids = (opArgs(call, 'in') ?? [])[1] as string[]
-      return { data: spaceRows.filter((r) => ids.includes(r.id)), error: null }
+      return (async () => {
+        if (holdSpaces) await holdSpaces
+        if (failSpaces) return { data: null, error: new Error('spaces boom') }
+        return { data: spaceRows.filter((r) => ids.includes(r.id)), error: null }
+      })()
     }
     if (call.table === 'crm_accounts') {
       const spaceId = (opArgs(call, 'eq') as string[])[1]
@@ -97,6 +104,8 @@ beforeEach(() => {
   holdAccountsFor = {}
   holdMine = null
   failMine = false
+  holdSpaces = null
+  failSpaces = false
   mine = [
     { space_id: 's1', can_write: false },
     { space_id: 's2', can_write: true },
@@ -483,6 +492,130 @@ describe('useCrmCrossAccounts — 開いたままチェックが変わったと�
     })
     await new Promise((r) => setTimeout(r, 40))
     expect(spacesOf(result)).toEqual(['s1', 's2'])
+  })
+})
+
+describe('useCrmCrossAccounts — space の名前（アーカイブ）の再確認', () => {
+  const spacesOf = (r: { current: ReturnType<typeof useCrmCrossAccounts> }) =>
+    Array.from(new Set(r.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId)))).sort()
+  const crossKey = () => crmQueryKeys.crossSpaces(ORG, ['s1', 's2'])
+  const seedFresh = (qc: QueryClient) => {
+    qc.setQueryData(crmQueryKeys.accessMine(ORG), mine)
+    qc.setQueryData(crossKey(), [spaceRow('s1', '営業A'), spaceRow('s2', '営業B')]) // アーカイブ前の表（新しい）
+  }
+  const blur = async () => {
+    await act(async () => {
+      focusManager.setFocused(false)
+      focusManager.setFocused(true)
+    })
+  }
+
+  it('キャッシュが新しい状態で開いても、取り直しの応答でアーカイブ済みになった space の会社は消える', async () => {
+    spaceRows = [spaceRow('s1', '営業A'), spaceRow('s2', '営業B', ORG, '2026-12-01T00:00:00Z')]
+    const mock = setup()
+    const qc = newClient(Infinity)
+    seedFresh(qc)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1']))
+    expect(mock.calls.filter((c) => c.table === 'spaces').length).toBeGreaterThan(0)
+  })
+
+  it('取り直しが失敗したら（キャッシュが残っていても）error。読み直すと space の名前も取り直して ready に戻る', async () => {
+    failSpaces = true
+    setup()
+    const qc = newClient(Infinity)
+    seedFresh(qc)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('error'))
+
+    failSpaces = false
+    spaceRows = [spaceRow('s1', '営業A'), spaceRow('s2', '営業B', ORG, '2026-12-01T00:00:00Z')]
+    await act(async () => {
+      await result.current.retry()
+    })
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1']))
+  })
+
+  it('フォーカス復帰で、別のタブでアーカイブした space の会社が消える。取り直しが失敗したら error', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1', 's2']))
+
+    spaceRows = [spaceRow('s1', '営業A'), spaceRow('s2', '営業B', ORG, '2026-12-01T00:00:00Z')]
+    await blur()
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1']))
+
+    failSpaces = true
+    await blur()
+    await waitFor(() => expect(result.current.status).toBe('error'))
+  })
+
+  it('チェックの増減で space の名前のキーが変わっても、一覧は消えない。新しい space の会社は名前が取れてから出る', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    const history: number[] = []
+    const { result } = renderHook(
+      () => {
+        const r = useCrmCrossAccounts(ORG)
+        history.push(r.companies.length)
+        return r
+      },
+      { wrapper: wrap(qc) }
+    )
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1', 's2']))
+    const settled = history.length
+
+    const gate = deferred()
+    holdSpaces = gate.promise // 新しい組み合わせの名前の取得を止める
+    mine = [...mine, { space_id: 's3', can_write: false }]
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.accessMine(ORG) })
+    })
+    await new Promise((r) => setTimeout(r, 60))
+    expect(result.current.status).toBe('ready')
+    expect(spacesOf(result)).toEqual(['s1', 's2']) // 前の表の space だけで描く（s3 はまだ出さない）
+    expect(history.slice(settled).every((n) => n > 0)).toBe(true)
+
+    holdSpaces = null
+    gate.resolve()
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1', 's2', 's3']))
+    expect(history.slice(settled).every((n) => n > 0)).toBe(true)
+  })
+
+  it('チェックが別の space に入れ替わって名前を待つ間は、noAccess にならない', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1', 's2']))
+
+    const gate = deferred()
+    holdSpaces = gate.promise
+    mine = [{ space_id: 's3', can_write: false }]
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.accessMine(ORG) })
+    })
+    await new Promise((r) => setTimeout(r, 60))
+    expect(result.current.status).toBe('loading')
+
+    holdSpaces = null
+    gate.resolve()
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(spacesOf(result)).toEqual(['s3'])
+  })
+})
+
+describe('useCrmCrossAccounts — 権限キャッシュがあるときの開き方', () => {
+  it('権限のキャッシュがあって開いたとき、crm_space_access へのリクエストは 1 回だけ（マウント時の自動取得と確認が重ならない）', async () => {
+    const mock = setup()
+    const qc = newClient(0)
+    qc.setQueryData(crmQueryKeys.accessMine(ORG), mine)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    await new Promise((r) => setTimeout(r, 60))
+    expect(mock.calls.filter((c) => c.table === 'crm_space_access')).toHaveLength(1)
   })
 })
 

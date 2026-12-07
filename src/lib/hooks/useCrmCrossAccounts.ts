@@ -79,7 +79,7 @@ export function useCrmCrossAccounts(orgId: string | null) {
   //   そのあと画面に戻ったときなどの取り直しが成功するたびに更新する（開いたままチェックを取り消された space を、すぐ外す）。
   //   復元・setQueryData は「サーバーから取れた」ではないので対象にしない
   const isRestoring = useIsRestoring()
-  const mine = useCrmAccessMine(orgId, { enabled: enabledForOrg, refreshOnOpen: true })
+  const mine = useCrmAccessMine(orgId, { enabled: enabledForOrg, refreshOnOpen: true, fetchOnMountByCaller: true })
   const refetchMine = mine.refetch // observer に結び付いた関数で、同じ組織の間は変わらない
   const [attempt, setAttempt] = useState(0)
   const [verify, setVerify] = useState<{ key: string; ok: boolean } | null>(null)
@@ -128,7 +128,7 @@ export function useCrmCrossAccounts(orgId: string | null) {
 
   // space の名前と「対象にしてよいか」（この組織・アーカイブしていない）。読み込み中は info が null
   // （名前が無いので会社は出さないが、取引先の取得は待たない）
-  const spaces = useCrmCrossSpaces(orgId, mineIds, mineIds.length > 0)
+  const spaces = useCrmCrossSpaces(orgId, mineIds, mineIds.length > 0, { refreshOnOpen: true })
   const spaceInfo = spaces.info
 
   // 取りに行く space。自分のチェックの space_id だけで始め（space の名前を待たない）、
@@ -177,10 +177,12 @@ export function useCrmCrossAccounts(orgId: string | null) {
 
   let status: CrmCrossStatus
   if (!enabledForOrg) status = 'disabled'
-  else if (mineFailed || spaces.isLoadingError) status = 'error'
+  else if (mineFailed || spaces.isError) status = 'error'
   else if (!mineVerified) status = 'loading'
-  else if (mineIds.length === 0 || targetIds.length === 0) status = 'noAccess'
-  else if (!spaceInfo) status = 'loading'
+  else if (mineIds.length === 0) status = 'noAccess'
+  // 名前の表が前の組み合わせのもの（取得中）で、対象がまだ無いときは、noAccess とは言わず待つ
+  else if (targetIds.length === 0 && !spaces.isPlaceholder) status = 'noAccess'
+  else if (!spaceInfo || targetIds.length === 0) status = 'loading'
   else if (companies.length > 0) status = 'ready'
   else if (pendingCount > 0) status = 'loading'
   // 会社が 0 社で、結果が出そろった。全対象が成功したときだけ「取引先はまだありません」と確定し、
@@ -190,7 +192,7 @@ export function useCrmCrossAccounts(orgId: string | null) {
   const retry = useCallback(async () => {
     const jobs: Array<Promise<unknown>> = []
     if (mineFailed) setAttempt((n) => n + 1)
-    if (spaces.isLoadingError) jobs.push(spaces.retry())
+    if (spaces.isError) jobs.push(spaces.retry())
     for (const s of states) {
       if (s.failed) jobs.push(queryClient.refetchQueries({ queryKey: crmQueryKeys.accounts(s.spaceId) }))
     }

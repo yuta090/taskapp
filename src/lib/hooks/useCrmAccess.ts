@@ -49,6 +49,11 @@ interface MineOptions {
    * すぐ出すため）。営業の画面・LeftNav は既定の取り直し方のまま
    */
   refreshOnOpen?: boolean
+  /**
+   * 開いたときの取り直しを、呼び出し側が自分で行う（マウント時の自動取得をしない）。
+   * 手元の値があるときに、自動取得と呼び出し側の取り直しの 2 回が飛ぶのを避ける。タブに戻ったときの取り直しは refreshOnOpen のまま
+   */
+  fetchOnMountByCaller?: boolean
 }
 
 /**
@@ -56,7 +61,10 @@ interface MineOptions {
  * LeftNav の「営業」の入口と、営業の画面の「権限がありません」の出し分けに使う。
  * 取引先の読み込みはこれを待たない（権限が無ければ RLS が 0 件を返す）。
  */
-export function useCrmAccessMine(orgId: string | null, { enabled = true, refreshOnOpen = false }: MineOptions = {}) {
+export function useCrmAccessMine(
+  orgId: string | null,
+  { enabled = true, refreshOnOpen = false, fetchOnMountByCaller = false }: MineOptions = {}
+) {
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null)
   if (supabaseRef.current == null) supabaseRef.current = createClient()
   const supabase = supabaseRef.current as unknown as SupabaseClient
@@ -75,7 +83,9 @@ export function useCrmAccessMine(orgId: string | null, { enabled = true, refresh
       return (rows ?? []) as CrmMyAccessRow[]
     },
     enabled: !!orgId && enabled,
-    ...(refreshOnOpen ? { refetchOnMount: 'always' as const, refetchOnWindowFocus: 'always' as const } : {}),
+    ...(refreshOnOpen
+      ? { refetchOnMount: fetchOnMountByCaller ? (false as const) : ('always' as const), refetchOnWindowFocus: 'always' as const }
+      : {}),
   })
 
   return {
