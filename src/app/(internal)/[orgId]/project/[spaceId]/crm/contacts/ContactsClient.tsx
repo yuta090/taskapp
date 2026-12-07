@@ -3,7 +3,7 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { MagnifyingGlass } from '@phosphor-icons/react'
+import { Check, MagnifyingGlass } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { AccountPicker } from '@/components/crm/AccountPicker'
 import { useCrmInspector } from '@/components/crm/useCrmInspector'
@@ -19,6 +19,8 @@ import { useCrmServerSearch } from '@/lib/hooks/useCrmServerSearch'
 import { useDebouncedValue } from '@/lib/hooks/useDebouncedValue'
 import { ServerSearchStatus } from '@/components/crm/ServerSearchStatus'
 import { CsvExportButton } from '@/components/crm/CsvExportButton'
+import { CrmBulkBar, CrmSelectModeButton } from '@/components/crm/CrmBulkBar'
+import { useCrmSelection } from '@/components/crm/useCrmSelection'
 import { CRM_SEARCH_DEBOUNCE_MS, isServerSearchQuery, matchingAccountIds, overlayLocalRows } from '@/lib/crm/serverSearch'
 import type { OwnerFilter } from '@/lib/crm/accountSearch'
 import { filterContacts, kanaOf } from '@/lib/crm/contactSearch'
@@ -33,6 +35,7 @@ interface ContactsClientProps {
 
 const ROW_HEIGHT = 44
 const SKELETON_ROWS = 8
+const NOT_SELECTABLE_TITLE = '検索で見つけた行はまとめて変えられません'
 // 列の幅（ヘッダーと行で同じにする）。列の並びは Portal の責任者の一覧（名前 → フリガナ → 取引先 → 役職 → 電話 → メール）に合わせ、
 // そのあとに 担当・更新。右に Inspector（400px）が開くと本体が狭くなるので、広い画面（2xl）だけ全列を出し、
 // md〜は 名前・取引先・電話・担当、スマホは 名前・担当 に絞る
@@ -53,7 +56,11 @@ function ContactRowView({
   accountName,
   ownerName,
   selected,
+  selectMode,
+  checked,
+  selectable,
   onSelect,
+  onToggle,
   top,
 }: {
   contact: CrmContact
@@ -61,28 +68,49 @@ function ContactRowView({
   accountName: string
   ownerName: string
   selected: boolean
+  selectMode: boolean
+  checked: boolean
+  selectable: boolean
   onSelect: (id: string) => void
+  onToggle: (id: string) => void
   top: number
 }) {
+  const activate = () => (selectMode ? (selectable ? onToggle(contact.id) : undefined) : onSelect(contact.id))
   return (
     <div
-      role="button"
+      {...(selectMode
+        ? {
+            role: 'checkbox',
+            'aria-checked': checked,
+            'aria-label': contact.name,
+            ...(selectable ? {} : { 'aria-disabled': true, title: NOT_SELECTABLE_TITLE }),
+          }
+        : { role: 'button', 'aria-pressed': selected })}
       tabIndex={0}
-      aria-pressed={selected}
       data-testid={`crm-contact-row-${contact.id}`}
-      onClick={() => onSelect(contact.id)}
+      onClick={activate}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault()
-          onSelect(contact.id)
+          activate()
         }
       }}
       style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: ROW_HEIGHT, transform: `translateY(${top}px)` }}
       className={`${GRID} border-b border-gray-100 cursor-pointer text-sm text-gray-900 transition-colors ${
-        selected ? 'bg-gray-100' : 'hover:bg-gray-50'
+        selectMode && checked ? 'bg-indigo-50' : selected && !selectMode ? 'bg-gray-100' : 'hover:bg-gray-50'
       }`}
     >
-      <span className="truncate font-medium">{contact.name}</span>
+      <span className="flex min-w-0 items-center gap-2 font-medium">
+        {selectMode && (
+          <span
+            aria-hidden
+            className={`flex h-4 w-4 flex-shrink-0 items-center justify-center rounded border ${selectable ? '' : 'opacity-40'} ${checked ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-gray-300 bg-surface'}`}
+          >
+            {checked && <Check weight="bold" className="text-2xs" />}
+          </span>
+        )}
+        <span className="truncate">{contact.name}</span>
+      </span>
       <span className={`text-gray-500 truncate ${WIDE_ONLY}`}>{kana}</span>
       <span className={`text-gray-500 truncate ${MD_ONLY}`}>{accountName}</span>
       <span className={`text-gray-500 truncate ${WIDE_ONLY}`}>{contact.title ?? ''}</span>
@@ -101,7 +129,7 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
   const { meId } = useCrmPermissions(orgId, spaceId)
   const { rows: mineRows } = useCrmAccessMine(orgId)
   const { canWrite } = selectMyAccess(mineRows, spaceId)
-  const { contacts, isPending, isLoadingError, truncated, createContact } = useCrmContacts({ spaceId, orgId, meId })
+  const { contacts, isPending, isLoadingError, truncated, createContact, updateContact } = useCrmContacts({ spaceId, orgId, meId })
   // 取引先の名前の表示・検索・作成の取引先の選択に使う（キャッシュがあればすぐ出る）
   const { accounts, isPending: accountsPending } = useCrmAccounts({ spaceId, orgId, meId })
   const { owners, ownerNameById } = useCrmOwners({ spaceId, orgId, meId })
@@ -187,11 +215,17 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
     [filtered, sort, accountNameOf, ownerNameById]
   )
 
+  // まとめて変えられるのは、手元の一覧にある行だけ（サーバー検索で見つけた行は更新関数が書けない）
+  const localIds = useMemo(() => new Set(contacts.map((r) => r.id)), [contacts])
+  const selectableIds = useMemo(() => visible.filter((r) => localIds.has(r.id)).map((r) => r.id), [visible, localIds])
+  const selection = useCrmSelection(selectableIds, { enabled: canWrite })
+
   // 右の Inspector（責任者 ⇄ 取引先の行き来もここで持つ）
   useCrmInspector({
     orgId,
     spaceId,
-    selection: selectedId ? { kind: 'contact', id: selectedId } : null,
+    // 選択モードの間は詳細を閉じる（まとめて変更と詳細での変更が、同じ行で重ならないように）
+    selection: selectedId && !selection.selectMode ? { kind: 'contact', id: selectedId } : null,
     onClose: () => select(null),
   })
 
@@ -275,7 +309,8 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
 
       <div className="flex items-center gap-4 px-4 py-1.5 border-b border-gray-100 text-xs text-gray-500">
         <span className="tabular-nums">{visible.length} 件</span>
-        <div className="ml-auto">
+        <div className="ml-auto flex items-center gap-2">
+          {canWrite && <CrmSelectModeButton active={selection.selectMode} onClick={selection.toggleMode} />}
           <CsvExportButton spaceId={spaceId} sobject="Contact" rows={visible} getLookups={() => ({ accountNameById })} />
         </div>
       </div>
@@ -371,7 +406,11 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
                   accountName={accountNameOf(contact.account_id)}
                   ownerName={contact.owner_id ? (ownerNameById.get(contact.owner_id) ?? '') : ''}
                   selected={contact.id === selectedId}
+                  selectMode={selection.selectMode}
+                  checked={selection.isChecked(contact.id)}
+                  selectable={localIds.has(contact.id)}
                   onSelect={select}
+                  onToggle={selection.toggle}
                   top={vItem.start}
                 />
               )
@@ -384,6 +423,19 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
           </p>
         )}
       </div>
+      {selection.selectMode && (
+        <CrmBulkBar
+          selectedIds={selection.selectedIds}
+          visibleCount={selectableIds.length}
+          allChecked={selection.allChecked}
+          onToggleAll={selection.toggleAll}
+          onExit={selection.exit}
+          onDeselect={selection.deselect}
+          onBusyChange={selection.setLocked}
+          owners={owners}
+          updateOwner={(id, ownerId, options) => updateContact(id, { owner_id: ownerId }, options)}
+        />
+      )}
     </div>
   )
 }

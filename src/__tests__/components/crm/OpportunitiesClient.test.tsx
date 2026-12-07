@@ -1050,3 +1050,84 @@ describe('OpportunitiesClient — CSV で書き出す', () => {
     expect(screen.getByRole('button', { name: 'CSV で書き出す' })).toBeEnabled()
   })
 })
+
+describe('OpportunitiesClient — まとめて変更（選択モード）', () => {
+  it('サーバー検索で見つけた行（手元の一覧に無い行）は選べない。手元にある行は選べる', () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      searchState.data = [opp({ id: 'old1', name: '古い基幹の案件', stage_name: 'quote' }), OPPS[0]]
+      setup({ truncated: true })
+      fireEvent.change(screen.getByRole('searchbox', { name: '商談を絞り込む' }), { target: { value: '基幹' } })
+      act(() => {
+        vi.advanceTimersByTime(600)
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+      fireEvent.click(screen.getByTestId('crm-opportunity-row-old1'))
+      fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+      const foundRow = screen.getByRole('checkbox', { name: '古い基幹の案件' })
+      expect(foundRow).toHaveAttribute('aria-checked', 'false')
+      expect(foundRow).toHaveAttribute('aria-disabled', 'true')
+      expect(foundRow).toHaveAttribute('title', '検索で見つけた行はまとめて変えられません')
+      expect(screen.getByRole('checkbox', { name: '基幹刷新' })).toHaveAttribute('aria-checked', 'true')
+      expect(screen.getByText('1 件選択')).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('編集できない人には「まとめて変更」ボタンが出ない', () => {
+    setup({ canWrite: false })
+    expect(screen.queryByRole('button', { name: 'まとめて変更' })).toBeNull()
+  })
+
+  it('ボタンを押して行を押すと、行が選ばれた状態になる。Inspector は開かない', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+    expect(screen.getByRole('checkbox', { name: '基幹刷新' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('checkbox', { name: '保守契約' })).toHaveAttribute('aria-checked', 'false')
+    expect(lastInspector()).toBeNull()
+    // もう一度押すと外れる
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+    expect(screen.getByRole('checkbox', { name: '基幹刷新' })).toHaveAttribute('aria-checked', 'false')
+  })
+
+  it('2 行選んで担当をまとめて変えると、updateOpportunity を 2 行それぞれに呼ぶ', async () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p2'))
+    expect(screen.getByText('2 件選択')).toBeInTheDocument()
+    fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: ME } })
+    await waitFor(() => expect(updateOpportunity).toHaveBeenCalledTimes(2))
+    expect(updateOpportunity).toHaveBeenCalledWith('p1', { owner_id: ME }, expect.objectContaining({ requireRow: true }))
+    expect(updateOpportunity).toHaveBeenCalledWith('p2', { owner_id: ME }, expect.objectContaining({ requireRow: true }))
+  })
+
+  it('「選択をやめる」でバーが消え、行は元の押すと Inspector が開く形に戻る', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    expect(screen.getByRole('region', { name: 'まとめて変更' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '選択をやめる' }))
+    expect(screen.queryByRole('region', { name: 'まとめて変更' })).toBeNull()
+    expect(screen.queryByRole('checkbox', { name: '基幹刷新' })).toBeNull()
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+    expect(lastInspector()).not.toBeNull()
+  })
+
+  it('フェーズをまとめて変えると、updateOpportunity を { stage_name } で 2 行に呼ぶ。無効なフェーズは候補に出ない', async () => {
+    setup({
+      stages: [...STAGES, stage({ api_name: 'old', label: '昔のフェーズ', sort_order: 5, is_active: false })],
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p2'))
+    const select = screen.getByRole('combobox', { name: 'フェーズをまとめて変える' })
+    const labels = within(select).getAllByRole('option').map((o) => o.textContent)
+    expect(labels).toEqual(['フェーズを変える', '見積提出', '契約手続き', '受注', '失注'])
+    fireEvent.change(select, { target: { value: 'procedure' } })
+    await waitFor(() => expect(updateOpportunity).toHaveBeenCalledTimes(2))
+    expect(updateOpportunity).toHaveBeenCalledWith('p1', { stage_name: 'procedure' }, expect.objectContaining({ requireRow: true }))
+    expect(updateOpportunity).toHaveBeenCalledWith('p2', { stage_name: 'procedure' }, expect.objectContaining({ requireRow: true }))
+  })
+})

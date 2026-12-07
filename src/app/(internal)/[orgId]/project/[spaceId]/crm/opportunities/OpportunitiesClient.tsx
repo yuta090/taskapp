@@ -3,7 +3,7 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { MagnifyingGlass } from '@phosphor-icons/react'
+import { Check, MagnifyingGlass } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { AccountPicker } from '@/components/crm/AccountPicker'
 import { FollowUpBadges } from '@/components/crm/FollowUpBadges'
@@ -22,6 +22,8 @@ import { useCrmServerSearch } from '@/lib/hooks/useCrmServerSearch'
 import { useDebouncedValue } from '@/lib/hooks/useDebouncedValue'
 import { ServerSearchStatus } from '@/components/crm/ServerSearchStatus'
 import { CsvExportButton } from '@/components/crm/CsvExportButton'
+import { CrmBulkBar, CrmSelectModeButton } from '@/components/crm/CrmBulkBar'
+import { useCrmSelection } from '@/components/crm/useCrmSelection'
 import { CRM_SEARCH_DEBOUNCE_MS, isServerSearchQuery, matchingAccountIds, overlayLocalRows } from '@/lib/crm/serverSearch'
 import type { OwnerFilter } from '@/lib/crm/accountSearch'
 import {
@@ -31,7 +33,7 @@ import {
   followUpIssuesByOpportunity,
   type FollowUpIssue,
 } from '@/lib/crm/followUp'
-import { formatAmountYen } from '@/lib/crm/opportunityFields'
+import { formatAmountYen, sortedStages } from '@/lib/crm/opportunityFields'
 import {
   OPPORTUNITY_STATUS_VIEWS,
   countByStatusView,
@@ -49,6 +51,7 @@ interface OpportunitiesClientProps {
 
 const ROW_HEIGHT = 44
 const SKELETON_ROWS = 8
+const NOT_SELECTABLE_TITLE = '検索で見つけた行はまとめて変えられません'
 // 列の幅（ヘッダーと行で同じにする）。列の並びは Portal の商談の一覧（商談名 → 取引先 → フェーズ → 完了予定日 → 金額 → 担当）に合わせ、
 // そのあとに 更新。右に Inspector（400px）が開くと本体が狭くなるので、広い画面（2xl）だけ全列を出し、
 // md〜は 商談名・取引先・フェーズ・金額・担当、スマホは 商談名・担当 に絞る
@@ -81,7 +84,11 @@ function OpportunityRowView({
   ownerName,
   issues,
   selected,
+  selectMode,
+  checked,
+  selectable,
   onSelect,
+  onToggle,
   top,
 }: {
   opportunity: CrmOpportunity
@@ -90,28 +97,47 @@ function OpportunityRowView({
   ownerName: string
   issues: readonly FollowUpIssue[]
   selected: boolean
+  selectMode: boolean
+  checked: boolean
+  selectable: boolean
   onSelect: (id: string) => void
+  onToggle: (id: string) => void
   top: number
 }) {
+  const activate = () => (selectMode ? (selectable ? onToggle(opportunity.id) : undefined) : onSelect(opportunity.id))
   return (
     <div
-      role="button"
+      {...(selectMode
+        ? {
+            role: 'checkbox',
+            'aria-checked': checked,
+            'aria-label': opportunity.name,
+            ...(selectable ? {} : { 'aria-disabled': true, title: NOT_SELECTABLE_TITLE }),
+          }
+        : { role: 'button', 'aria-pressed': selected })}
       tabIndex={0}
-      aria-pressed={selected}
       data-testid={`crm-opportunity-row-${opportunity.id}`}
-      onClick={() => onSelect(opportunity.id)}
+      onClick={activate}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault()
-          onSelect(opportunity.id)
+          activate()
         }
       }}
       style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: ROW_HEIGHT, transform: `translateY(${top}px)` }}
       className={`${GRID} border-b border-gray-100 cursor-pointer text-sm text-gray-900 transition-colors ${
-        selected ? 'bg-gray-100' : 'hover:bg-gray-50'
+        selectMode && checked ? 'bg-indigo-50' : selected && !selectMode ? 'bg-gray-100' : 'hover:bg-gray-50'
       }`}
     >
       <span className="flex min-w-0 items-center gap-2">
+        {selectMode && (
+          <span
+            aria-hidden
+            className={`flex h-4 w-4 flex-shrink-0 items-center justify-center rounded border ${selectable ? '' : 'opacity-40'} ${checked ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-gray-300 bg-surface'}`}
+          >
+            {checked && <Check weight="bold" className="text-2xs" />}
+          </span>
+        )}
         <span className="truncate font-medium">{opportunity.name}</span>
         {/* 行の幅が足りないスマホでは出さない（「要対応のみ」の絞り込みで見つける） */}
         {issues.length > 0 && (
@@ -139,7 +165,7 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
   const { canWrite } = selectMyAccess(mineRows, spaceId)
   // フェーズを先に読む（商談を作るときの既定のフェーズと、見方の判定に使う）
   const { stages } = useCrmOpportunityStages({ spaceId })
-  const { opportunities, isPending, isLoadingError, truncated, createOpportunity } = useCrmOpportunities({ spaceId, orgId, meId })
+  const { opportunities, isPending, isLoadingError, truncated, createOpportunity, updateOpportunity } = useCrmOpportunities({ spaceId, orgId, meId })
   // 抜け漏れの判定に使う ToDo は、未完了の Task だけを別に読んだ一覧（全件は作った新しい順 10,000 件までで、
   // 古い未完了の ToDo が落ちるため使わない）。読み込みが終わるまでは判定しない（全部「ToDo なし」と誤って出さないため）
   const {
@@ -272,11 +298,22 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
   // 合計は並べ替える前の行から足す（足す順で小数の端数が変わり、並べ替えで合計がずれないように）
   const totalAmount = useMemo(() => filtered.reduce((sum, o) => sum + (o.amount ?? 0), 0), [filtered])
 
+  // まとめて変えられるのは、手元の一覧にある行だけ（サーバー検索で見つけた行は更新関数が書けない）
+  const localIds = useMemo(() => new Set(opportunities.map((r) => r.id)), [opportunities])
+  const selectableIds = useMemo(() => visible.filter((r) => localIds.has(r.id)).map((r) => r.id), [visible, localIds])
+  const selection = useCrmSelection(selectableIds, { enabled: canWrite })
+  // まとめて変えるフェーズの候補。有効なフェーズだけを、設定の並び順で
+  const stageOptions = useMemo(
+    () => sortedStages(stages.filter((s) => s.is_active)).map((s) => ({ value: s.api_name, label: s.label })),
+    [stages]
+  )
+
   // 右の Inspector（商談 ⇄ 取引先の行き来もここで持つ）
   useCrmInspector({
     orgId,
     spaceId,
-    selection: selectedId ? { kind: 'opportunity', id: selectedId } : null,
+    // 選択モードの間は詳細を閉じる（まとめて変更と詳細での変更が、同じ行で重ならないように）
+    selection: selectedId && !selection.selectMode ? { kind: 'opportunity', id: selectedId } : null,
     onClose: () => select(null),
   })
 
@@ -405,7 +442,8 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
 
       <div className="flex items-center gap-4 px-4 py-1.5 border-b border-gray-100 text-xs text-gray-500">
         <span className="tabular-nums">{`${visible.length} 件 / 合計 ${formatAmountYen(totalAmount) || '¥0'}`}</span>
-        <div className="ml-auto">
+        <div className="ml-auto flex items-center gap-2">
+          {canWrite && <CrmSelectModeButton active={selection.selectMode} onClick={selection.toggleMode} />}
           <CsvExportButton spaceId={spaceId} sobject="Opportunity" rows={visible} getLookups={() => ({ accountNameById })} />
         </div>
       </div>
@@ -501,7 +539,11 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
                   ownerName={opportunity.owner_id ? (ownerNameById.get(opportunity.owner_id) ?? '') : ''}
                   issues={issuesById.get(opportunity.id) ?? NO_ISSUES}
                   selected={opportunity.id === selectedId}
+                  selectMode={selection.selectMode}
+                  checked={selection.isChecked(opportunity.id)}
+                  selectable={localIds.has(opportunity.id)}
                   onSelect={select}
+                  onToggle={selection.toggle}
                   top={vItem.start}
                 />
               )
@@ -514,6 +556,21 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
           </p>
         )}
       </div>
+      {selection.selectMode && (
+        <CrmBulkBar
+          selectedIds={selection.selectedIds}
+          visibleCount={selectableIds.length}
+          allChecked={selection.allChecked}
+          onToggleAll={selection.toggleAll}
+          onExit={selection.exit}
+          onDeselect={selection.deselect}
+          onBusyChange={selection.setLocked}
+          owners={owners}
+          updateOwner={(id, ownerId, options) => updateOpportunity(id, { owner_id: ownerId }, options)}
+          stages={stageOptions}
+          updateStage={(id, stageName, options) => updateOpportunity(id, { stage_name: stageName }, options)}
+        />
+      )}
     </div>
   )
 }

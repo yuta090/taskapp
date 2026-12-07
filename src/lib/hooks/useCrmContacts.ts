@@ -10,6 +10,9 @@ import { syncActivitiesAfterAccountMove, syncActivitiesAfterContactDelete } from
 import { localTimestamp } from '@/lib/crm/time'
 import { buildContactName, buildContactPhoneDigits, nullIfBlank } from '@/lib/crm/contactFields'
 import type { CrmContact, CrmContactInsert, CrmContactUpdate } from '@/types/database'
+import { CRM_ROW_MISSING_MESSAGE, CrmUpdateSkipped, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
+import { claimWrite, failWrite, pickFields, succeedWrite } from '@/lib/crm/pendingWrites'
+import { sendRowUpdate } from '@/lib/crm/rowUpdateQueue'
 
 /**
  * 責任者を読む上限。10,000 件までを手元に持ち、検索・絞り込みは手元の全件に対して行う。
@@ -104,7 +107,7 @@ export interface UseCrmContactsResult {
   /** 上限（10,000 件）まで読んで、まだ続きがありうる */
   truncated: boolean
   createContact: (input: CreateContactInput) => Promise<CrmContact>
-  updateContact: (id: string, patch: CrmContactUpdate) => Promise<void>
+  updateContact: (id: string, patch: CrmContactUpdate, options?: CrmUpdateOptions) => Promise<void>
   deleteContact: (id: string) => Promise<void>
 }
 
@@ -217,7 +220,7 @@ export function useCrmContacts({ spaceId, orgId, meId = null, enabled = true }: 
   )
 
   const updateContact = useCallback(
-    async (id: string, rawPatch: CrmContactUpdate): Promise<void> => {
+    async (id: string, rawPatch: CrmContactUpdate, { requireRow = false, shouldSend }: CrmUpdateOptions = {}): Promise<void> => {
       const patch = normalizeText(rawPatch)
       if (typeof patch.last_name === 'string') {
         patch.last_name = patch.last_name.trim()
@@ -226,38 +229,73 @@ export function useCrmContacts({ spaceId, orgId, meId = null, enabled = true }: 
       const keys = Object.keys(patch) as Array<keyof CrmContactUpdate>
       const neverLoaded = await cancelInFlightList()
       const current = queryClient.getQueryData<CrmContact[]>(queryKey)?.find((r) => r.id === id)
-      if (!current) return
+      if (!current) {
+        // まとめて変更からは、一覧に無い行を「変えられた」と数えないよう失敗にする
+        if (requireRow) {
+          void markListStale(neverLoaded)
+          throw new Error(CRM_ROW_MISSING_MESSAGE)
+        }
+        return
+      }
+      if (shouldSend && !shouldSend()) {
+        void markListStale(neverLoaded)
+        throw new CrmUpdateSkipped()
+      }
       // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）。
       // 表示名・電話の数字も、直した項目から作り直した分だけ一緒に戻す
-      const previous: Partial<CrmContact> = {}
-      for (const key of keys) (previous as Record<string, unknown>)[key] = current[key as keyof CrmContact]
-      if ('last_name' in patch || 'first_name' in patch) previous.name = current.name
-      if ('phone' in patch || 'mobile_phone' in patch) previous.phone_digits = current.phone_digits
+      const previousOf = (base: CrmContact) => {
+        const previous: Partial<CrmContact> = {}
+        for (const key of keys) (previous as Record<string, unknown>)[key] = base[key as keyof CrmContact]
+        if ('last_name' in patch || 'first_name' in patch) previous.name = base.name
+        if ('phone' in patch || 'mobile_phone' in patch) previous.phone_digits = base.phone_digits
+        return previous
+      }
 
       const now = localTimestamp()
       // 直した行は先頭へ（読み込みの並び＝updated_at の新しい順に合わせる）
-      patchList((rows) => {
-        const target = rows.find((r) => r.id === id)
-        if (!target) return rows
-        return [{ ...withDerived(target, patch), updated_at: now }, ...rows.filter((r) => r.id !== id)]
+      // 手元へ入れた行（入れられたときだけ、失敗で戻す値を覚える）
+      const appliedRef: { row: CrmContact | null } = { row: null }
+      let writeToken: number | null = null
+      const applyOptimistic = () => {
+        patchList((rows) => {
+          const target = rows.find((r) => r.id === id)
+          if (!target) return rows
+          const next = { ...withDerived(target, patch), updated_at: now }
+          appliedRef.row = next
+          writeToken = claimWrite('crm_contacts', id, previousOf(target))
+          return [next, ...rows.filter((r) => r.id !== id)]
+        })
+      }
+      const revert = () => {
+        if (writeToken === null) return
+        const back = failWrite<CrmContact>('crm_contacts', id, writeToken)
+        patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...back } : r)))
+      }
+
+      // 同じ行の前の保存の返事を待ってから送る。まとめて変更は送る直前に確かめてから手元へ入れる
+      const { data: updated, error: err } = await sendRowUpdate({
+        key: `crm_contacts:${id}`,
+        shouldSend,
+        apply: applyOptimistic,
+        revert,
+        send: () => supabase.from('crm_contacts').update(patch).eq('id', id).select('*').single(),
       })
 
-      const { data: updated, error: err } = await supabase
-        .from('crm_contacts')
-        .update(patch)
-        .eq('id', id)
-        .select('*')
-        .single()
-
       if (err) {
-        patchList((rows) => rows.map((r) => (r.id === id ? ({ ...r, ...previous } as CrmContact) : r)))
+        revert()
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
       }
+      // 成功を入れる前に、通信中の一覧の取得を止める。DB に入る前に始まった読み直しが返事より後に届くと、
+      // 古い値で一覧を戻してしまう（「古い」印は残るので、次に画面へ戻ったときに読み直す）
+      await cancelInFlightList()
+      // この保存で書いた項目は、返ってきた値（DB に入った値）を取り込む。通信中の読み直しで古い値に
+      // 上書きされていても直す（あとの返事待ちの保存が触っている項目は、その楽観更新を残す）
+      const confirmed = writeToken !== null ? pickFields(updated as CrmContact, succeedWrite('crm_contacts', id, writeToken)) : {}
 
       // name / phone_digits は、通信中に別の項目を直していても取り込んで害がない
       // （姓・名・電話を同時に直した場合のみ後から来た返事が古い可能性があるが、最後の返事で必ず揃う）
       const serverOwned = pickServerOwned(updated as CrmContact)
-      patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...serverOwned } : r)))
+      patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...confirmed, ...serverOwned } : r)))
       // 取引先を付け替えたら、ぶら下がる活動の取引先も DB が直す。手元の活動の一覧も合わせる
       if ('account_id' in patch) syncActivitiesAfterAccountMove(queryClient, spaceId, { contactId: id }, patch.account_id ?? null)
       void markListStale(neverLoaded)
