@@ -280,8 +280,10 @@ export function useCrmActivities({
     (id: string, mapper: (r: CrmActivity) => CrmActivity): CrmActivity | undefined => {
       const base = findRow(id)
       if (!base) return undefined
+      // mapper は 1 回だけ呼ぶ（呼んだ側は mapper の中で保存を登録するので、2 回呼ぶと 1 回の保存を二重に覚える）。
+      // base は全件の一覧の行そのもの（全件に無いときは未完了の一覧の行で、全件の map は何も替えない）
       const next = mapper(base)
-      queryClient.setQueryData<CrmActivity[]>(queryKey, (old) => (old ? old.map((r) => (r.id === id ? mapper(r) : r)) : old))
+      queryClient.setQueryData<CrmActivity[]>(queryKey, (old) => (old ? old.map((r) => (r.id === id ? next : r)) : old))
       patchOpen(id, next)
       return next
     },

@@ -699,3 +699,38 @@ describe('useCrmActivities — 同じ行への保存の順番', () => {
     await waitFor(() => expect(result.current.activities.find((r) => r.id === 'a')?.owner_id).toBe('C'))
   })
 })
+
+describe('useCrmActivities — 同じ行の保存が続けて失敗したとき', () => {
+  it('2 つとも失敗したら、最初の値に戻す（1 回の保存を二重に覚えない）', async () => {
+    const first = deferred()
+    let updates = 0
+    setup((call) => {
+      if (hasOp(call, 'update')) {
+        updates += 1
+        return updates === 1 ? first.promise : { data: null, error: new Error('boom2') }
+      }
+      return { data: [act1({ id: 'a', owner_id: 'A' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.activities.map((r) => r.id)).toContain('a'))
+
+    let p1: Promise<void> | undefined
+    let p2: Promise<void> | undefined
+    act(() => {
+      p1 = result.current.updateActivity('a', { owner_id: 'B' })
+      p1.catch(() => {})
+    })
+    await waitFor(() => expect(updates).toBe(1))
+    act(() => {
+      p2 = result.current.updateActivity('a', { owner_id: 'C' })
+      p2.catch(() => {})
+    })
+    await waitFor(() => expect(result.current.activities.find((r) => r.id === 'a')?.owner_id).toBe('C'))
+    first.resolve({ data: null, error: new Error('boom1') })
+    await act(async () => {
+      await expect(p1).rejects.toThrow('boom1')
+      await expect(p2).rejects.toThrow('boom2')
+    })
+    await waitFor(() => expect(result.current.activities.find((r) => r.id === 'a')?.owner_id).toBe('A'))
+  })
+})
