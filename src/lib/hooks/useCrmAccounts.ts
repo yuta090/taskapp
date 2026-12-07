@@ -252,6 +252,9 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
         revert()
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
       }
+      // 成功を入れる前に、通信中の一覧の取得を止める。DB に入る前に始まった読み直しが返事より後に届くと、
+      // 古い値で一覧を戻してしまう（「古い」印は残るので、次に画面へ戻ったときに読み直す）
+      await cancelInFlightList()
       // この保存で書いた項目は、返ってきた値（DB に入った値）を取り込む。通信中の読み直しで古い値に
       // 上書きされていても直す（あとの返事待ちの保存が触っている項目は、その楽観更新を残す）
       const confirmed = writeToken !== null ? pickFields(updated as CrmAccount, succeedWrite('crm_accounts', id, writeToken)) : {}

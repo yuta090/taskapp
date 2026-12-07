@@ -635,3 +635,40 @@ describe('useCrmAccounts — 通信中に一覧を読み直したとき', () => 
     await waitFor(() => expect(result.current.accounts[0].owner_id).toBe('B'))
   })
 })
+
+describe('useCrmAccounts — 保存の返事より後に古い一覧が届くとき', () => {
+  it('成功を入れる前に通信中の読み直しを止め、遅れて届いた古い一覧で戻さない', async () => {
+    const save = deferred()
+    const refetch = deferred()
+    let lists = 0
+    setup((call) => {
+      if (hasOp(call, 'update')) return save.promise
+      lists += 1
+      return lists === 1 ? { data: [account({ id: 'a', owner_id: 'A' })], error: null } : refetch.promise
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(1))
+
+    let p: Promise<void> | undefined
+    act(() => {
+      p = result.current.updateAccount('a', { owner_id: 'B' })
+    })
+    await waitFor(() => expect(result.current.accounts[0].owner_id).toBe('B'))
+    // 画面に戻ったときの読み直しが、保存の返事を待つ間に始まる
+    act(() => {
+      void qc.refetchQueries({ queryKey: crmQueryKeys.accounts(SPACE) }).catch(() => {})
+    })
+    await waitFor(() => expect(lists).toBe(2))
+    save.resolve({ data: account({ id: 'a', owner_id: 'B' }), error: null })
+    await act(async () => {
+      await p
+    })
+    // 読み直しは DB に入る前の古い担当を持って、返事より後に届く
+    await act(async () => {
+      refetch.resolve({ data: [account({ id: 'a', owner_id: 'A' })], error: null })
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect(result.current.accounts[0].owner_id).toBe('B')
+  })
+})
