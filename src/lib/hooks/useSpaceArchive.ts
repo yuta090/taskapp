@@ -23,7 +23,10 @@ export function useSpaceArchive(spaceId: string) {
 
   const invalidate = useCallback(async (archivedAt: string | null) => {
     // 横断の顧客一覧・LeftNav の「顧客（横断）」が数える space の名前の表は、取り直しを待たず、その場で書き換える
-    // （取り直しが遅い・失敗しても、アーカイブした space が一覧に残らないように）。そのうえで古い印も付ける
+    // （取り直しが遅い・失敗しても、アーカイブした space が一覧に残らないように）。
+    // 初回の取得が進行中のときは、まだ手元に値が無く書き換えが空振りし、その取得の古い応答（更新前の状態）があとで入る。
+    // そのため先に進行中の取得を取り消し、書き換えたあと、使われている表を取り直す（進行中を再利用せず、取り直し直す）
+    await queryClient.cancelQueries({ queryKey: crmQueryKeys.crossSpacesAll })
     queryClient.setQueriesData<Array<{ id: string; archived_at: string | null }>>(
       { queryKey: crmQueryKeys.crossSpacesAll },
       (rows) => rows?.map((row) => (row.id === spaceId ? { ...row, archived_at: archivedAt } : row))
@@ -31,7 +34,7 @@ export function useSpaceArchive(spaceId: string) {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: spaceQueryKey(spaceId) }),
       queryClient.invalidateQueries({ queryKey: ['userSpaces'] }),
-      queryClient.invalidateQueries({ queryKey: crmQueryKeys.crossSpacesAll }),
+      queryClient.invalidateQueries({ queryKey: crmQueryKeys.crossSpacesAll, refetchType: 'active' }),
     ])
   }, [queryClient, spaceId])
 

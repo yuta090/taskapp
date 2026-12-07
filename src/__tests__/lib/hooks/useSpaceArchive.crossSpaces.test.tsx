@@ -14,26 +14,35 @@ vi.mock('@/lib/hooks/useCurrentUser', () => ({
 
 const updateMock = vi.fn()
 /** 横断の space の名前の取得（select().in()）の挙動。gate があればそれが解けるまで返さない・fail なら失敗させる */
-const spaces = vi.hoisted(() => ({ gate: null as Promise<void> | null, fail: false }))
+const spaces = vi.hoisted(() => ({
+  gate: null as Promise<void> | null,
+  /** true なら、gate は次の 1 回の取得だけを止める（そのあとの取得は止めない） */
+  gateOnce: false,
+  fail: false,
+  /** DB 上の s1 のアーカイブ状態（update が成功したら変わる） */
+  s1ArchivedAt: null as string | null,
+}))
 vi.mock('@/lib/supabase/client', () => ({
   createClient: () => ({
     from: () => ({
       select: () => ({
         eq: () => ({ maybeSingle: () => Promise.resolve({ data: { id: 's1', name: 'A', archived_at: null }, error: null }) }),
         in: async () => {
-          if (spaces.gate) await spaces.gate
+          // 応答の中身は、DB を読んだ時点（止める前）の状態で決まる
+          const gate = spaces.gate
+          if (spaces.gateOnce) spaces.gate = null
+          const data = [
+            { id: 's1', name: 'A', org_id: 'org-1', archived_at: spaces.s1ArchivedAt },
+            { id: 's2', name: 'B', org_id: 'org-1', archived_at: null },
+          ]
+          if (gate) await gate
           if (spaces.fail) return { data: null, error: new Error('boom') }
-          return {
-            data: [
-              { id: 's1', name: 'A', org_id: 'org-1', archived_at: null },
-              { id: 's2', name: 'B', org_id: 'org-1', archived_at: null },
-            ],
-            error: null,
-          }
+          return { data, error: null }
         },
       }),
       update: (...a: unknown[]) => {
         updateMock(...a)
+        spaces.s1ArchivedAt = (a[0] as { archived_at: string | null }).archived_at
         return { eq: () => Promise.resolve({ error: null }) }
       },
     }),
@@ -51,7 +60,9 @@ const crossKey = crmQueryKeys.crossSpaces('org-1', ['s1', 's2'])
 beforeEach(() => {
   vi.clearAllMocks()
   spaces.gate = null
+  spaces.gateOnce = false
   spaces.fail = false
+  spaces.s1ArchivedAt = null
 })
 
 describe('useSpaceArchive — 横断の space の名前', () => {
@@ -149,5 +160,65 @@ describe('useSpaceArchive — 横断の space の名前', () => {
     })
     await waitFor(() => expect(result.current.cross.info?.get('s1')?.ok).toBe(false))
     expect(result.current.cross.info?.get('s2')?.ok).toBe(true)
+  })
+
+  it('初回の取得の途中でアーカイブしても、止めていた古い応答が後から返って一覧に残らない', async () => {
+    const { wrapper } = setup()
+    let release!: () => void
+    spaces.gate = new Promise<void>((r) => {
+      release = r
+    })
+    spaces.gateOnce = true
+    const { result } = renderHook(
+      () => ({ archive: useSpaceArchive('s1'), cross: useCrmCrossSpaces('org-1', ['s1', 's2'], true) }),
+      { wrapper }
+    )
+    await new Promise((r) => setTimeout(r, 20))
+    expect(result.current.cross.info).toBeNull() // 初回の取得が止まっている（手元に値が無い）
+
+    let done!: Promise<void>
+    act(() => {
+      done = result.current.archive.archive()
+    })
+    await new Promise((r) => setTimeout(r, 20)) // DB の更新は済んだ
+    // 止めていた古い応答（更新前の状態）を、更新のあとで返す
+    release()
+    await act(async () => {
+      await done
+    })
+    await new Promise((r) => setTimeout(r, 40))
+    await waitFor(() => expect(result.current.cross.info).not.toBeNull())
+    expect(result.current.cross.info?.get('s1')?.ok).toBe(false)
+    expect(result.current.cross.info?.get('s2')?.ok).toBe(true)
+  })
+
+  it('初回の取得の途中で復元しても、止めていた古い応答（アーカイブ済み）が後から返って残らない', async () => {
+    const { wrapper } = setup()
+    spaces.s1ArchivedAt = '2026-12-01T00:00:00Z'
+    let release!: () => void
+    spaces.gate = new Promise<void>((r) => {
+      release = r
+    })
+    spaces.gateOnce = true
+    const { result } = renderHook(
+      () => ({ archive: useSpaceArchive('s1'), cross: useCrmCrossSpaces('org-1', ['s1', 's2'], true) }),
+      { wrapper }
+    )
+    await new Promise((r) => setTimeout(r, 20))
+    expect(result.current.cross.info).toBeNull()
+
+    let done!: Promise<void>
+    act(() => {
+      done = result.current.archive.unarchive()
+    })
+    await new Promise((r) => setTimeout(r, 20)) // DB の更新は済んだ
+    // 止めていた古い応答（更新前の状態）を、更新のあとで返す
+    release()
+    await act(async () => {
+      await done
+    })
+    await new Promise((r) => setTimeout(r, 40))
+    await waitFor(() => expect(result.current.cross.info).not.toBeNull())
+    expect(result.current.cross.info?.get('s1')?.ok).toBe(true)
   })
 })

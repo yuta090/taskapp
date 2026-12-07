@@ -526,6 +526,45 @@ describe('useCrmCrossAccounts — 実際の復元（PersistQueryClientProvider�
     expect(accountCalls(mock).map(spaceOf)).toEqual(['s1'])
   })
 
+  it('復元が通信より遅れても、確認に成功したあとに復元された古い（未来の時刻の）チェックで、取り消された space の取引先を出さない', async () => {
+    const restoreGate = deferred()
+    const mock = setup() // 取り直しはすぐ成功する（最新のチェックは s1 だけ）
+    const qc = newClient(Infinity)
+    const persister = persisterOf(async () => {
+      await restoreGate.promise
+      return persistedClient(FUTURE())
+    })
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: persistWrap(qc, persister) })
+    // 復元の最中は、確認の取り直しを始めない（始めて成功しても、あとの復元で値が差し替わる）
+    await new Promise((r) => setTimeout(r, 60))
+    expect(mock.calls.filter((c) => c.table === 'crm_space_access')).toHaveLength(0)
+    expect(result.current.status).toBe('loading')
+
+    restoreGate.resolve()
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    await new Promise((r) => setTimeout(r, 60))
+    expect(result.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId))).toEqual(['s1'])
+    expect(JSON.stringify(result.current.companies)).not.toContain('秘密の会社')
+    expect(accountCalls(mock).map(spaceOf)).toEqual(['s1'])
+  })
+
+  it('確認に成功した取り直しの結果の行を持つ。そのあとキャッシュのチェックが古い値に差し替わっても、対象の space は変わらない', async () => {
+    const mock = setup()
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(accountCalls(mock).map(spaceOf)).toEqual(['s1'])
+
+    act(() => {
+      qc.setQueryData(crmQueryKeys.accessMine(ORG), staleMine, { updatedAt: FUTURE() })
+    })
+    await new Promise((r) => setTimeout(r, 60))
+    expect(result.current.status).toBe('ready')
+    expect(result.current.spaceCount).toBe(1)
+    expect(JSON.stringify(result.current.companies)).not.toContain('秘密の会社')
+    expect(accountCalls(mock).map(spaceOf)).toEqual(['s1'])
+  })
+
   it('取り直しが返る前にアンマウントしても、あとから状態を書き込まない（エラーも出ない）', async () => {
     const gate = deferred()
     holdMine = gate.promise
@@ -808,6 +847,38 @@ describe('useCrmCrossAccounts — 件数の上限', () => {
     expect(result.current.truncated).toBe(false)
   })
 
+  it('行が同じまま取り直してフラグだけ変わっても再描画される（上限 → 達していない、達していない → 上限の両方向）', async () => {
+    mine = [{ space_id: 's1', can_write: false }]
+    // dup=true: 5 ページ（境界で 1 件重複・取得は 5,000 件・配列は 4,999 件）。false: 重複なし 4,999 件（取得は 4,999 件）。行は同じ
+    let dup = true
+    setup((call) => {
+      if (call.table !== 'crm_accounts') return undefined
+      const [from] = opArgs(call, 'range') as number[]
+      const page = from / 1000
+      const ids = dup
+        ? Array.from({ length: 1000 }, (_, i) => (page === 0 ? i : page * 1000 + i - 1))
+        : Array.from({ length: page === 4 ? 999 : 1000 }, (_, i) => page * 1000 + i)
+      return { data: ids.map((n) => acc(`x${n}`, 's1', `会社${n}`)), error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.truncated).toBe(true))
+    const first = qc.getQueryData<unknown[]>(crmQueryKeys.accounts('s1'))
+
+    dup = false
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.accounts('s1') })
+    })
+    expect(qc.getQueryData(crmQueryKeys.accounts('s1'))).toBe(first) // 行が同じなので配列は使い回される
+    await waitFor(() => expect(result.current.truncated).toBe(false))
+
+    dup = true
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.accounts('s1') })
+    })
+    await waitFor(() => expect(result.current.truncated).toBe(true))
+  })
+
   it('上限に達した space が無ければ truncated は false', async () => {
     setup()
     const qc = newClient()
@@ -874,6 +945,40 @@ describe('useCrmCompanyDetails', () => {
     const { result } = renderHook(() => useCrmCompanyDetails(['s1', 's2'], true), { wrapper: wrap(qc) })
     expect(result.current.get('s1')?.opportunitiesTruncated).toBe(true)
     expect(result.current.get('s2')?.opportunitiesTruncated).toBe(false)
+  })
+
+  it('商談の行が同じまま取り直してフラグだけ変わっても再描画される（両方向）', async () => {
+    // dup=true: 10 ページ（境界で 1 件重複・取得は 10,000 件・配列は 9,999 件）。false: 重複なし 9,999 件。行は同じ
+    let dup = true
+    setup((call) => {
+      if (call.table === 'crm_opportunities') {
+        const [from] = opArgs(call, 'range') as number[]
+        const page = from / 1000
+        const ids = dup
+          ? Array.from({ length: 1000 }, (_, i) => (page === 0 ? i : page * 1000 + i - 1))
+          : Array.from({ length: page === 9 ? 999 : 1000 }, (_, i) => page * 1000 + i)
+        return { data: ids.map((n) => ({ id: `o${n}`, space_id: 's1', account_id: 'zz', is_closed: false })), error: null }
+      }
+      if (call.table === 'crm_activities') return { data: [], error: null }
+      return undefined
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmCompanyDetails(['s1'], true), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.get('s1')?.opportunitiesTruncated).toBe(true), { timeout: 3000 })
+    const first = qc.getQueryData<unknown[]>(crmQueryKeys.opportunities('s1'))
+
+    dup = false
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.opportunities('s1') })
+    })
+    expect(qc.getQueryData(crmQueryKeys.opportunities('s1'))).toBe(first)
+    await waitFor(() => expect(result.current.get('s1')?.opportunitiesTruncated).toBe(false))
+
+    dup = true
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.opportunities('s1') })
+    })
+    await waitFor(() => expect(result.current.get('s1')?.opportunitiesTruncated).toBe(true))
   })
 
   it('商談を取得したとき、重複を除く前の件数が 10,000 件なら配列に印を付ける（配列は重複を除いた形のまま）', async () => {
