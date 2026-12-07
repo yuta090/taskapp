@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useMemo, useRef } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
@@ -30,7 +30,7 @@ export interface UseCrmSavedViewsResult {
   createView: (name: string, filters: SavedViewFilters) => Promise<CrmSavedView>
   /** 今の条件で上書きする。先に画面へ反映する。同じ行への書き込みは 1 本ずつ送り、全部終わったら DB が受けた値にそろえる（失敗は例外） */
   updateViewFilters: (id: string, filters: SavedViewFilters) => Promise<void>
-  /** 消す。先に画面から消す。同じ行の上書きのあとに送り、失敗したら DB が受けた値で戻す（失敗は例外） */
+  /** 消す。先に画面から消す。同じ行の上書きのあとに送り、失敗・0 件なら DB が受けた値で戻す（失敗は例外） */
   deleteView: (id: string) => Promise<void>
 }
 
@@ -55,6 +55,29 @@ interface RowWrites {
   deleted: boolean
   /** 前の書き込みが終わってから次を送るための鎖 */
   chain: Promise<unknown>
+}
+
+/**
+ * 行ごとの書き込みの途中の状態。QueryClient ごとに持つ（一覧を開き直してフックが作り直されても、
+ * 前の書き込みが終わるまで次を送らないため）。キーは space・本人・行
+ */
+const writesByClient = new WeakMap<QueryClient, Map<string, RowWrites>>()
+
+function writesFor(queryClient: QueryClient): Map<string, RowWrites> {
+  let writes = writesByClient.get(queryClient)
+  if (!writes) {
+    writes = new Map()
+    writesByClient.set(queryClient, writes)
+  }
+  return writes
+}
+
+/** RLS で消せなかった（0 件だった）ときの例外 */
+export class SavedViewNotDeletedError extends Error {
+  constructor() {
+    super('見方を消せませんでした')
+    this.name = 'SavedViewNotDeletedError'
+  }
 }
 
 /**
@@ -109,19 +132,17 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
     [orgId, patchList, queryClient, queryKey, sobject, spaceId, supabase]
   )
 
-  // 行ごとの書き込みの途中の状態（上書き・消すを 1 本ずつ送り、終わった順に DB が受けた値を覚える）
-  const writesRef = useRef(new Map<string, RowWrites>())
-
   const runWrite = useCallback(
     async (id: string, optimistic: (rows: CrmSavedView[]) => CrmSavedView[], send: (w: RowWrites) => Promise<void>) => {
       await queryClient.cancelQueries({ queryKey })
-      const writes = writesRef.current
-      let w = writes.get(id)
+      const writes = writesFor(queryClient)
+      const writeKey = `${spaceId}\u0000${userId}\u0000${id}`
+      let w = writes.get(writeKey)
       if (!w) {
         const row = queryClient.getQueryData<CrmSavedView[]>(queryKey)?.find((r) => r.id === id)
         if (!row) return
         w = { pending: 0, confirmed: row, deleted: false, chain: Promise.resolve() }
-        writes.set(id, w)
+        writes.set(writeKey, w)
       }
       const state = w
       state.pending += 1
@@ -133,17 +154,21 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
       } finally {
         state.pending -= 1
         if (state.pending === 0) {
-          writes.delete(id)
+          writes.delete(writeKey)
+          // 途中の読み直し（作成後など）は書き込みが DB に入る前の一覧を返しうるので止める
+          await queryClient.cancelQueries({ queryKey })
           // 画面を DB が受けた値にそろえる（消えたなら消したまま・消すのが失敗したなら戻す）
           const confirmed = state.confirmed
           patchList((rows) => {
             if (state.deleted) return rows.filter((r) => r.id !== id)
             return rows.some((r) => r.id === id) ? rows.map((r) => (r.id === id ? confirmed : r)) : [...rows, confirmed]
           })
+          // 書き込みが落ち着いた DB から読み直す
+          void queryClient.invalidateQueries({ queryKey })
         }
       }
     },
-    [patchList, queryClient, queryKey]
+    [patchList, queryClient, queryKey, spaceId, userId]
   )
 
   const updateViewFilters = useCallback(
@@ -171,8 +196,10 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
         id,
         (rows) => rows.filter((r) => r.id !== id),
         async (state) => {
-          const { error } = await supabase.from('crm_saved_views').delete().eq('id', id)
+          // RLS で消せないときはエラーにならず 0 件になるので、件数で確かめる
+          const { error, count } = await supabase.from('crm_saved_views').delete({ count: 'exact' }).eq('id', id)
           if (error) throw error
+          if (count === 0) throw new SavedViewNotDeletedError()
           state.deleted = true
         }
       ),

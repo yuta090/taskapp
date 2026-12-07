@@ -10,6 +10,8 @@ export interface RecordedCall {
 export interface MockResult {
   data: unknown
   error: unknown
+  /** count を頼んだ呼び出し（delete({ count: 'exact' }) など）で返す件数 */
+  count?: number | null
 }
 
 export type MockHandler = (call: RecordedCall) => MockResult | Promise<MockResult>

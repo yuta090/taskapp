@@ -38,7 +38,7 @@ function setup(rows: CrmSavedView[] | null, handler?: MockHandler, opts: { meId?
   const meId = opts.meId === undefined ? ME : opts.meId
   if (rows && meId) qc.setQueryData(crmQueryKeys.savedViews(SPACE, meId), rows)
   const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>
-  const { result } = renderHook(
+  const { result, unmount } = renderHook(
     () =>
       useCrmSavedViews({
         spaceId: SPACE,
@@ -50,7 +50,14 @@ function setup(rows: CrmSavedView[] | null, handler?: MockHandler, opts: { meId?
     { wrapper }
   )
   const cached = () => (meId ? (qc.getQueryData<CrmSavedView[]>(crmQueryKeys.savedViews(SPACE, meId)) ?? []) : [])
-  return { mock, qc, result, cached }
+  // 同じ QueryClient で一覧を開き直す（別の CRM 画面へ移って戻った形）
+  const remount = () =>
+    renderHook(
+      () =>
+        useCrmSavedViews({ spaceId: SPACE, orgId: ORG, meId, sobject: (opts.sobject ?? 'Account') as 'Account', enabled: rows === null }),
+      { wrapper }
+    )
+  return { mock, qc, result, cached, remount, unmount }
 }
 
 describe('useCrmSavedViews の読み込み', () => {
@@ -265,6 +272,78 @@ describe('useCrmSavedViews.updateViewFilters', () => {
     expect(cached().map((v) => v.filters)).toEqual([{ owner: 'u1' }])
   })
 
+  it('上書きが終わったら途中の読み直しを止めて読み直す（作成後の古い一覧で、上書きした条件を戻さない）', async () => {
+    const reads: Array<(r: MockResult) => void> = []
+    const updates: Array<(r: MockResult) => void> = []
+    const created = view('b', 'Account', 'い')
+    const { result, cached } = setup(null, (call) => {
+      if (call.ops.some((o) => o.op === 'insert')) return { data: created, error: null }
+      if (call.ops.some((o) => o.op === 'update')) return new Promise<MockResult>((r) => updates.push(r))
+      return new Promise<MockResult>((r) => reads.push(r))
+    })
+    await waitFor(() => expect(reads).toHaveLength(1))
+    await act(async () => {
+      reads[0]({ data: [view('a', 'Account', 'あ', { owner: 'me' })], error: null })
+    })
+    await waitFor(() => expect(result.current.views).toHaveLength(1))
+    let upd!: Promise<void>
+    act(() => {
+      upd = result.current.updateViewFilters('a', { owner: 'u1' })
+    })
+    await waitFor(() => expect(updates).toHaveLength(1))
+    await act(async () => {
+      await result.current.createView('い', {})
+    })
+    // 作成後の読み直し（上書きが DB に入る前の一覧を返しうる）
+    await waitFor(() => expect(reads).toHaveLength(2))
+    await act(async () => {
+      updates[0]({ data: view('a', 'Account', 'あ', { owner: 'u1' }), error: null })
+      await upd
+    })
+    await waitFor(() => expect(reads).toHaveLength(3))
+    await act(async () => {
+      reads[1]({ data: [view('a', 'Account', 'あ', { owner: 'me' }), created], error: null })
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(cached().find((v) => v.id === 'a')?.filters).toEqual({ owner: 'u1' })
+    await act(async () => {
+      reads[2]({ data: [view('a', 'Account', 'あ', { owner: 'u1' }), created], error: null })
+    })
+    await waitFor(() => expect(result.current.views.map((v) => v.id)).toEqual(['a', 'b']))
+    expect(cached().find((v) => v.id === 'a')?.filters).toEqual({ owner: 'u1' })
+  })
+
+  it('一覧を開き直しても、同じ行の上書きは前の上書きが終わってから送る', async () => {
+    const settles: Array<(r: MockResult) => void> = []
+    const { mock, result, cached, remount, unmount } = setup(
+      [view('a', 'Account', 'あ', { owner: 'me' })],
+      () => new Promise<MockResult>((r) => settles.push(r))
+    )
+    let first!: Promise<void>
+    act(() => {
+      first = result.current.updateViewFilters('a', { owner: 'u1' })
+    })
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    unmount()
+    const again = remount()
+    let second!: Promise<void>
+    act(() => {
+      second = again.result.current.updateViewFilters('a', { owner: 'u2' })
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(mock.calls).toHaveLength(1)
+    await act(async () => {
+      settles[0]({ data: view('a', 'Account', 'あ', { owner: 'u1' }), error: null })
+      await first
+    })
+    await waitFor(() => expect(mock.calls).toHaveLength(2))
+    await act(async () => {
+      settles[1]({ data: view('a', 'Account', 'あ', { owner: 'u2' }), error: null })
+      await second
+    })
+    expect(cached()[0].filters).toEqual({ owner: 'u2' })
+  })
+
   it('一覧に無い行は何もしない', async () => {
     const { mock, result } = setup([view('a', 'Account', 'あ')])
     await act(async () => {
@@ -284,6 +363,15 @@ describe('useCrmSavedViews.deleteView', () => {
     expect(call.ops.some((o) => o.op === 'delete')).toBe(true)
     expect(opArgs(call, 'eq')).toEqual(['id', 'a'])
     expect(cached().map((v) => v.id)).toEqual(['b'])
+  })
+
+  it('消した件数を数えさせ、0 件（権限が外れたなど）なら消せなかったとして戻し、例外を投げる', async () => {
+    const { mock, result, cached } = setup([view('a', 'Account', 'あ')], () => ({ data: null, error: null, count: 0 }))
+    await act(async () => {
+      await expect(result.current.deleteView('a')).rejects.toBeTruthy()
+    })
+    expect(opArgs(mock.calls[0], 'delete')).toEqual([{ count: 'exact' }])
+    expect(cached().map((v) => v.id)).toEqual(['a'])
   })
 
   it('失敗したら戻して例外を投げる', async () => {
