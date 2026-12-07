@@ -14,6 +14,8 @@ interface CrossAccountsClientProps {
 }
 
 const NO_ACCESS_MESSAGE = '権限がありません（組織の管理者に依頼してください）'
+const CHECKING_MESSAGE = '権限を確認しています…'
+const WAITING_MESSAGE = '接続を待っています'
 const TRUNCATED_MESSAGE = '一部のプロジェクトで件数の上限に達したため、すべては表示していません'
 /** 上限に達した space では、見つからなくても「なし」とは言えない */
 const OUT_OF_RANGE = '取得範囲内にはありません'
@@ -62,9 +64,17 @@ function CompanyDetail({ orgId, company }: { orgId: string; company: CrossCompan
                 <dd>
                   {detail.opportunitiesError ? (
                     <DetailError onRetry={() => detail.retry('opportunities')} />
+                  ) : detail.opportunitiesRetrying ? (
+                    <span className="text-gray-400">{detail.opportunitiesPaused ? WAITING_MESSAGE : '読み込み中...'}</span>
                   ) : opportunities.length === 0 ? (
                     <span className="text-gray-400">
-                      {detail.opportunitiesPending ? '読み込み中...' : detail.opportunitiesTruncated ? OUT_OF_RANGE : 'なし'}
+                      {detail.opportunitiesPending
+                        ? detail.opportunitiesPaused
+                          ? WAITING_MESSAGE
+                          : '読み込み中...'
+                        : detail.opportunitiesTruncated
+                          ? OUT_OF_RANGE
+                          : 'なし'}
                     </span>
                   ) : (
                     <ul>
@@ -81,6 +91,8 @@ function CompanyDetail({ orgId, company }: { orgId: string; company: CrossCompan
                 <dd className="truncate">
                   {detail.todosError ? (
                     <DetailError onRetry={() => detail.retry('todos')} />
+                  ) : detail.todosRetrying ? (
+                    <span className="text-gray-400">{detail.todosPaused ? WAITING_MESSAGE : '読み込み中...'}</span>
                   ) : nextTodo ? (
                     <>
                       {nextTodo.subject}
@@ -88,7 +100,13 @@ function CompanyDetail({ orgId, company }: { orgId: string; company: CrossCompan
                     </>
                   ) : (
                     <span className="text-gray-400">
-                      {detail.todosPending ? '読み込み中...' : detail.openActivitiesTruncated ? OUT_OF_RANGE : 'なし'}
+                      {detail.todosPending
+                        ? detail.todosPaused
+                          ? WAITING_MESSAGE
+                          : '読み込み中...'
+                        : detail.openActivitiesTruncated
+                          ? OUT_OF_RANGE
+                          : 'なし'}
                     </span>
                   )}
                 </dd>
@@ -150,7 +168,8 @@ function CompanyRow({
 }
 
 export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
-  const { status, companies, hasError, isLoadingMore, truncated, mineRecheckFailed, retry } = useCrmCrossAccounts(orgId)
+  const { status, companies, hasError, isLoadingMore, truncated, mineRecheckFailed, mineRechecking, mineRecheckPaused, retry } =
+    useCrmCrossAccounts(orgId)
   const [query, setQuery] = useState('')
   const visible = useMemo(() => filterCompanies(companies, query), [companies, query])
 
@@ -209,7 +228,9 @@ export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
         <>
           {recheckNotice}
           <div className="flex-1 flex items-center justify-center px-6">
-            <p className="text-sm text-gray-500">{NO_ACCESS_MESSAGE}</p>
+            <p className="text-sm text-gray-500">
+              {mineRechecking ? (mineRecheckPaused ? WAITING_MESSAGE : CHECKING_MESSAGE) : NO_ACCESS_MESSAGE}
+            </p>
           </div>
         </>
       ) : (

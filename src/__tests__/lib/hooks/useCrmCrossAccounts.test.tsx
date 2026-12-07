@@ -580,6 +580,84 @@ describe('useCrmCrossAccounts — チェック 0 件のあとの再確認の失�
   })
 })
 
+describe('useCrmCrossAccounts — チェック 0 件から読み直している間（codex 13 回目）', () => {
+  const failRecheck = async (qc: QueryClient, result: { current: ReturnType<typeof useCrmCrossAccounts> }) => {
+    await waitFor(() => expect(result.current.status).toBe('noAccess'))
+    failMine = true
+    await act(async () => {
+      focusManager.setFocused(false)
+      focusManager.setFocused(true)
+    })
+    await waitFor(() => expect(result.current.mineRecheckFailed).toBe(true))
+    failMine = false
+  }
+
+  it('読み直しの応答を保留している間は mineRechecking（確認中）。応答でチェックありになったら一覧に切り替わる', async () => {
+    setup()
+    mine = []
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await failRecheck(qc, result)
+    expect(result.current.mineRechecking).toBe(false)
+
+    mine = [
+      { space_id: 's1', can_write: false },
+      { space_id: 's2', can_write: true },
+    ]
+    const gate = deferred()
+    holdMine = gate.promise
+    await act(async () => {
+      await result.current.retry()
+    })
+    await waitFor(() => expect(result.current.mineRechecking).toBe(true))
+    expect(result.current.status).toBe('noAccess') // まだ「権限がある」とも「ない」とも確定していない
+    expect(result.current.mineRecheckPaused).toBe(false)
+
+    holdMine = null
+    gate.resolve()
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(result.current.mineRechecking).toBe(false)
+  })
+
+  it('オフラインで読み直しが paused の間は mineRecheckPaused。再接続して成功しても 0 件ならそのまま noAccess（確認中は消える）', async () => {
+    setup()
+    mine = []
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await failRecheck(qc, result)
+
+    onlineManager.setOnline(false)
+    try {
+      await act(async () => {
+        await result.current.retry()
+      })
+      await waitFor(() => expect(result.current.mineRecheckPaused).toBe(true))
+      expect(result.current.mineRechecking).toBe(true)
+    } finally {
+      await act(async () => {
+        onlineManager.setOnline(true)
+      })
+    }
+    await waitFor(() => expect(result.current.mineRechecking).toBe(false))
+    expect(result.current.status).toBe('noAccess')
+    expect(result.current.mineRecheckPaused).toBe(false)
+  })
+
+  it('読み直しがまた失敗したら、確認中を終えて mineRecheckFailed に戻る', async () => {
+    setup()
+    mine = []
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await failRecheck(qc, result)
+    failMine = true
+    await act(async () => {
+      await result.current.retry()
+    })
+    await waitFor(() => expect(result.current.mineRecheckFailed).toBe(true))
+    expect(result.current.mineRechecking).toBe(false)
+  })
+})
+
 describe('useCrmCrossAccounts — space の名前（アーカイブ）の再確認', () => {
   const spacesOf = (r: { current: ReturnType<typeof useCrmCrossAccounts> }) =>
     Array.from(new Set(r.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId)))).sort()
@@ -1931,6 +2009,87 @@ describe('useCrmCompanyDetails', () => {
       expect(mock.calls.filter((c) => c.table === failTable).length).toBeGreaterThan(before)
       expect(result.current.get('s1')?.opportunities).toHaveLength(1)
       expect(result.current.get('s1')?.openActivities).toHaveLength(1)
+    })
+
+    describe('失敗後の再試行（codex 13 回目）', () => {
+      const todoRow = { id: 't1', space_id: 's1', account_id: 'a1', is_closed: false, sobject: 'Task', activity_date: null }
+      const oppRow = { id: 'o1', space_id: 's1', account_id: 'a1', is_closed: false }
+      // 古いキャッシュ（ToDo）がある状態で、ToDo の取得だけ失敗させる
+      const failedTodos = async () => {
+        let failing = true
+        let hold: Promise<void> | null = null
+        const mock = setup((call) => {
+          if (call.table === 'crm_opportunities') return { data: [oppRow], error: null }
+          if (call.table === 'crm_activities') {
+            const h = hold
+            return (async () => {
+              if (h) await h
+              return failing ? { data: null, error: new Error('todo boom') } : { data: [todoRow], error: null }
+            })()
+          }
+          return undefined
+        })
+        const qc = newClient(0)
+        qc.setQueryData(crmQueryKeys.openActivities('s1'), { rows: [todoRow], truncated: false })
+        const hook = renderHook(() => useCrmCompanyDetails(['s1'], true), { wrapper: wrap(qc) })
+        await waitFor(() => expect(hook.result.current.get('s1')?.todosError).toBe(true))
+        return {
+          ...hook,
+          qc,
+          mock,
+          hold: (p: Promise<void>) => {
+            hold = p
+          },
+          succeed: () => {
+            failing = false
+          },
+        }
+      }
+      const todoCalls = (mock: ReturnType<typeof setup>) => mock.calls.filter((c) => c.table === 'crm_activities').length
+
+      it('再試行を保留している間はエラーを隠して再試行中にし、連打しても進行中の取得を取り消さない（fetch は 1 回だけ）。商談は表示されたまま', async () => {
+        const t = await failedTodos()
+        expect(t.result.current.get('s1')?.opportunities).toHaveLength(1)
+        const gate = deferred()
+        t.hold(gate.promise)
+        t.succeed()
+        const before = todoCalls(t.mock)
+        await act(async () => {
+          t.result.current.get('s1')?.retry('todos')
+        })
+        await waitFor(() => expect(t.result.current.get('s1')?.todosRetrying).toBe(true))
+        expect(t.result.current.get('s1')).toMatchObject({ todosError: false, todosPending: true, todosPaused: false })
+        for (let i = 0; i < 3; i++) {
+          await act(async () => {
+            t.result.current.get('s1')?.retry('todos') // 連打
+          })
+        }
+        await new Promise((r) => setTimeout(r, 40))
+        expect(todoCalls(t.mock)).toBe(before + 1) // 取り消して取り直していない
+        expect(t.result.current.get('s1')).toMatchObject({ opportunitiesError: false, opportunitiesPending: false })
+        expect(t.result.current.get('s1')?.opportunities).toHaveLength(1)
+
+        gate.resolve()
+        await waitFor(() => expect(t.result.current.get('s1')).toMatchObject({ todosError: false, todosRetrying: false, todosPending: false }))
+        expect(t.result.current.get('s1')?.openActivities).toHaveLength(1)
+      })
+
+      it('オフラインで再試行が paused の間は、エラーを隠して「接続を待っている」状態（todosPaused）にする', async () => {
+        const t = await failedTodos()
+        t.succeed()
+        onlineManager.setOnline(false)
+        try {
+          await act(async () => {
+            t.result.current.get('s1')?.retry('todos')
+          })
+          await waitFor(() => expect(t.result.current.get('s1')).toMatchObject({ todosError: false, todosRetrying: true, todosPaused: true }))
+        } finally {
+          await act(async () => {
+            onlineManager.setOnline(true)
+          })
+        }
+        await waitFor(() => expect(t.result.current.get('s1')).toMatchObject({ todosError: false, todosRetrying: false }))
+      })
     })
 
     it('オフラインで取り直しが paused の間も、空のキャッシュを「なし」と確定させない', async () => {

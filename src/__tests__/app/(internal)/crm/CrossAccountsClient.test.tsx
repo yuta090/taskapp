@@ -287,6 +287,47 @@ describe('CrossAccountsClient', () => {
     expect(screen.getByText('最新の権限を確認できませんでした。表示は直前に確認できた内容です。')).toBeInTheDocument()
   })
 
+  it('チェック 0 件の画面で読み直している間は「権限を確認しています…」。paused なら「接続を待っています」。「権限がありません」は出さない（codex 13 回目）', () => {
+    mocks.cross.mockReturnValue({ status: 'noAccess', companies: [], hasError: false, spaceCount: 0, mineRechecking: true, retry })
+    const { unmount } = render(<CrossAccountsClient orgId="org1" />)
+    expect(screen.getByText('権限を確認しています…')).toBeInTheDocument()
+    expect(screen.queryByText(/権限がありません/)).toBeNull()
+    unmount()
+
+    mocks.cross.mockReturnValue({ status: 'noAccess', companies: [], hasError: false, spaceCount: 0, mineRechecking: true, mineRecheckPaused: true, retry })
+    const second = render(<CrossAccountsClient orgId="org1" />)
+    expect(screen.getByText('接続を待っています')).toBeInTheDocument()
+    expect(screen.queryByText(/権限がありません/)).toBeNull()
+    second.unmount()
+
+    // 確認が終わって 0 件なら「権限がありません」
+    mocks.cross.mockReturnValue({ status: 'noAccess', companies: [], hasError: false, spaceCount: 0, mineRechecking: false, retry })
+    render(<CrossAccountsClient orgId="org1" />)
+    expect(screen.getByText(/権限がありません/)).toBeInTheDocument()
+  })
+
+  it('商談・ToDo の再試行中は、エラーと再試行ボタンを隠して「読み込み中」。paused なら「接続を待っています」（codex 13 回目）', () => {
+    const base = mocks.details()
+    const withTodos = (extra: Record<string, unknown>) =>
+      new Map([...base, ['s1', { ...base.get('s1'), openActivities: [], todosError: false, todosRetrying: true, todosPending: true, ...extra }]])
+    mocks.details.mockReturnValue(withTodos({}))
+    const { unmount } = render(<CrossAccountsClient orgId="org1" />)
+    fireEvent.click(within(screen.getAllByTestId('crm-cross-company')[1]).getByRole('button'))
+    let row = within(screen.getByRole('link', { name: '株式会社ソレカラ' }).closest('li') as HTMLElement)
+    expect(row.getByText('導入商談')).toBeInTheDocument() // 商談は表示されたまま
+    expect(row.getByText('読み込み中...')).toBeInTheDocument()
+    expect(row.queryByText('読み込めませんでした')).toBeNull()
+    expect(row.queryByRole('button', { name: '再試行' })).toBeNull()
+    unmount()
+
+    mocks.details.mockReturnValue(withTodos({ todosPaused: true }))
+    render(<CrossAccountsClient orgId="org1" />)
+    fireEvent.click(within(screen.getAllByTestId('crm-cross-company')[1]).getByRole('button'))
+    row = within(screen.getByRole('link', { name: '株式会社ソレカラ' }).closest('li') as HTMLElement)
+    expect(row.getByText('接続を待っています')).toBeInTheDocument()
+    expect(row.queryByRole('button', { name: '再試行' })).toBeNull()
+  })
+
   it('取引先が 1 つも無ければ 0 件の表示', () => {
     ready({ companies: [] })
     render(<CrossAccountsClient orgId="org1" />)

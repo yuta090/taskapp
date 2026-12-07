@@ -10,7 +10,7 @@ import { groupCompanies, type CrossCompany, type CrossSpaceAccounts } from '@/li
 import type { OpenActivitiesData } from '@/lib/crm/activityCache'
 import { useCrmAccessMine, type CrmMyAccessRow } from '@/lib/hooks/useCrmAccess'
 import { useCrmCrossSpaces } from '@/lib/hooks/useCrmCrossSpaces'
-import { refetchAfter } from '@/lib/crm/fetchTracker'
+import { getFetchTracker, refetchAfter } from '@/lib/crm/fetchTracker'
 import { useFetchEpoch, useSettledFetch } from '@/lib/hooks/useFetchEpoch'
 import { fetchAccounts, CRM_ACCOUNTS_MAX_ROWS } from '@/lib/hooks/useCrmAccounts'
 import { isListTruncated, shareTruncatedMark } from '@/lib/crm/fetchTruncated'
@@ -115,6 +115,12 @@ export function useCrmCrossAccounts(orgId: string | null) {
   const mineFailed = enabledForOrg && !mineVerified && !!mineFresh && !mineFresh.ok
   // 確認できたあとの再確認（タブに戻ったときなど）の失敗。一覧は残すが、最新の権限を確認できていないことを画面に出す
   const mineRecheckFailed = enabledForOrg && mineVerified && !!mineFresh && !mineFresh.ok
+  // 「読み直す」を押してから、その確認が返るまで（チェック 0 件の画面で「権限がありません」を出さないため）
+  // 押した時点の取得の通し番号を持ち、それより後に始まった取得が終わるまでが確認中（状態を戻す処理は要らない）
+  const [mineRetriedSeq, setMineRetriedSeq] = useState<number | null>(null)
+  const mineRechecking =
+    enabledForOrg && mineVerified && mineRetriedSeq !== null && !(mineSettled && mineSettled.start > mineRetriedSeq)
+  const mineRecheckPaused = mineRechecking && mine.isPaused
 
   // チェックのある space（サーバーから取れた行だけ。復元しただけの値・setQueryData で差し替わった値は使わない）
   const mineIds = useMemo(
@@ -193,13 +199,16 @@ export function useCrmCrossAccounts(orgId: string | null) {
 
   const retry = useCallback(async () => {
     const jobs: Array<Promise<unknown>> = []
-    if (mineFailed || mineRecheckFailed) setAttempt((n) => n + 1)
+    if (mineFailed || mineRecheckFailed) {
+      setMineRetriedSeq(getFetchTracker(queryClient).seq())
+      setAttempt((n) => n + 1)
+    }
     if (spaces.isError) setSpacesAttempt((n) => n + 1)
     for (const s of states) {
       if (s.failed) jobs.push(queryClient.refetchQueries({ queryKey: crmQueryKeys.accounts(s.spaceId) }))
     }
     await Promise.all(jobs)
-  }, [queryClient, mineFailed, mineRecheckFailed, spaces, states, setAttempt, setSpacesAttempt])
+  }, [queryClient, mineFailed, mineRecheckFailed, spaces, states, setAttempt, setSpacesAttempt, setMineRetriedSeq])
 
   return {
     status,
@@ -214,6 +223,10 @@ export function useCrmCrossAccounts(orgId: string | null) {
     spaceCount: targetIds.length,
     /** 一度確認できたあとの権限の再確認に失敗した（一覧は直前に確認できた内容のまま） */
     mineRecheckFailed,
+    /** 「読み直す」のあと、権限の再確認が返るまで */
+    mineRechecking,
+    /** その再確認が保留中（オフラインなど） */
+    mineRecheckPaused,
     retry,
   }
 }
@@ -230,6 +243,12 @@ export interface CompanySpaceDetail {
   opportunitiesPending: boolean
   /** 未完了の ToDo がまだ確定していない（データが無い・取得中・保留中） */
   todosPending: boolean
+  /** 失敗後の再試行中（取得中・保留中）。エラーと再試行ボタンは出さない */
+  opportunitiesRetrying: boolean
+  todosRetrying: boolean
+  /** 取得が保留中（オフラインなど。接続を待っている） */
+  opportunitiesPaused: boolean
+  todosPaused: boolean
   /** 商談の取得に失敗した（ToDo の表示には影響しない） */
   opportunitiesError: boolean
   /** 未完了の ToDo の取得に失敗した（商談の表示には影響しない） */
@@ -282,8 +301,11 @@ export function useCrmCompanyDetails(spaceIds: readonly string[], enabled: boole
     ids.forEach((id, i) => {
       const o = opps[i]
       const a = acts[i]
-      const opportunitiesError = !!o?.isError
-      const todosError = !!a?.isError
+      // 失敗後の再試行中（fetching・paused）は、エラーを出さず「再試行中」にする（isError は成功するまで残る）
+      const opportunitiesRetrying = !!o?.isError && o.fetchStatus !== 'idle'
+      const todosRetrying = !!a?.isError && a.fetchStatus !== 'idle'
+      const opportunitiesError = !!o?.isError && !opportunitiesRetrying
+      const todosError = !!a?.isError && !todosRetrying
       const opportunitiesPending = enabled && !opportunitiesError && (!o?.data || o.fetchStatus !== 'idle')
       const todosPending = enabled && !todosError && (!a?.data || a.fetchStatus !== 'idle')
       map.set(id, {
@@ -297,11 +319,17 @@ export function useCrmCompanyDetails(spaceIds: readonly string[], enabled: boole
         todosPending,
         opportunitiesError,
         todosError,
+        opportunitiesRetrying,
+        todosRetrying,
+        opportunitiesPaused: o?.fetchStatus === 'paused',
+        todosPaused: a?.fetchStatus === 'paused',
         isError: opportunitiesError || todosError,
         retry: (kind) =>
-          void queryClient.refetchQueries({
-            queryKey: kind === 'opportunities' ? crmQueryKeys.opportunities(id) : crmQueryKeys.openActivities(id),
-          }),
+          // 連打しても、進行中の取得は取り消さない（cancelRefetch: false）
+          void queryClient.refetchQueries(
+            { queryKey: kind === 'opportunities' ? crmQueryKeys.opportunities(id) : crmQueryKeys.openActivities(id) },
+            { cancelRefetch: false }
+          ),
       })
     })
     return map
