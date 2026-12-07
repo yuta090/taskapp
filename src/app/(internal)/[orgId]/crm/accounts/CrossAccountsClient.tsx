@@ -168,8 +168,7 @@ function CompanyRow({
 }
 
 export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
-  const { status, companies, hasError, isLoadingMore, truncated, mineRecheckFailed, mineRechecking, mineRecheckPaused, retry } =
-    useCrmCrossAccounts(orgId)
+  const { status, companies, hasError, isLoadingMore, truncated, mineStatus, retry } = useCrmCrossAccounts(orgId)
   const [query, setQuery] = useState('')
   const visible = useMemo(() => filterCompanies(companies, query), [companies, query])
 
@@ -197,8 +196,9 @@ export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
   })
 
   const denied = status === 'disabled' || status === 'noAccess'
+  const deniedMessage = mineStatus === 'checking' ? CHECKING_MESSAGE : mineStatus === 'paused' ? WAITING_MESSAGE : mineStatus === 'failed' ? null : NO_ACCESS_MESSAGE
   // 前回の権限確認がチェック 0 件（noAccess）でも、再確認に失敗したら案内と読み直すを出す
-  const recheckNotice = mineRecheckFailed ? (
+  const recheckNotice = mineStatus === 'failed' ? (
     <div role="alert" className="flex items-center gap-3 px-4 py-2 border-b border-gray-100 text-xs text-gray-600">
       <span>
         {status === 'noAccess'
@@ -228,9 +228,8 @@ export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
         <>
           {recheckNotice}
           <div className="flex-1 flex items-center justify-center px-6">
-            <p className="text-sm text-gray-500">
-              {mineRechecking ? (mineRecheckPaused ? WAITING_MESSAGE : CHECKING_MESSAGE) : NO_ACCESS_MESSAGE}
-            </p>
+            {/* 「権限がありません」は、確認が成功してチェック 0 件のときだけ（確認中・失敗の間は出さない） */}
+            {deniedMessage && <p className="text-sm text-gray-500">{deniedMessage}</p>}
           </div>
         </>
       ) : (

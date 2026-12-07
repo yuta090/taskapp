@@ -513,16 +513,16 @@ describe('useCrmCrossAccounts — 権限の再確認の失敗（codex 11 回目�
     })
   }
 
-  it('確認に成功したあと、フォーカス復帰の再確認だけが失敗したら、一覧は残したまま mineRecheckFailed を立てる（初回の失敗とは別）', async () => {
+  it('確認に成功したあと、フォーカス復帰の再確認だけが失敗したら、一覧は残したまま mineStatus が failed になる（初回の失敗とは別）', async () => {
     setup()
     const qc = newClient(Infinity)
     const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
     await waitFor(() => expect(idsOf(result)).toEqual(['s1', 's2']))
-    expect(result.current.mineRecheckFailed).toBe(false)
+    expect(result.current.mineStatus).not.toBe('failed')
 
     failMine = true
     await blur()
-    await waitFor(() => expect(result.current.mineRecheckFailed).toBe(true))
+    await waitFor(() => expect(result.current.mineStatus).toBe('failed'))
     expect(result.current.status).toBe('ready') // 初回確認の失敗（error）ではない
     expect(idsOf(result)).toEqual(['s1', 's2']) // 一覧は残す
   })
@@ -536,7 +536,7 @@ describe('useCrmCrossAccounts — 権限の再確認の失敗（codex 11 回目�
     mine = [{ space_id: 's1', can_write: false }] // s2 のチェックを取り消された
     failMine = true
     await blur()
-    await waitFor(() => expect(result.current.mineRecheckFailed).toBe(true))
+    await waitFor(() => expect(result.current.mineStatus).toBe('failed'))
     expect(idsOf(result)).toEqual(['s1', 's2']) // 復帰時の取得だけ失敗したので、古い一覧のまま
 
     failMine = false
@@ -546,12 +546,12 @@ describe('useCrmCrossAccounts — 権限の再確認の失敗（codex 11 回目�
     })
     await waitFor(() => expect(idsOf(result)).toEqual(['s1']))
     expect(mock.calls.filter((c) => c.table === 'crm_space_access').length).toBeGreaterThan(before)
-    expect(result.current.mineRecheckFailed).toBe(false)
+    expect(result.current.mineStatus).not.toBe('failed')
   })
 })
 
 describe('useCrmCrossAccounts — チェック 0 件のあとの再確認の失敗（codex 12 回目）', () => {
-  it('前回の確認がチェック 0 件でも、再確認の失敗は mineRecheckFailed で返す（status は noAccess のまま）。読み直しでチェックが取れたら一覧に切り替わる', async () => {
+  it('前回の確認がチェック 0 件でも、再確認の失敗は mineStatus が failed（status は noAccess のまま）。読み直しでチェックが取れたら一覧に切り替わる', async () => {
     setup()
     mine = []
     const qc = newClient(Infinity)
@@ -563,7 +563,7 @@ describe('useCrmCrossAccounts — チェック 0 件のあとの再確認の失�
       focusManager.setFocused(false)
       focusManager.setFocused(true)
     })
-    await waitFor(() => expect(result.current.mineRecheckFailed).toBe(true))
+    await waitFor(() => expect(result.current.mineStatus).toBe('failed'))
     expect(result.current.status).toBe('noAccess')
 
     failMine = false
@@ -575,7 +575,7 @@ describe('useCrmCrossAccounts — チェック 0 件のあとの再確認の失�
       await result.current.retry()
     })
     await waitFor(() => expect(result.current.status).toBe('ready'))
-    expect(result.current.mineRecheckFailed).toBe(false)
+    expect(result.current.mineStatus).not.toBe('failed')
     expect(result.current.companies.length).toBeGreaterThan(0)
   })
 })
@@ -588,17 +588,17 @@ describe('useCrmCrossAccounts — チェック 0 件から読み直している�
       focusManager.setFocused(false)
       focusManager.setFocused(true)
     })
-    await waitFor(() => expect(result.current.mineRecheckFailed).toBe(true))
+    await waitFor(() => expect(result.current.mineStatus).toBe('failed'))
     failMine = false
   }
 
-  it('読み直しの応答を保留している間は mineRechecking（確認中）。応答でチェックありになったら一覧に切り替わる', async () => {
+  it('読み直しの応答を保留している間は 確認中（mineStatus が checking）。応答でチェックありになったら一覧に切り替わる', async () => {
     setup()
     mine = []
     const qc = newClient(Infinity)
     const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
     await failRecheck(qc, result)
-    expect(result.current.mineRechecking).toBe(false)
+    expect(result.current.mineStatus).toBe('failed')
 
     mine = [
       { space_id: 's1', can_write: false },
@@ -609,17 +609,57 @@ describe('useCrmCrossAccounts — チェック 0 件から読み直している�
     await act(async () => {
       await result.current.retry()
     })
-    await waitFor(() => expect(result.current.mineRechecking).toBe(true))
+    await waitFor(() => expect(result.current.mineStatus).toBe('checking'))
     expect(result.current.status).toBe('noAccess') // まだ「権限がある」とも「ない」とも確定していない
-    expect(result.current.mineRecheckPaused).toBe(false)
 
     holdMine = null
     gate.resolve()
     await waitFor(() => expect(result.current.status).toBe('ready'))
-    expect(result.current.mineRechecking).toBe(false)
+    expect(result.current.mineStatus).toBe('confirmed')
   })
 
-  it('オフラインで読み直しが paused の間は mineRecheckPaused。再接続して成功しても 0 件ならそのまま noAccess（確認中は消える）', async () => {
+  it('読み直し中にフォーカス復帰して、直前の応答が届いても確認中のまま（今の epoch の取得が返るまで「権限がありません」にしない）', async () => {
+    setup()
+    mine = []
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await failRecheck(qc, result)
+
+    // 読み直し（A）。A の応答はチェック 0 件のまま（古い応答）。止めておく
+    const gateA = deferred()
+    holdMine = gateA.promise
+    await act(async () => {
+      await result.current.retry()
+    })
+    await waitFor(() => expect(result.current.mineStatus).toBe('checking'))
+
+    // フォーカス復帰（B）。その間に権限が付いた。B も止めておく
+    mine = [
+      { space_id: 's1', can_write: false },
+      { space_id: 's2', can_write: true },
+    ]
+    const gateB = deferred()
+    holdMine = gateB.promise
+    await act(async () => {
+      focusManager.setFocused(false)
+      focusManager.setFocused(true)
+    })
+    // 直前（A）の応答が届く
+    await act(async () => {
+      gateA.resolve()
+    })
+    await new Promise((r) => setTimeout(r, 40))
+    expect(result.current.mineStatus).toBe('checking')
+    expect(result.current.status).toBe('noAccess')
+
+    // フォーカス後の取得（B）が返って、一覧に切り替わる
+    holdMine = null
+    gateB.resolve()
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(result.current.mineStatus).toBe('confirmed')
+  })
+
+  it('オフラインで読み直しが paused の間は mineStatus が paused。再接続して成功しても 0 件ならそのまま noAccess（確認中は消える）', async () => {
     setup()
     mine = []
     const qc = newClient(Infinity)
@@ -631,19 +671,17 @@ describe('useCrmCrossAccounts — チェック 0 件から読み直している�
       await act(async () => {
         await result.current.retry()
       })
-      await waitFor(() => expect(result.current.mineRecheckPaused).toBe(true))
-      expect(result.current.mineRechecking).toBe(true)
+      await waitFor(() => expect(result.current.mineStatus).toBe('paused'))
     } finally {
       await act(async () => {
         onlineManager.setOnline(true)
       })
     }
-    await waitFor(() => expect(result.current.mineRechecking).toBe(false))
+    await waitFor(() => expect(result.current.mineStatus).toBe('confirmed'))
     expect(result.current.status).toBe('noAccess')
-    expect(result.current.mineRecheckPaused).toBe(false)
   })
 
-  it('読み直しがまた失敗したら、確認中を終えて mineRecheckFailed に戻る', async () => {
+  it('読み直しがまた失敗したら、確認中を終えて mineStatus が failed に戻る', async () => {
     setup()
     mine = []
     const qc = newClient(Infinity)
@@ -653,8 +691,7 @@ describe('useCrmCrossAccounts — チェック 0 件から読み直している�
     await act(async () => {
       await result.current.retry()
     })
-    await waitFor(() => expect(result.current.mineRecheckFailed).toBe(true))
-    expect(result.current.mineRechecking).toBe(false)
+    await waitFor(() => expect(result.current.mineStatus).toBe('failed'))
   })
 })
 

@@ -198,7 +198,7 @@ describe('CrossAccountsClient', () => {
   })
 
   it('権限の再確認に失敗したときは、一覧を残したまま案内と読み直すボタンを出し、押すと取り直す（codex 11 回目）', () => {
-    ready({ mineRecheckFailed: true })
+    ready({ mineStatus: 'failed' })
     render(<CrossAccountsClient orgId="org1" />)
     expect(screen.getAllByTestId('crm-cross-company')).toHaveLength(2)
     expect(screen.getByText(/最新の権限を確認できませんでした/)).toBeInTheDocument()
@@ -207,22 +207,24 @@ describe('CrossAccountsClient', () => {
   })
 
   it('権限の再確認に失敗していなければ、その案内は出さない', () => {
-    ready({ mineRecheckFailed: false })
+    ready({ mineStatus: 'confirmed' })
     render(<CrossAccountsClient orgId="org1" />)
     expect(screen.queryByText(/最新の権限を確認できませんでした/)).toBeNull()
   })
 
   it('チェック 0 件（noAccess）のあとの再確認に失敗したときも、案内と読み直すボタンを出す（codex 12 回目）', () => {
-    mocks.cross.mockReturnValue({ status: 'noAccess', companies: [], hasError: false, spaceCount: 0, mineRecheckFailed: true, retry })
+    mocks.cross.mockReturnValue({ status: 'noAccess', companies: [], hasError: false, spaceCount: 0, mineStatus: 'failed', retry })
     render(<CrossAccountsClient orgId="org1" />)
-    expect(screen.getByText(/権限がありません/)).toBeInTheDocument()
-    expect(screen.getByText(/最新の権限を確認できませんでした/)).toBeInTheDocument()
+    // 確認に失敗している間は「権限がありません」を出さない（失敗の案内と読み直すだけ。codex 14 回目）
+    expect(screen.queryByText(/権限がありません（/)).toBeNull()
+    expect(screen.getAllByText(/最新の権限を確認できませんでした/)).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: '読み直す' })).toHaveLength(1)
     fireEvent.click(screen.getByRole('button', { name: '読み直す' }))
     expect(retry).toHaveBeenCalled()
   })
 
   it('noAccess で再確認に失敗していなければ、案内は出さない', () => {
-    mocks.cross.mockReturnValue({ status: 'noAccess', companies: [], hasError: false, spaceCount: 0, mineRecheckFailed: false, retry })
+    mocks.cross.mockReturnValue({ status: 'noAccess', companies: [], hasError: false, spaceCount: 0, mineStatus: 'confirmed', retry })
     render(<CrossAccountsClient orgId="org1" />)
     expect(screen.queryByText(/最新の権限を確認できませんでした/)).toBeNull()
   })
@@ -276,32 +278,32 @@ describe('CrossAccountsClient', () => {
   })
 
   it('noAccess での再確認失敗の案内は「読み直すと、追加されたプロジェクトが表示される場合があります」。一覧がある画面は今の文面のまま', () => {
-    mocks.cross.mockReturnValue({ status: 'noAccess', companies: [], hasError: false, spaceCount: 0, mineRecheckFailed: true, retry })
+    mocks.cross.mockReturnValue({ status: 'noAccess', companies: [], hasError: false, spaceCount: 0, mineStatus: 'failed', retry })
     const { unmount } = render(<CrossAccountsClient orgId="org1" />)
     expect(screen.getByText('最新の権限を確認できませんでした。読み直すと、追加されたプロジェクトが表示される場合があります。')).toBeInTheDocument()
     expect(screen.queryByText(/直前に確認できた内容/)).toBeNull()
     unmount()
 
-    ready({ mineRecheckFailed: true })
+    ready({ mineStatus: 'failed' })
     render(<CrossAccountsClient orgId="org1" />)
     expect(screen.getByText('最新の権限を確認できませんでした。表示は直前に確認できた内容です。')).toBeInTheDocument()
   })
 
   it('チェック 0 件の画面で読み直している間は「権限を確認しています…」。paused なら「接続を待っています」。「権限がありません」は出さない（codex 13 回目）', () => {
-    mocks.cross.mockReturnValue({ status: 'noAccess', companies: [], hasError: false, spaceCount: 0, mineRechecking: true, retry })
+    mocks.cross.mockReturnValue({ status: 'noAccess', companies: [], hasError: false, spaceCount: 0, mineStatus: 'checking', retry })
     const { unmount } = render(<CrossAccountsClient orgId="org1" />)
     expect(screen.getByText('権限を確認しています…')).toBeInTheDocument()
     expect(screen.queryByText(/権限がありません/)).toBeNull()
     unmount()
 
-    mocks.cross.mockReturnValue({ status: 'noAccess', companies: [], hasError: false, spaceCount: 0, mineRechecking: true, mineRecheckPaused: true, retry })
+    mocks.cross.mockReturnValue({ status: 'noAccess', companies: [], hasError: false, spaceCount: 0, mineStatus: 'paused', retry })
     const second = render(<CrossAccountsClient orgId="org1" />)
     expect(screen.getByText('接続を待っています')).toBeInTheDocument()
     expect(screen.queryByText(/権限がありません/)).toBeNull()
     second.unmount()
 
     // 確認が終わって 0 件なら「権限がありません」
-    mocks.cross.mockReturnValue({ status: 'noAccess', companies: [], hasError: false, spaceCount: 0, mineRechecking: false, retry })
+    mocks.cross.mockReturnValue({ status: 'noAccess', companies: [], hasError: false, spaceCount: 0, mineStatus: 'confirmed', retry })
     render(<CrossAccountsClient orgId="org1" />)
     expect(screen.getByText(/権限がありません/)).toBeInTheDocument()
   })

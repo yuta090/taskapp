@@ -10,7 +10,7 @@ import { groupCompanies, type CrossCompany, type CrossSpaceAccounts } from '@/li
 import type { OpenActivitiesData } from '@/lib/crm/activityCache'
 import { useCrmAccessMine, type CrmMyAccessRow } from '@/lib/hooks/useCrmAccess'
 import { useCrmCrossSpaces } from '@/lib/hooks/useCrmCrossSpaces'
-import { getFetchTracker, refetchAfter } from '@/lib/crm/fetchTracker'
+import { refetchAfter } from '@/lib/crm/fetchTracker'
 import { useFetchEpoch, useSettledFetch } from '@/lib/hooks/useFetchEpoch'
 import { fetchAccounts, CRM_ACCOUNTS_MAX_ROWS } from '@/lib/hooks/useCrmAccounts'
 import { isListTruncated, shareTruncatedMark } from '@/lib/crm/fetchTruncated'
@@ -24,6 +24,9 @@ const EMPTY_IDS: string[] = []
 const EMPTY_MINE_ROWS: readonly CrmMyAccessRow[] = []
 const EMPTY_OPPORTUNITIES: CrmOpportunity[] = []
 const EMPTY_ACTIVITIES: CrmActivity[] = []
+
+/** 権限（自分のチェック）の確認の状態 */
+export type CrmMineStatus = 'checking' | 'paused' | 'failed' | 'confirmed'
 
 export type CrmCrossStatus =
   /** 許可リストにない組織（何も取りに行かない） */
@@ -115,12 +118,15 @@ export function useCrmCrossAccounts(orgId: string | null) {
   const mineFailed = enabledForOrg && !mineVerified && !!mineFresh && !mineFresh.ok
   // 確認できたあとの再確認（タブに戻ったときなど）の失敗。一覧は残すが、最新の権限を確認できていないことを画面に出す
   const mineRecheckFailed = enabledForOrg && mineVerified && !!mineFresh && !mineFresh.ok
-  // 「読み直す」を押してから、その確認が返るまで（チェック 0 件の画面で「権限がありません」を出さないため）
-  // 押した時点の取得の通し番号を持ち、それより後に始まった取得が終わるまでが確認中（状態を戻す処理は要らない）
-  const [mineRetriedSeq, setMineRetriedSeq] = useState<number | null>(null)
-  const mineRechecking =
-    enabledForOrg && mineVerified && mineRetriedSeq !== null && !(mineSettled && mineSettled.start > mineRetriedSeq)
-  const mineRecheckPaused = mineRechecking && mine.isPaused
+  // 「読み直す」を押してから、今の epoch 以降に始まった取得が終わる（mineFresh ができる）までは確認中。
+  // epoch が進んで古い応答が除外されたときも、確認中を続ける。印を外すのは、押した時点より新しい epoch で確認が返った（成功・失敗）とき
+  // （押した直後の、epoch を進める前の描画に残っている古い mineFresh では外さない）
+  const [mineRetriedEpoch, setMineRetriedEpoch] = useState<number | null>(null)
+  if (mineRetriedEpoch !== null && mineFresh && mineEpoch > mineRetriedEpoch) setMineRetriedEpoch(null)
+  const mineRechecking = enabledForOrg && mineVerified && mineRetriedEpoch !== null && !mineFresh
+  // 権限の確認の状態を 1 つにまとめる（画面はこの値だけで分岐する）。
+  // failed=一度確認できたあとの再確認に失敗 / checking=読み直しの確認中 / paused=その確認が保留中（オフラインなど）/ confirmed=それ以外
+  const mineStatus: CrmMineStatus = mineRecheckFailed ? 'failed' : mineRechecking ? (mine.isPaused ? 'paused' : 'checking') : 'confirmed'
 
   // チェックのある space（サーバーから取れた行だけ。復元しただけの値・setQueryData で差し替わった値は使わない）
   const mineIds = useMemo(
@@ -200,7 +206,7 @@ export function useCrmCrossAccounts(orgId: string | null) {
   const retry = useCallback(async () => {
     const jobs: Array<Promise<unknown>> = []
     if (mineFailed || mineRecheckFailed) {
-      setMineRetriedSeq(getFetchTracker(queryClient).seq())
+      setMineRetriedEpoch(mineEpoch)
       setAttempt((n) => n + 1)
     }
     if (spaces.isError) setSpacesAttempt((n) => n + 1)
@@ -208,7 +214,7 @@ export function useCrmCrossAccounts(orgId: string | null) {
       if (s.failed) jobs.push(queryClient.refetchQueries({ queryKey: crmQueryKeys.accounts(s.spaceId) }))
     }
     await Promise.all(jobs)
-  }, [queryClient, mineFailed, mineRecheckFailed, spaces, states, setAttempt, setSpacesAttempt, setMineRetriedSeq])
+  }, [queryClient, mineFailed, mineRecheckFailed, mineEpoch, spaces, states, setAttempt, setSpacesAttempt, setMineRetriedEpoch])
 
   return {
     status,
@@ -221,12 +227,8 @@ export function useCrmCrossAccounts(orgId: string | null) {
     truncated,
     /** 読んでいる space の数（チェックのある space の数） */
     spaceCount: targetIds.length,
-    /** 一度確認できたあとの権限の再確認に失敗した（一覧は直前に確認できた内容のまま） */
-    mineRecheckFailed,
-    /** 「読み直す」のあと、権限の再確認が返るまで */
-    mineRechecking,
-    /** その再確認が保留中（オフラインなど） */
-    mineRecheckPaused,
+    /** 権限の確認の状態（failed の間、一覧は直前に確認できた内容のまま） */
+    mineStatus,
     retry,
   }
 }
