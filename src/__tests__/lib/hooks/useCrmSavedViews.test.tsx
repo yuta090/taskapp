@@ -12,7 +12,7 @@ vi.mock('@/lib/supabase/client', () => ({
   createClient: () => mocks.client,
 }))
 
-import { useCrmSavedViews, SavedViewNotDeletedError } from '@/lib/hooks/useCrmSavedViews'
+import { useCrmSavedViews, SavedViewNotDeletedError, SavedViewNotUpdatedError } from '@/lib/hooks/useCrmSavedViews'
 
 const SPACE = 'space-1'
 const ORG = 'org-1'
@@ -95,6 +95,264 @@ describe('useCrmSavedViews の読み込み', () => {
 
   it('キーに本人の id を入れる（同じ端末の別の人の見方を出さない）', () => {
     expect(crmQueryKeys.savedViews(SPACE, 'u1')).not.toEqual(crmQueryKeys.savedViews(SPACE, 'u2'))
+  })
+})
+
+describe('useCrmSavedViews の読み込みの失敗', () => {
+  it('最初の読み込みが失敗したら isLoadingError を立て、refetch で読み直せる', async () => {
+    let fail = true
+    const { result } = setup(null, () =>
+      fail ? { data: null, error: { message: 'network' } } : { data: [view('a', 'Account', 'あ')], error: null }
+    )
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    expect(result.current.isLoading).toBe(false)
+    expect(result.current.views).toEqual([])
+    fail = false
+    await act(async () => {
+      await result.current.refetch()
+    })
+    await waitFor(() => expect(result.current.views.map((v) => v.id)).toEqual(['a']))
+    expect(result.current.isLoadingError).toBe(false)
+  })
+
+  it('空の一覧を読めたあとの読み直しが失敗しても isLoadingError を立てる（「まだありません」と出して保存させない）', async () => {
+    let fail = false
+    const { result } = setup(null, () => (fail ? { data: null, error: { message: 'network' } } : { data: [], error: null }))
+    await waitFor(() => expect(result.current.isLoading).toBe(false))
+    expect(result.current.isLoadingError).toBe(false)
+    fail = true
+    await act(async () => {
+      await result.current.refetch()
+    })
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+  })
+})
+
+describe('useCrmSavedViews の読み込みの失敗と書き込みの重なり', () => {
+  it('読み直しが失敗したら、そのあと書き込みが終わっても、次に読めるまで isLoadingError のまま', async () => {
+    let mode: 'ok' | 'fail' | 'hang' = 'ok'
+    const updates: Array<(r: MockResult) => void> = []
+    const { result } = setup(null, (call) => {
+      if (call.ops.some((o) => o.op === 'update')) return new Promise<MockResult>((r) => updates.push(r))
+      if (mode === 'fail') return { data: null, error: { message: 'network' } }
+      if (mode === 'hang') return new Promise<MockResult>(() => {})
+      return { data: [view('a', 'Account', 'あ'), view('b', 'Account', 'い')], error: null }
+    })
+    await waitFor(() => expect(result.current.views).toHaveLength(2))
+    let pending!: Promise<void>
+    act(() => {
+      pending = result.current.updateViewFilters('a', { owner: 'u1' })
+    })
+    await waitFor(() => expect(updates).toHaveLength(1))
+    mode = 'fail'
+    await act(async () => {
+      await result.current.refetch()
+    })
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    mode = 'hang'
+    await act(async () => {
+      updates[0]({ data: view('a', 'Account', 'あ', { owner: 'u1' }), error: null })
+      await pending
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(result.current.isLoadingError).toBe(true)
+  })
+
+  it('読み直しが失敗したあと、同じ（空の）一覧が読めたら isLoadingError を下ろす', async () => {
+    let fail = false
+    const { result } = setup(null, () => (fail ? { data: null, error: { message: 'network' } } : { data: [], error: null }))
+    await waitFor(() => expect(result.current.isLoading).toBe(false))
+    fail = true
+    await act(async () => {
+      await result.current.refetch()
+    })
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    fail = false
+    await act(async () => {
+      await result.current.refetch()
+    })
+    await waitFor(() => expect(result.current.isLoadingError).toBe(false))
+  })
+
+  it('読み直しの途中で画面を離れても、戻ったときに結果（成功・失敗）を正しく出す', async () => {
+    let mode: 'ok' | 'fail' | 'defer' = 'fail'
+    const selects: Array<(r: MockResult) => void> = []
+    const { result, qc, unmount, remount } = setup(null, () => {
+      if (mode === 'fail') return { data: null, error: { message: 'network' } }
+      if (mode === 'defer') return new Promise<MockResult>((r) => selects.push(r))
+      return { data: [], error: null }
+    })
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    mode = 'defer'
+    act(() => {
+      void result.current.refetch()
+    })
+    await waitFor(() => expect(selects).toHaveLength(1))
+    unmount()
+    await act(async () => {
+      selects[0]({ data: [], error: null })
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    const back = remount()
+    expect(back.result.current.isLoadingError).toBe(false)
+    back.unmount()
+
+    // 誰も見ていない間の失敗も拾い、そのあとの楽観更新（setQueryData）では消さない
+    mode = 'fail'
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.savedViews(SPACE, ME) }).catch(() => undefined)
+    })
+    act(() => {
+      qc.setQueryData(crmQueryKeys.savedViews(SPACE, ME), [])
+    })
+    expect(remount().result.current.isLoadingError).toBe(true)
+  })
+
+  it('キャッシュから消したあとに古い読み込みの失敗が遅れて届いても、新しい読み込みを失敗にしない', async () => {
+    let fail = true
+    const { result, qc, unmount, remount } = setup(null, () =>
+      fail ? { data: null, error: { message: 'network' } } : new Promise<MockResult>(() => {})
+    )
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    const old = qc.getQueryCache().find({ queryKey: crmQueryKeys.savedViews(SPACE, ME) })!
+    unmount()
+    qc.removeQueries({ queryKey: crmQueryKeys.savedViews(SPACE, ME) })
+    fail = false
+    const again = remount()
+    // removed のあとに古いクエリの updated/error が届く順番
+    act(() => {
+      qc.getQueryCache().notify({ type: 'updated', query: old, action: { type: 'error', error: new Error('late') } } as never)
+    })
+    expect(again.result.current.isLoadingError).toBe(false)
+    expect(again.result.current.isLoading).toBe(true)
+  })
+
+  it('一覧が残ったまま読み直しに失敗したあと、続けて押しても進んでいる読み込みを止めずに 1 本で待つ', async () => {
+    let n = 0
+    const selects: Array<(r: MockResult) => void> = []
+    const { mock, result } = setup(null, () => {
+      n += 1
+      if (n === 1) return { data: [], error: null }
+      if (n === 2) return { data: null, error: { message: 'network' } }
+      return new Promise<MockResult>((r) => selects.push(r))
+    })
+    await waitFor(() => expect(result.current.isLoading).toBe(false))
+    await act(async () => {
+      await result.current.refetch()
+    })
+    expect(result.current.isLoadingError).toBe(true)
+    act(() => {
+      void result.current.refetch()
+      void result.current.refetch()
+      void result.current.refetch()
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(mock.calls).toHaveLength(3)
+    await act(async () => {
+      selects[0]({ data: [], error: null })
+    })
+    await waitFor(() => expect(result.current.isLoadingError).toBe(false))
+  })
+
+  it('キャッシュから消えたキーの失敗は持ち越さない', async () => {
+    let fail = true
+    const { result, qc, unmount, remount } = setup(null, () =>
+      fail ? { data: null, error: { message: 'network' } } : new Promise<MockResult>(() => {})
+    )
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    unmount()
+    qc.removeQueries({ queryKey: crmQueryKeys.savedViews(SPACE, ME) })
+    fail = false
+    const again = remount()
+    expect(again.result.current.isLoadingError).toBe(false)
+    expect(again.result.current.isLoading).toBe(true)
+  })
+
+  it('止めた読み直しの応答が遅れて届いても、その後の失敗を消さない', async () => {
+    let mode: 'defer' | 'fail' = 'defer'
+    const updates: Array<(r: MockResult) => void> = []
+    const selects: Array<(r: MockResult) => void> = []
+    let initial = true
+    const { result, qc, cached, remount } = setup(null, (call) => {
+      if (call.ops.some((o) => o.op === 'update')) return new Promise<MockResult>((r) => updates.push(r))
+      if (initial) {
+        initial = false
+        return { data: [view('a', 'Account', 'あ'), view('b', 'Account', 'い')], error: null }
+      }
+      if (mode === 'fail') return { data: null, error: { message: 'network' } }
+      return new Promise<MockResult>((r) => selects.push(r))
+    })
+    await waitFor(() => expect(result.current.views).toHaveLength(2))
+    let first!: Promise<void>
+    act(() => {
+      first = result.current.updateViewFilters('a', { owner: 'u1' })
+    })
+    await waitFor(() => expect(updates).toHaveLength(1))
+    act(() => {
+      void result.current.refetch()
+    })
+    await waitFor(() => expect(selects).toHaveLength(1))
+    // 0 件で途中の読み直しを止める
+    await act(async () => {
+      updates[0]({ data: null, error: null })
+      await expect(first).rejects.toBeInstanceOf(SavedViewNotUpdatedError)
+    })
+    // 書き込みのあとの読み直しが進んでいる。それを止めて読み直し、失敗させる
+    expect(selects).toHaveLength(2)
+    mode = 'fail'
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.savedViews(SPACE, ME) }).catch(() => undefined)
+    })
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    // 止めた読み直しの応答が遅れて届く
+    await act(async () => {
+      selects[0]({ data: [view('b', 'Account', 'い')], error: null })
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    expect(result.current.isLoadingError).toBe(true)
+    expect(cached().map((v) => v.id)).toEqual(['b'])
+    // 描き直しても（一覧を開き直しても）失敗のまま
+    expect(remount().result.current.isLoadingError).toBe(true)
+  })
+
+  it('上書き 2 本の 1 本目が 0 件になるのと読み直しの反映が重なっても、行を戻さない', async () => {
+    const updates: Array<(r: MockResult) => void> = []
+    const selects: Array<(r: MockResult) => void> = []
+    let initial = true
+    const { result, cached } = setup(null, (call) => {
+      if (call.ops.some((o) => o.op === 'update')) return new Promise<MockResult>((r) => updates.push(r))
+      if (initial) {
+        initial = false
+        return { data: [view('a', 'Account', 'あ'), view('b', 'Account', 'い')], error: null }
+      }
+      return new Promise<MockResult>((r) => selects.push(r))
+    })
+    await waitFor(() => expect(result.current.views).toHaveLength(2))
+    let first!: Promise<void>
+    let second!: Promise<void>
+    act(() => {
+      first = result.current.updateViewFilters('a', { owner: 'u1' })
+      second = result.current.updateViewFilters('a', { owner: 'u2' })
+    })
+    await waitFor(() => expect(updates).toHaveLength(1))
+    act(() => {
+      void result.current.refetch()
+    })
+    await waitFor(() => expect(selects).toHaveLength(1))
+    await act(async () => {
+      // 読み直しの結果（まだ a がある）を返し、読み直しが途中の行を重ね終えてキャッシュへ入れる前に 1 本目の 0 件を返す
+      selects[0]({ data: [view('a', 'Account', 'あ'), view('b', 'Account', 'い')], error: null })
+      await Promise.resolve()
+      updates[0]({ data: null, error: null })
+      await expect(first).rejects.toBeInstanceOf(SavedViewNotUpdatedError)
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    expect(cached().map((v) => v.id)).toEqual(['b'])
+    expect(result.current.views.map((v) => v.id)).toEqual(['b'])
+    await act(async () => {
+      updates[1]?.({ data: null, error: null })
+      await second.catch(() => undefined)
+    })
   })
 })
 
@@ -182,6 +440,45 @@ describe('useCrmSavedViews.updateViewFilters', () => {
       await expect(pending).rejects.toEqual({ code: '42501' })
     })
     expect(cached()[0].filters).toEqual({ owner: 'me' })
+  })
+
+  it('0 件（別のタブで消した・権限が外れた）なら一覧から外したまま例外を投げる', async () => {
+    const { mock, result, cached } = setup([view('a', 'Account', 'あ', { owner: 'me' }), view('b', 'Account', 'い')], () => ({
+      data: null,
+      error: null,
+    }))
+    await act(async () => {
+      await expect(result.current.updateViewFilters('a', { owner: 'all' })).rejects.toBeInstanceOf(SavedViewNotUpdatedError)
+    })
+    expect(mock.calls[0].ops.some((o) => o.op === 'maybeSingle')).toBe(true)
+    expect(cached().map((v) => v.id)).toEqual(['b'])
+  })
+
+  it('上書きが 2 本並び 1 本目が 0 件なら、その場で一覧から外す。2 本目が通れば DB の行で戻す', async () => {
+    const settles: Array<(r: MockResult) => void> = []
+    const { mock, result, cached } = setup(
+      [view('a', 'Account', 'あ', { owner: 'me' }), view('b', 'Account', 'い')],
+      () => new Promise<MockResult>((r) => settles.push(r))
+    )
+    let first!: Promise<void>
+    let second!: Promise<void>
+    act(() => {
+      first = result.current.updateViewFilters('a', { owner: 'u1' })
+      second = result.current.updateViewFilters('a', { owner: 'u2' })
+    })
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    await act(async () => {
+      settles[0]({ data: null, error: null })
+      await expect(first).rejects.toBeInstanceOf(SavedViewNotUpdatedError)
+    })
+    // 2 本目が終わる前に外す（保存されていない条件を選ばせない）
+    expect(cached().map((v) => v.id)).toEqual(['b'])
+    await waitFor(() => expect(mock.calls).toHaveLength(2))
+    await act(async () => {
+      settles[1]({ data: view('a', 'Account', 'あ', { owner: 'u2' }), error: null })
+      await second
+    })
+    expect(cached().find((v) => v.id === 'a')?.filters).toEqual({ owner: 'u2' })
   })
 
   it('同じ行の上書きは 1 本ずつ送る。後の上書きが失敗したら、DB が受けた前の条件にそろえる', async () => {

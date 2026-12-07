@@ -1,7 +1,7 @@
 'use client'
 
-import { useCallback, useMemo, useRef } from 'react'
-import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { useCallback, useMemo, useRef, useSyncExternalStore } from 'react'
+import { hashKey, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
@@ -24,11 +24,15 @@ export interface UseCrmSavedViewsOptions {
 export interface UseCrmSavedViewsResult {
   /** その種類の自分の見方（名前順） */
   views: CrmSavedView[]
-  /** まだ一度も読めていない間 true（その間は保存させない） */
+  /** 読み込みの途中の間 true（その間は保存させない。失敗したら false になり isLoadingError が立つ） */
   isLoading: boolean
+  /** 最後の読み込み（読み直しを含む）が失敗した間 true（「まだありません」と見分け、保存させない） */
+  isLoadingError: boolean
+  /** 読み直す（読み込みに失敗したあとの「読み直す」） */
+  refetch: () => Promise<unknown>
   /** 作る。DB が決める id が要るので、返ってきてから一覧に足し、読み直す（失敗は例外） */
   createView: (name: string, filters: SavedViewFilters) => Promise<CrmSavedView>
-  /** 今の条件で上書きする。先に画面へ反映する。同じ行への書き込みは 1 本ずつ送り、全部終わったら DB が受けた値にそろえる（失敗は例外） */
+  /** 今の条件で上書きする。先に画面へ反映する。同じ行への書き込みは 1 本ずつ送り、全部終わったら DB が受けた値にそろえる。0 件なら外したまま（どちらも例外） */
   updateViewFilters: (id: string, filters: SavedViewFilters) => Promise<void>
   /** 消す。先に画面から消す。同じ行の上書きのあとに送り、失敗したら DB が受けた値で戻す。0 件なら外したまま（どちらも例外） */
   deleteView: (id: string) => Promise<void>
@@ -74,6 +78,64 @@ function writesFor(queryClient: QueryClient): Map<string, RowWrites> {
   return writes
 }
 
+/**
+ * 最後の読み込み（読み直しを含む）が失敗したままか。QueryClient ごと・キーごとに持つ。
+ * TanStack Query の isError は楽観更新の setQueryData でも解けるので、キャッシュの出来事から
+ * 「読み込みの失敗」と「読み込みの結果がキャッシュに入った（setQueryData でない成功）」だけを拾う。
+ * 止めた読み込みの応答は成功として入らないので、遅れて届いても失敗を消さない。
+ * 購読は QueryClient ごとに 1 本で、画面を離れている間の読み込みの結果も拾う。キャッシュから消えたキーは捨てる
+ */
+interface LoadFailedStore {
+  failed: Map<string, boolean>
+  listeners: Set<() => void>
+}
+
+const loadFailedByClient = new WeakMap<QueryClient, LoadFailedStore>()
+
+function loadFailedFor(queryClient: QueryClient): LoadFailedStore {
+  let store = loadFailedByClient.get(queryClient)
+  if (!store) {
+    const created: LoadFailedStore = { failed: new Map(), listeners: new Set() }
+    store = created
+    loadFailedByClient.set(queryClient, created)
+    queryClient.getQueryCache().subscribe((event) => {
+      if (!isSavedViewsKey(event.query.queryKey)) return
+      const hash = event.query.queryHash
+      // キャッシュから消したあとに古いクエリの出来事が遅れて届くことがある。今キャッシュにあるクエリの出来事だけ拾う
+      if (event.type !== 'removed' && queryClient.getQueryCache().get(hash) !== event.query) return
+      if (event.type === 'removed') created.failed.delete(hash)
+      else if (event.type === 'updated' && event.action.type === 'error') created.failed.set(hash, true)
+      else if (event.type === 'updated' && event.action.type === 'success' && !event.action.manual) created.failed.set(hash, false)
+      else return
+      for (const listener of created.listeners) listener()
+    })
+  }
+  return store
+}
+
+/** 保存する見方の一覧のキーか（['crm', 'saved-views', ...]） */
+const isSavedViewsKey = (key: readonly unknown[]) => key[0] === 'crm' && key[1] === 'saved-views'
+
+function useLoadFailed(queryClient: QueryClient, queryKey: readonly unknown[]): boolean {
+  const hash = hashKey(queryKey)
+  const store = loadFailedFor(queryClient)
+  const subscribe = useCallback(
+    (onChange: () => void) => {
+      store.listeners.add(onChange)
+      return () => {
+        store.listeners.delete(onChange)
+      }
+    },
+    [store]
+  )
+  const getSnapshot = useCallback(() => {
+    const known = store.failed.get(hash)
+    if (known !== undefined) return known
+    return queryClient.getQueryCache().get(hash)?.state.status === 'error'
+  }, [queryClient, store, hash])
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+}
+
 const writesPrefix = (spaceId: string, userId: string) => `${spaceId}\u0000${userId}\u0000`
 
 /** 読み直した一覧に、書き込みの途中の行の画面の値を重ねる（別の行の書き込みのあとの読み直しで、途中の変更を戻さない） */
@@ -96,6 +158,14 @@ export class SavedViewNotDeletedError extends Error {
   }
 }
 
+/** 上書きした件数が 0 件だった（別のタブで消した・RLS で書けない）ときの例外 */
+export class SavedViewNotUpdatedError extends Error {
+  constructor() {
+    super('見方を上書きできませんでした')
+    this.name = 'SavedViewNotUpdatedError'
+  }
+}
+
 /**
  * 一覧の保存する見方（自分の分だけ）。space の全種類を 1 回で読み、種類で絞って返す。
  * 読めるのも書けるのも、その space の CRM を読める人の自分の行だけ（DB の RLS が確かめる）。
@@ -110,7 +180,7 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
   const userId = meId ?? ''
   const queryKey = useMemo(() => crmQueryKeys.savedViews(spaceId, userId), [spaceId, userId])
 
-  const { data, isPending } = useQuery<CrmSavedView[]>({
+  const { data, isPending, refetch: refetchQuery } = useQuery<CrmSavedView[]>({
     queryKey,
     queryFn: async () =>
       overlayPending(await fetchViews(supabase, spaceId, userId), writesFor(queryClient), writesPrefix(spaceId, userId)),
@@ -119,7 +189,12 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
 
   const all = meId ? (data ?? EMPTY_VIEWS) : EMPTY_VIEWS
   const views = useMemo(() => all.filter((v) => v.sobject === sobject).sort(byName), [all, sobject])
-  const isLoading = !!meId && isPending
+  // 最初の読み込みだけでなく読み直しの失敗も含める（空の一覧が残っていても「まだありません」と見せて保存させない）。
+  const failed = useLoadFailed(queryClient, queryKey)
+  // 読み直しを続けて押しても、進んでいる読み込みを止めずに待つ（止めても Supabase への通信は続くので無駄になる）
+  const refetch = useCallback(() => refetchQuery({ cancelRefetch: false }), [refetchQuery])
+  const isLoadingError = !!meId && failed
+  const isLoading = !!meId && isPending && !failed
 
   const patchList = useCallback(
     (updater: (rows: CrmSavedView[]) => CrmSavedView[]) => {
@@ -204,12 +279,24 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
             .update({ filters })
             .eq('id', id)
             .select('*')
-            .single()
+            .maybeSingle()
           if (error) throw error
-          state.confirmed = (row as CrmSavedView | null) ?? { ...state.confirmed, filters }
+          if (!row) {
+            // RLS で書けないときもエラーにならず 0 件になる。もう無いか見えない行なので、すぐ一覧から外して知らせる
+            // （後ろに上書きが並んでいても、それが終わるまで保存されていない条件を選ばせない）
+            state.deleted = true
+            state.shown = null
+            // 途中の読み直しは、この行を重ねた古い一覧を入れうるので止めてから外す
+            await queryClient.cancelQueries({ queryKey })
+            patchList((rows) => rows.filter((r) => r.id !== id))
+            throw new SavedViewNotUpdatedError()
+          }
+          // 後ろの上書きが通ったら（権限が戻ったなど）、DB が返した行で戻す
+          state.deleted = false
+          state.confirmed = row as CrmSavedView
         }
       ),
-    [runWrite, supabase]
+    [patchList, queryClient, queryKey, runWrite, supabase]
   )
 
   const deleteView = useCallback(
@@ -233,7 +320,7 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
   )
 
   return useMemo(
-    () => ({ views, isLoading, createView, updateViewFilters, deleteView }),
-    [views, isLoading, createView, updateViewFilters, deleteView]
+    () => ({ views, isLoading, isLoadingError, refetch, createView, updateViewFilters, deleteView }),
+    [views, isLoading, isLoadingError, refetch, createView, updateViewFilters, deleteView]
   )
 }
