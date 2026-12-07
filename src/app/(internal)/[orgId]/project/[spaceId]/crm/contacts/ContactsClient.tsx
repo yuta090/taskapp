@@ -35,6 +35,7 @@ interface ContactsClientProps {
 
 const ROW_HEIGHT = 44
 const SKELETON_ROWS = 8
+const NOT_SELECTABLE_TITLE = '検索で見つけた行はまとめて変えられません'
 // 列の幅（ヘッダーと行で同じにする）。列の並びは Portal の責任者の一覧（名前 → フリガナ → 取引先 → 役職 → 電話 → メール）に合わせ、
 // そのあとに 担当・更新。右に Inspector（400px）が開くと本体が狭くなるので、広い画面（2xl）だけ全列を出し、
 // md〜は 名前・取引先・電話・担当、スマホは 名前・担当 に絞る
@@ -57,6 +58,7 @@ function ContactRowView({
   selected,
   selectMode,
   checked,
+  selectable,
   onSelect,
   onToggle,
   top,
@@ -68,15 +70,21 @@ function ContactRowView({
   selected: boolean
   selectMode: boolean
   checked: boolean
+  selectable: boolean
   onSelect: (id: string) => void
   onToggle: (id: string) => void
   top: number
 }) {
-  const activate = () => (selectMode ? onToggle(contact.id) : onSelect(contact.id))
+  const activate = () => (selectMode ? (selectable ? onToggle(contact.id) : undefined) : onSelect(contact.id))
   return (
     <div
       {...(selectMode
-        ? { role: 'checkbox', 'aria-checked': checked, 'aria-label': contact.name }
+        ? {
+            role: 'checkbox',
+            'aria-checked': checked,
+            'aria-label': contact.name,
+            ...(selectable ? {} : { 'aria-disabled': true, title: NOT_SELECTABLE_TITLE }),
+          }
         : { role: 'button', 'aria-pressed': selected })}
       tabIndex={0}
       data-testid={`crm-contact-row-${contact.id}`}
@@ -96,7 +104,7 @@ function ContactRowView({
         {selectMode && (
           <span
             aria-hidden
-            className={`flex h-4 w-4 flex-shrink-0 items-center justify-center rounded border ${checked ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-gray-300 bg-surface'}`}
+            className={`flex h-4 w-4 flex-shrink-0 items-center justify-center rounded border ${selectable ? '' : 'opacity-40'} ${checked ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-gray-300 bg-surface'}`}
           >
             {checked && <Check weight="bold" className="text-2xs" />}
           </span>
@@ -207,8 +215,10 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
     [filtered, sort, accountNameOf, ownerNameById]
   )
 
-  const visibleIds = useMemo(() => visible.map((r) => r.id), [visible])
-  const selection = useCrmSelection(visibleIds)
+  // まとめて変えられるのは、手元の一覧にある行だけ（サーバー検索で見つけた行は更新関数が書けない）
+  const localIds = useMemo(() => new Set(contacts.map((r) => r.id)), [contacts])
+  const selectableIds = useMemo(() => visible.filter((r) => localIds.has(r.id)).map((r) => r.id), [visible, localIds])
+  const selection = useCrmSelection(selectableIds, { enabled: canWrite })
 
   // 右の Inspector（責任者 ⇄ 取引先の行き来もここで持つ）
   useCrmInspector({
@@ -397,6 +407,7 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
                   selected={contact.id === selectedId}
                   selectMode={selection.selectMode}
                   checked={selection.isChecked(contact.id)}
+                  selectable={localIds.has(contact.id)}
                   onSelect={select}
                   onToggle={selection.toggle}
                   top={vItem.start}
@@ -411,14 +422,15 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
           </p>
         )}
       </div>
-      {canWrite && selection.selectMode && (
+      {selection.selectMode && (
         <CrmBulkBar
           selectedIds={selection.selectedIds}
-          visibleCount={visibleIds.length}
+          visibleCount={selectableIds.length}
           allChecked={selection.allChecked}
           onToggleAll={selection.toggleAll}
           onExit={selection.exit}
           onDeselect={selection.deselect}
+          onBusyChange={selection.setLocked}
           owners={owners}
           updateOwner={(id, ownerId) => updateContact(id, { owner_id: ownerId })}
         />

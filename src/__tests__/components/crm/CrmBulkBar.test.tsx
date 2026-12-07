@@ -19,6 +19,7 @@ function renderBar(overrides: Partial<React.ComponentProps<typeof CrmBulkBar>> =
     onToggleAll: vi.fn(),
     onExit: vi.fn(),
     onDeselect: vi.fn(),
+    onBusyChange: vi.fn(),
     owners,
     updateOwner: vi.fn().mockResolvedValue(undefined),
     ...overrides,
@@ -94,6 +95,47 @@ describe('CrmBulkBar', () => {
     expect(screen.getByRole('status')).toHaveTextContent('変更中')
     release()
     await waitFor(() => expect(select).not.toBeDisabled())
+  })
+
+  it('変えている間はロックを知らせ、終わったら外す。「選択をやめる」も押せない', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => {
+      release = r
+    })
+    const props = renderBar({ updateOwner: vi.fn(() => gate) })
+    fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: 'u1' } })
+    await waitFor(() => expect(props.onBusyChange).toHaveBeenCalledWith(true))
+    expect(screen.getByRole('button', { name: '選択をやめる' })).toBeDisabled()
+    release()
+    await waitFor(() => expect(props.onBusyChange).toHaveBeenLastCalledWith(false))
+  })
+
+  it('変えている間に絞り込みで見えなくなった行は送らず、件数を知らせる', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => {
+      release = r
+    })
+    const updateOwner = vi.fn((id: string) => (id === 'e' ? Promise.resolve() : gate))
+    const props: React.ComponentProps<typeof CrmBulkBar> = {
+      selectedIds: ['a', 'b', 'c', 'd', 'e'],
+      visibleCount: 5,
+      allChecked: true,
+      onToggleAll: vi.fn(),
+      onExit: vi.fn(),
+      onDeselect: vi.fn(),
+      onBusyChange: vi.fn(),
+      owners,
+      updateOwner,
+    }
+    const { rerender } = render(<CrmBulkBar {...props} />)
+    fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: 'u1' } })
+    await waitFor(() => expect(updateOwner).toHaveBeenCalledTimes(4))
+    // 4 件を送っている間に絞り込みが変わり、e が見えなくなった
+    rerender(<CrmBulkBar {...props} selectedIds={['a', 'b', 'c', 'd']} />)
+    release()
+    expect(await screen.findByRole('alert')).toHaveTextContent('見えなくなった 1 件は変えていません')
+    expect(updateOwner).not.toHaveBeenCalledWith('e', 'u1')
+    expect(toast.success).toHaveBeenCalledWith('4 件の担当を「佐藤」にしました')
   })
 
   it('1 件も選んでいないときは変えられない', () => {

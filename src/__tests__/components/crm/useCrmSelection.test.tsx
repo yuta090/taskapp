@@ -79,4 +79,39 @@ describe('useCrmSelection', () => {
     expect(result.current.selectedIds).toEqual(['b'])
     expect(result.current.selectMode).toBe(true)
   })
+
+  it('ロック中は選択も抜けるのもできない（まとめて変えている間）', () => {
+    const { result } = renderHook(() => useCrmSelection(['a', 'b']))
+    act(() => result.current.toggleMode())
+    act(() => result.current.toggle('a'))
+    act(() => result.current.setLocked(true))
+    act(() => result.current.toggle('b'))
+    act(() => result.current.toggleAll())
+    act(() => result.current.exit())
+    act(() => result.current.toggleMode())
+    act(() => {
+      fireEvent.keyDown(document, { key: 'Escape' })
+    })
+    expect(result.current.selectMode).toBe(true)
+    expect(result.current.selectedIds).toEqual(['a'])
+    // 変えられた行を外すのはロック中でもできる
+    act(() => result.current.deselect(['a']))
+    expect(result.current.selectedIds).toEqual([])
+    act(() => result.current.setLocked(false))
+    act(() => result.current.exit())
+    expect(result.current.selectMode).toBe(false)
+  })
+
+  it('編集できなくなったら選択モードを終える', () => {
+    const { result, rerender } = renderHook(({ enabled }) => useCrmSelection(['a'], { enabled }), {
+      initialProps: { enabled: true },
+    })
+    act(() => result.current.toggleMode())
+    act(() => result.current.toggle('a'))
+    rerender({ enabled: false })
+    expect(result.current.selectMode).toBe(false)
+    expect(result.current.selectedIds).toEqual([])
+    rerender({ enabled: true })
+    expect(result.current.selectMode).toBe(false)
+  })
 })

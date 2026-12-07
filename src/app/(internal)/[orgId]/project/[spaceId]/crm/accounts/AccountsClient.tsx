@@ -32,6 +32,7 @@ interface AccountsClientProps {
 
 const ROW_HEIGHT = 44
 const SKELETON_ROWS = 8
+const NOT_SELECTABLE_TITLE = '検索で見つけた行はまとめて変えられません'
 // 見出しを押して並べられる列（URL の ?sort=name / ?sort=-updated）
 const SORT_KEYS = ['name', 'number', 'phone', 'owner', 'updated'] as const
 // 列の幅（ヘッダーと行で同じにする）。モバイルでは番号・電話・更新を隠す
@@ -47,6 +48,7 @@ function AccountRowView({
   selected,
   selectMode,
   checked,
+  selectable,
   onSelect,
   onToggle,
   top,
@@ -56,15 +58,21 @@ function AccountRowView({
   selected: boolean
   selectMode: boolean
   checked: boolean
+  selectable: boolean
   onSelect: (id: string) => void
   onToggle: (id: string) => void
   top: number
 }) {
-  const activate = () => (selectMode ? onToggle(account.id) : onSelect(account.id))
+  const activate = () => (selectMode ? (selectable ? onToggle(account.id) : undefined) : onSelect(account.id))
   return (
     <div
       {...(selectMode
-        ? { role: 'checkbox', 'aria-checked': checked, 'aria-label': account.name }
+        ? {
+            role: 'checkbox',
+            'aria-checked': checked,
+            'aria-label': account.name,
+            ...(selectable ? {} : { 'aria-disabled': true, title: NOT_SELECTABLE_TITLE }),
+          }
         : { role: 'button', 'aria-pressed': selected })}
       tabIndex={0}
       data-testid={`crm-account-row-${account.id}`}
@@ -84,7 +92,7 @@ function AccountRowView({
         {selectMode && (
           <span
             aria-hidden
-            className={`flex h-4 w-4 flex-shrink-0 items-center justify-center rounded border ${checked ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-gray-300 bg-surface'}`}
+            className={`flex h-4 w-4 flex-shrink-0 items-center justify-center rounded border ${selectable ? '' : 'opacity-40'} ${checked ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-gray-300 bg-surface'}`}
           >
             {checked && <Check weight="bold" className="text-2xs" />}
           </span>
@@ -173,8 +181,10 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
     [filtered, sort, ownerNameById]
   )
 
-  const visibleIds = useMemo(() => visible.map((r) => r.id), [visible])
-  const selection = useCrmSelection(visibleIds)
+  // まとめて変えられるのは、手元の一覧にある行だけ（サーバー検索で見つけた行は更新関数が書けない）
+  const localIds = useMemo(() => new Set(accounts.map((a) => a.id)), [accounts])
+  const selectableIds = useMemo(() => visible.filter((r) => localIds.has(r.id)).map((r) => r.id), [visible, localIds])
+  const selection = useCrmSelection(selectableIds, { enabled: canWrite })
 
   const similar = useMemo(
     () => (draftName.trim() === '' ? [] : findSimilarAccounts(accounts, { name: draftName })),
@@ -363,6 +373,7 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
                   selected={account.id === selectedId}
                   selectMode={selection.selectMode}
                   checked={selection.isChecked(account.id)}
+                  selectable={localIds.has(account.id)}
                   onSelect={select}
                   onToggle={selection.toggle}
                   top={vItem.start}
@@ -378,14 +389,15 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
         )}
       </div>
 
-      {canWrite && selection.selectMode && (
+      {selection.selectMode && (
         <CrmBulkBar
           selectedIds={selection.selectedIds}
-          visibleCount={visibleIds.length}
+          visibleCount={selectableIds.length}
           allChecked={selection.allChecked}
           onToggleAll={selection.toggleAll}
           onExit={selection.exit}
           onDeselect={selection.deselect}
+          onBusyChange={selection.setLocked}
           owners={owners}
           updateOwner={(id, ownerId) => updateAccount(id, { owner_id: ownerId })}
         />

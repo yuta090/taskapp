@@ -66,6 +66,39 @@ describe('runBulkUpdate', () => {
     const result = await runBulkUpdate([], async () => {
       throw new Error('呼ばれない')
     })
-    expect(result).toEqual({ succeeded: [], failed: [] })
+    expect(result).toEqual({ succeeded: [], failed: [], skipped: [] })
+  })
+
+  it('送る直前に対象から外れた行は送らず、skipped に入れる', async () => {
+    const called: string[] = []
+    const stillTargeted = new Set(['a', 'c'])
+    const result = await runBulkUpdate(
+      ['a', 'b', 'c'],
+      async (id) => {
+        called.push(id)
+      },
+      { concurrency: 1, shouldRun: (id) => stillTargeted.has(id) }
+    )
+    expect(called).toEqual(['a', 'c'])
+    expect(result).toEqual({ succeeded: ['a', 'c'], failed: [], skipped: ['b'] })
+  })
+
+  it('実行中に対象から外した行は、まだ送っていなければ送らない', async () => {
+    const first = deferred()
+    const called: string[] = []
+    const targeted = new Set(['a', 'b'])
+    const running = runBulkUpdate(
+      ['a', 'b'],
+      async (id) => {
+        called.push(id)
+        if (id === 'a') await first.promise
+      },
+      { concurrency: 1, shouldRun: (id) => targeted.has(id) }
+    )
+    targeted.delete('b')
+    first.resolve()
+    const result = await running
+    expect(called).toEqual(['a'])
+    expect(result.skipped).toEqual(['b'])
   })
 })

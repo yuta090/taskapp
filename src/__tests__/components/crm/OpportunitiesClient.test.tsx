@@ -1052,6 +1052,29 @@ describe('OpportunitiesClient — CSV で書き出す', () => {
 })
 
 describe('OpportunitiesClient — まとめて変更（選択モード）', () => {
+  it('サーバー検索で見つけた行（手元の一覧に無い行）は選べない。手元にある行は選べる', () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      searchState.data = [opp({ id: 'old1', name: '古い基幹の案件', stage_name: 'quote' }), OPPS[0]]
+      setup({ truncated: true })
+      fireEvent.change(screen.getByRole('searchbox', { name: '商談を絞り込む' }), { target: { value: '基幹' } })
+      act(() => {
+        vi.advanceTimersByTime(600)
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+      fireEvent.click(screen.getByTestId('crm-opportunity-row-old1'))
+      fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+      const foundRow = screen.getByRole('checkbox', { name: '古い基幹の案件' })
+      expect(foundRow).toHaveAttribute('aria-checked', 'false')
+      expect(foundRow).toHaveAttribute('aria-disabled', 'true')
+      expect(foundRow).toHaveAttribute('title', '検索で見つけた行はまとめて変えられません')
+      expect(screen.getByRole('checkbox', { name: '基幹刷新' })).toHaveAttribute('aria-checked', 'true')
+      expect(screen.getByText('1 件選択')).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('編集できない人には「まとめて変更」ボタンが出ない', () => {
     setup({ canWrite: false })
     expect(screen.queryByRole('button', { name: 'まとめて変更' })).toBeNull()

@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { Check, CircleDashed, MagnifyingGlass } from '@phosphor-icons/react'
@@ -35,6 +35,7 @@ interface LeadsClientProps {
 
 const ROW_HEIGHT = 44
 const SKELETON_ROWS = 8
+const NOT_SELECTABLE_TITLE = '検索で見つけた行はまとめて変えられません'
 // 列の幅（ヘッダーと行で同じにする）。列は 氏名 → 会社名 → 電話 → 状況 → 担当 → 作成日 → 注意。
 // 右に Inspector（400px）が開くと本体が狭くなるので、広い画面（2xl）だけ全列を出し、
 // md〜は 氏名・会社名・状況・注意、スマホは 氏名・状況 に絞る
@@ -57,6 +58,7 @@ function LeadRowView({
   selected,
   selectMode,
   checked,
+  selectable,
   onSelect,
   onToggle,
   top,
@@ -68,15 +70,21 @@ function LeadRowView({
   selected: boolean
   selectMode: boolean
   checked: boolean
+  selectable: boolean
   onSelect: (id: string) => void
   onToggle: (id: string) => void
   top: number
 }) {
-  const activate = () => (selectMode ? onToggle(lead.id) : onSelect(lead.id))
+  const activate = () => (selectMode ? (selectable ? onToggle(lead.id) : undefined) : onSelect(lead.id))
   return (
     <div
       {...(selectMode
-        ? { role: 'checkbox', 'aria-checked': checked, 'aria-label': lead.name }
+        ? {
+            role: 'checkbox',
+            'aria-checked': checked,
+            'aria-label': lead.name,
+            ...(selectable ? {} : { 'aria-disabled': true, title: NOT_SELECTABLE_TITLE }),
+          }
         : { role: 'button', 'aria-pressed': selected })}
       tabIndex={0}
       data-testid={`crm-lead-row-${lead.id}`}
@@ -96,7 +104,7 @@ function LeadRowView({
         {selectMode && (
           <span
             aria-hidden
-            className={`flex h-4 w-4 flex-shrink-0 items-center justify-center rounded border ${checked ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-gray-300 bg-surface'}`}
+            className={`flex h-4 w-4 flex-shrink-0 items-center justify-center rounded border ${selectable ? '' : 'opacity-40'} ${checked ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-gray-300 bg-surface'}`}
           >
             {checked && <Check weight="bold" className="text-2xs" />}
           </span>
@@ -233,13 +241,10 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
       }
     })
   }, [filtered, sort, statuses, ownerNameById])
-  const visibleIds = useMemo(() => visible.map((r) => r.id), [visible])
-  const selection = useCrmSelection(visibleIds)
-  // 取引開始済みも出す見方では選べない（取引開始済みのリードは更新できないため）。その見方に切り替えたら選択を終える
-  const exitSelection = selection.exit
-  useEffect(() => {
-    if (includeConverted) exitSelection()
-  }, [includeConverted, exitSelection])
+  // まとめて変えられるのは、手元の一覧にある行だけ（サーバー検索で見つけた行は更新関数が書けない）
+  const localIds = useMemo(() => new Set(leads.map((r) => r.id)), [leads])
+  const selectableIds = useMemo(() => visible.filter((r) => localIds.has(r.id)).map((r) => r.id), [visible, localIds])
+  const selection = useCrmSelection(selectableIds, { enabled: canWrite && !includeConverted })
 
   // 書き出すのは未変換のリードだけ（取引開始済みは取り込むと、ふつうのリードに戻ってしまうため）
   const exportRows = useMemo(() => visible.filter((l) => !l.is_converted), [visible])
@@ -451,6 +456,7 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
                   selected={lead.id === selectedId}
                   selectMode={selection.selectMode}
                   checked={selection.isChecked(lead.id)}
+                  selectable={localIds.has(lead.id)}
                   onSelect={select}
                   onToggle={selection.toggle}
                   top={vItem.start}
@@ -465,14 +471,15 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
           </p>
         )}
       </div>
-      {canWrite && selection.selectMode && (
+      {selection.selectMode && (
         <CrmBulkBar
           selectedIds={selection.selectedIds}
-          visibleCount={visibleIds.length}
+          visibleCount={selectableIds.length}
           allChecked={selection.allChecked}
           onToggleAll={selection.toggleAll}
           onExit={selection.exit}
           onDeselect={selection.deselect}
+          onBusyChange={selection.setLocked}
           owners={owners}
           updateOwner={(id, ownerId) => updateLead(id, { owner_id: ownerId })}
         />

@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { CheckSquare, X as XIcon } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { BULK_UPDATE_MAX, runBulkUpdate } from '@/lib/crm/bulkUpdate'
@@ -39,6 +39,8 @@ interface CrmBulkBarProps {
   onExit: () => void
   /** 変えられた行を選択から外す */
   onDeselect: (ids: readonly string[]) => void
+  /** まとめて変えている間は true（一覧側で選び直し・抜けるのを止める） */
+  onBusyChange: (busy: boolean) => void
   owners: ReadonlyArray<{ id: string; name: string }>
   updateOwner: (id: string, ownerId: string) => Promise<unknown>
   /** フェーズ（商談だけ）。渡したときだけ出す */
@@ -61,11 +63,18 @@ export function CrmBulkBar({
   onToggleAll,
   onExit,
   onDeselect,
+  onBusyChange,
   owners,
   updateOwner,
   stages,
   updateStage,
 }: CrmBulkBarProps) {
+  // 実行中に絞り込みが変わったら、まだ送っていない行のうち見えなくなった行は送らない（最新の選択と照らす）
+  const latestSelected = useRef<ReadonlySet<string>>(new Set(selectedIds))
+  useEffect(() => {
+    latestSelected.current = new Set(selectedIds)
+  }, [selectedIds])
+
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
   const overLimit = selectedIds.length > BULK_UPDATE_MAX
@@ -75,18 +84,23 @@ export function CrmBulkBar({
     const ids = [...selectedIds]
     if (ids.length === 0 || ids.length > BULK_UPDATE_MAX) return
     setBusy(true)
+    onBusyChange(true)
     setFailure(null)
     try {
-      const { succeeded, failed } = await runBulkUpdate(ids, update)
+      const { succeeded, failed, skipped } = await runBulkUpdate(ids, update, {
+        shouldRun: (id) => latestSelected.current.has(id),
+      })
       if (succeeded.length > 0) {
         onDeselect(succeeded)
         toast.success(`${succeeded.length} 件の${what}を「${label}」にしました`)
       }
-      if (failed.length > 0) {
-        setFailure(`${failed.length} 件は変えられませんでした（${failed[0].message}）`)
-      }
+      const notes: string[] = []
+      if (failed.length > 0) notes.push(`${failed.length} 件は変えられませんでした（${failed[0].message}）`)
+      if (skipped.length > 0) notes.push(`見えなくなった ${skipped.length} 件は変えていません`)
+      if (notes.length > 0) setFailure(notes.join('。'))
     } finally {
       setBusy(false)
+      onBusyChange(false)
     }
   }
 
@@ -168,7 +182,8 @@ export function CrmBulkBar({
       <button
         type="button"
         onClick={onExit}
-        className="flex items-center gap-1 px-2 py-1 text-xs text-gray-500 hover:text-gray-700 hover:bg-surface rounded transition-colors"
+        disabled={busy}
+        className="flex items-center gap-1 px-2 py-1 text-xs text-gray-500 hover:text-gray-700 hover:bg-surface rounded transition-colors disabled:opacity-40"
       >
         <XIcon className="text-xs" aria-hidden />
         選択をやめる

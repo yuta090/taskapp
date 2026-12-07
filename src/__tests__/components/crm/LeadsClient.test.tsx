@@ -700,6 +700,29 @@ describe('LeadsClient — CSV で書き出す', () => {
 })
 
 describe('LeadsClient — まとめて変更（選択モード）', () => {
+  it('サーバー検索で見つけた行（手元の一覧に無い行）は選べない。手元にある行は選べる', () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      searchState.data = [lead({ id: 'old1', name: '鈴木 旧', company: '古い会社' }), L1]
+      setup({ truncated: true })
+      fireEvent.change(screen.getByRole('searchbox', { name: 'リードを絞り込む' }), { target: { value: '鈴木' } })
+      act(() => {
+        vi.advanceTimersByTime(600)
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+      fireEvent.click(screen.getByTestId('crm-lead-row-old1'))
+      fireEvent.click(screen.getByTestId('crm-lead-row-l1'))
+      const foundRow = screen.getByRole('checkbox', { name: '鈴木 旧' })
+      expect(foundRow).toHaveAttribute('aria-checked', 'false')
+      expect(foundRow).toHaveAttribute('aria-disabled', 'true')
+      expect(foundRow).toHaveAttribute('title', '検索で見つけた行はまとめて変えられません')
+      expect(screen.getByRole('checkbox', { name: '鈴木 一郎' })).toHaveAttribute('aria-checked', 'true')
+      expect(screen.getByText('1 件選択')).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('編集できない人には「まとめて変更」ボタンが出ない', () => {
     setup({ canWrite: false })
     expect(screen.queryByRole('button', { name: 'まとめて変更' })).toBeNull()

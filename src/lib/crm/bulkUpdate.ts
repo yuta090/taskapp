@@ -9,6 +9,8 @@ export interface BulkUpdateResult {
   succeeded: string[]
   /** 変更できなかった行と理由（渡した順） */
   failed: Array<{ id: string; message: string }>
+  /** 送る直前に対象から外れていて、送らなかった行（渡した順） */
+  skipped: string[]
 }
 
 export const BULK_UPDATE_CONCURRENCY = 4
@@ -22,9 +24,18 @@ export const BULK_UPDATE_MAX = 200
 export async function runBulkUpdate(
   ids: readonly string[],
   update: (id: string) => Promise<unknown>,
-  { concurrency = BULK_UPDATE_CONCURRENCY, onProgress }: { concurrency?: number; onProgress?: (done: number) => void } = {}
+  {
+    concurrency = BULK_UPDATE_CONCURRENCY,
+    onProgress,
+    shouldRun,
+  }: {
+    concurrency?: number
+    onProgress?: (done: number) => void
+    /** 送る直前に、まだ対象か確かめる（実行中に絞り込みで見えなくなった行を書き換えないため） */
+    shouldRun?: (id: string) => boolean
+  } = {}
 ): Promise<BulkUpdateResult> {
-  const outcomes: Array<{ ok: true } | { ok: false; message: string }> = new Array(ids.length)
+  const outcomes: Array<{ ok: true } | { ok: false; message: string } | { skipped: true }> = new Array(ids.length)
   let next = 0
   let done = 0
 
@@ -32,6 +43,12 @@ export async function runBulkUpdate(
     while (next < ids.length) {
       const index = next
       next += 1
+      if (shouldRun && !shouldRun(ids[index])) {
+        outcomes[index] = { skipped: true }
+        done += 1
+        onProgress?.(done)
+        continue
+      }
       try {
         await update(ids[index])
         outcomes[index] = { ok: true }
@@ -46,10 +63,11 @@ export async function runBulkUpdate(
   const workers = Array.from({ length: Math.min(Math.max(1, concurrency), ids.length) }, () => worker())
   await Promise.all(workers)
 
-  const result: BulkUpdateResult = { succeeded: [], failed: [] }
+  const result: BulkUpdateResult = { succeeded: [], failed: [], skipped: [] }
   ids.forEach((id, i) => {
     const outcome = outcomes[i]
-    if (outcome.ok) result.succeeded.push(id)
+    if ('skipped' in outcome) result.skipped.push(id)
+    else if (outcome.ok) result.succeeded.push(id)
     else result.failed.push({ id, message: outcome.message })
   })
   return result

@@ -51,6 +51,7 @@ interface OpportunitiesClientProps {
 
 const ROW_HEIGHT = 44
 const SKELETON_ROWS = 8
+const NOT_SELECTABLE_TITLE = '検索で見つけた行はまとめて変えられません'
 // 列の幅（ヘッダーと行で同じにする）。列の並びは Portal の商談の一覧（商談名 → 取引先 → フェーズ → 完了予定日 → 金額 → 担当）に合わせ、
 // そのあとに 更新。右に Inspector（400px）が開くと本体が狭くなるので、広い画面（2xl）だけ全列を出し、
 // md〜は 商談名・取引先・フェーズ・金額・担当、スマホは 商談名・担当 に絞る
@@ -85,6 +86,7 @@ function OpportunityRowView({
   selected,
   selectMode,
   checked,
+  selectable,
   onSelect,
   onToggle,
   top,
@@ -97,15 +99,21 @@ function OpportunityRowView({
   selected: boolean
   selectMode: boolean
   checked: boolean
+  selectable: boolean
   onSelect: (id: string) => void
   onToggle: (id: string) => void
   top: number
 }) {
-  const activate = () => (selectMode ? onToggle(opportunity.id) : onSelect(opportunity.id))
+  const activate = () => (selectMode ? (selectable ? onToggle(opportunity.id) : undefined) : onSelect(opportunity.id))
   return (
     <div
       {...(selectMode
-        ? { role: 'checkbox', 'aria-checked': checked, 'aria-label': opportunity.name }
+        ? {
+            role: 'checkbox',
+            'aria-checked': checked,
+            'aria-label': opportunity.name,
+            ...(selectable ? {} : { 'aria-disabled': true, title: NOT_SELECTABLE_TITLE }),
+          }
         : { role: 'button', 'aria-pressed': selected })}
       tabIndex={0}
       data-testid={`crm-opportunity-row-${opportunity.id}`}
@@ -125,7 +133,7 @@ function OpportunityRowView({
         {selectMode && (
           <span
             aria-hidden
-            className={`flex h-4 w-4 flex-shrink-0 items-center justify-center rounded border ${checked ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-gray-300 bg-surface'}`}
+            className={`flex h-4 w-4 flex-shrink-0 items-center justify-center rounded border ${selectable ? '' : 'opacity-40'} ${checked ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-gray-300 bg-surface'}`}
           >
             {checked && <Check weight="bold" className="text-2xs" />}
           </span>
@@ -290,8 +298,10 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
   // 合計は並べ替える前の行から足す（足す順で小数の端数が変わり、並べ替えで合計がずれないように）
   const totalAmount = useMemo(() => filtered.reduce((sum, o) => sum + (o.amount ?? 0), 0), [filtered])
 
-  const visibleIds = useMemo(() => visible.map((r) => r.id), [visible])
-  const selection = useCrmSelection(visibleIds)
+  // まとめて変えられるのは、手元の一覧にある行だけ（サーバー検索で見つけた行は更新関数が書けない）
+  const localIds = useMemo(() => new Set(opportunities.map((r) => r.id)), [opportunities])
+  const selectableIds = useMemo(() => visible.filter((r) => localIds.has(r.id)).map((r) => r.id), [visible, localIds])
+  const selection = useCrmSelection(selectableIds, { enabled: canWrite })
   // まとめて変えるフェーズの候補。有効なフェーズだけを、設定の並び順で
   const stageOptions = useMemo(
     () => sortedStages(stages.filter((s) => s.is_active)).map((s) => ({ value: s.api_name, label: s.label })),
@@ -530,6 +540,7 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
                   selected={opportunity.id === selectedId}
                   selectMode={selection.selectMode}
                   checked={selection.isChecked(opportunity.id)}
+                  selectable={localIds.has(opportunity.id)}
                   onSelect={select}
                   onToggle={selection.toggle}
                   top={vItem.start}
@@ -544,14 +555,15 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
           </p>
         )}
       </div>
-      {canWrite && selection.selectMode && (
+      {selection.selectMode && (
         <CrmBulkBar
           selectedIds={selection.selectedIds}
-          visibleCount={visibleIds.length}
+          visibleCount={selectableIds.length}
           allChecked={selection.allChecked}
           onToggleAll={selection.toggleAll}
           onExit={selection.exit}
           onDeselect={selection.deselect}
+          onBusyChange={selection.setLocked}
           owners={owners}
           updateOwner={(id, ownerId) => updateOpportunity(id, { owner_id: ownerId })}
           stages={stageOptions}

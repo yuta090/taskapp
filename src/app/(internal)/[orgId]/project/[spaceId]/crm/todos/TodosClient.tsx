@@ -292,7 +292,7 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
   const exportRows = useMemo(() => items.flatMap((item) => (item.kind === 'row' ? [item.activity] : [])), [items])
 
   const visibleIds = useMemo(() => exportRows.map((r) => r.id), [exportRows])
-  const selection = useCrmSelection(visibleIds)
+  const selection = useCrmSelection(visibleIds, { enabled: canWrite })
 
   // 右の Inspector（ToDo ⇄ 関連先の行き来もここで持つ）
   useCrmInspector({
@@ -518,7 +518,7 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
           </p>
         )}
       </div>
-      {canWrite && selection.selectMode && (
+      {selection.selectMode && (
         <CrmBulkBar
           selectedIds={selection.selectedIds}
           visibleCount={visibleIds.length}
@@ -526,6 +526,7 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
           onToggleAll={selection.toggleAll}
           onExit={selection.exit}
           onDeselect={selection.deselect}
+          onBusyChange={selection.setLocked}
           owners={owners}
           updateOwner={(id, ownerId) => updateActivity(id, { owner_id: ownerId })}
         />
