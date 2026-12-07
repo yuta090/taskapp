@@ -306,6 +306,11 @@ export function useCrmActivities({
       Promise.all([
         queryClient.invalidateQueries({ queryKey, refetchType: neverLoaded.all ? 'active' : 'none' }),
         queryClient.invalidateQueries({ queryKey: openKey, refetchType: neverLoaded.open ? 'active' : 'none' }),
+        // マイタスクの「営業の ToDo」の欄（組織・本人ごとのキー）。自分の担当・未完了だけなので軽い。
+        // 先に通信中の取得を止める（書く前に始まった取得が遅れて届くと、「古い」印が消えて古い行が残るため）
+        queryClient
+          .cancelQueries({ queryKey: crmQueryKeys.myOpenTodosAll })
+          .then(() => queryClient.invalidateQueries({ queryKey: crmQueryKeys.myOpenTodosAll })),
       ]),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [queryClient, spaceId]

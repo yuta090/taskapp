@@ -50,6 +50,9 @@ import type { TaskCreateData } from '@/components/task/TaskCreateSheet'
 import { AnnouncementBell } from '@/components/announcement/AnnouncementBell'
 import { DEFAULT_STALE_TIME_MS } from '@/lib/query/constants'
 import { buildTaskHref, buildWikiPageHref } from '@/lib/navigation/appLinks'
+import { useMyCrmTodos } from '@/lib/hooks/useMyCrmTodos'
+import { buildMyCrmTodoGroups, shouldShowCrmTodos } from '@/lib/crm/myTodos'
+import { MyCrmTodosSection } from '@/components/crm/MyCrmTodosSection'
 
 const TaskCreateSheet = dynamic(
   () => import('@/components/task/TaskCreateSheet').then((m) => ({ default: m.TaskCreateSheet })),
@@ -71,6 +74,8 @@ const WikiPageOverlay = dynamic(
 const DEV_USER_ID = '0124bcca-7c66-406c-b1ae-2be8dac241c5'
 const STORAGE_KEY = 'my-tasks-collapsed-milestones'
 const FILTER_STORAGE_KEY = 'my-tasks-filters'
+/** 「営業の ToDo」の欄を畳んだかを、見出しの畳みと同じ所に覚える */
+const CRM_TODOS_GROUP_KEY = 'crm-todos'
 
 function loadCollapsedState(): Set<string> {
   if (typeof window === 'undefined') return new Set()
@@ -1036,6 +1041,19 @@ export default function MyTasksClient() {
     [filteredTasks, view.groupBy, spaces, milestones, today]
   )
 
+  // 営業の ToDo（自分が担当の未完了。チェックのある space の分だけ）。タスクとは別の欄に出す（PR16）
+  const { todos: myCrmTodos, spaceIds: crmSpaceIds, pending: crmTodosPending } = useMyCrmTodos(activeOrgId ?? null, orgLoading ? null : userId)
+  const crmTodoGroups = useMemo(
+    () =>
+      shouldShowCrmTodos(view)
+        ? buildMyCrmTodoGroups(myCrmTodos, { spaceIds: crmSpaceIds, spaceFilter: view.spaceId, now: new Date(`${today}T12:00:00+09:00`) })
+        : [],
+    [myCrmTodos, crmSpaceIds, view, today]
+  )
+
+  // 中身の読み込み中: タスクに加えて、初回だけ営業の ToDo も待つ（あとから欄が上に入って一覧がずれないように）
+  const contentLoading = loading || (crmTodosPending && shouldShowCrmTodos(view))
+
   // 期限別・ステータス別は見出しにプロジェクトが出ないので、行にプロジェクト名を添える
   const showProjectName = view.groupBy === 'due' || view.groupBy === 'status'
   const spaceNameById = useMemo(() => new Map(spaces.map((s) => [s.id, s.name])), [spaces])
@@ -1230,15 +1248,26 @@ export default function MyTasksClient() {
       {/* Content */}
       <div className="flex-1 min-h-0 overflow-y-auto">
         <div className="py-4">
-          {loading && <LoadingState />}
+          {activeOrgId && crmTodoGroups.length > 0 && !contentLoading && !error && (
+            <div className="mb-6">
+              <MyCrmTodosSection
+                orgId={activeOrgId}
+                groups={crmTodoGroups}
+                spaceNameById={spaceNameById}
+                collapsed={collapsedGroups.has(CRM_TODOS_GROUP_KEY)}
+                onToggle={() => toggleGroup(CRM_TODOS_GROUP_KEY)}
+              />
+            </div>
+          )}
+          {contentLoading && <LoadingState />}
           {error && <ErrorRetry message={error.message} onRetry={handleRetry} />}
-          {!loading && !error && tasks.length === 0 && (
+          {!contentLoading && !error && tasks.length === 0 && (
             <EmptyState
               icon={<Target />}
               message="担当者に設定されたタスクがここに表示されます。タスクの担当者欄から自分を設定してみましょう。"
             />
           )}
-          {!loading && !error && tasks.length > 0 && filteredTasks.length === 0 && (
+          {!contentLoading && !error && tasks.length > 0 && filteredTasks.length === 0 && (
             <EmptyState
               icon={<FunnelSimple />}
               message={
@@ -1257,7 +1286,7 @@ export default function MyTasksClient() {
               }
             />
           )}
-          {!loading && !error && filteredTasks.length > 0 && (
+          {!contentLoading && !error && filteredTasks.length > 0 && (
             <div className="space-y-6">
               {sections.map((section) => {
                 // 見出し（期限・マイルストーン・ステータス）と、その下のタスク。プロジェクト別のときだけ

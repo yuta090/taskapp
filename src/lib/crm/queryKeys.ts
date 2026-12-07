@@ -34,7 +34,10 @@ export const ACTIVITIES_KEY_VERSION = 'v1'
  */
 export const OPEN_ACTIVITIES_KEY_VERSION = 'v2'
 
-/** ToDo の状況の一覧の形が変わったら上げる（v2 の理由は OPPORTUNITY_STAGES_KEY_VERSION と同じ） */
+/** マイタスクに出す、自分の未完了の ToDo の形（MyCrmTodo）が変わったら上げる */
+export const MY_OPEN_TODOS_KEY_VERSION = 'v1'
+
+/** ToDo の状況の一覧の形が変わったら上げる（v2の理由は OPPORTUNITY_STAGES_KEY_VERSION と同じ） */
 export const TASK_STATUSES_KEY_VERSION = 'v2'
 
 /** リードの一覧の形が変わったら上げる */
@@ -80,6 +83,16 @@ export const crmQueryKeys = {
    * 形は { rows, truncated }（activities と違う）ので OPEN_ACTIVITIES_KEY_VERSION を使う
    */
   openActivities: (spaceId: string) => ['crm', 'activities-open', spaceId, OPEN_ACTIVITIES_KEY_VERSION] as const,
+  /**
+   * 自分が担当の未完了の ToDo（組織内のチェックのある space をまとめて。マイタスクの「営業の ToDo」の欄）。
+   * 3 つ目が 'mine' なので、space ごとの activities（3 つ目が spaceId）とは重ならない。
+   * 同じ端末で別の人が入ったときに前の人の行を出さないよう、本人の id も入れる。
+   * 読む space（ソート済み）も末尾に入れる。チェックのある space が増えたら、増えた分も読み直すため
+   */
+  myOpenTodos: (orgId: string, userId: string, spaceIds: readonly string[]) =>
+    ['crm', 'activities', 'mine', orgId, userId, MY_OPEN_TODOS_KEY_VERSION, spaceIds.join(',')] as const,
+  /** myOpenTodos すべての先頭（ToDo を作る・完了・担当替えしたあとに、マイタスクの欄をまとめて古くする） */
+  myOpenTodosAll: ['crm', 'activities', 'mine'] as const,
   /** space の ToDo の状況（全件。数は 5 前後なのでページ分けしない） */
   taskStatuses: (spaceId: string) => ['crm', 'task-statuses', spaceId, TASK_STATUSES_KEY_VERSION] as const,
   /** space のカスタム項目の定義（全種類・全件。数は種類ごとに 100 個まで） */
@@ -131,7 +144,8 @@ export function crmImportInvalidateKeys(spaceId: string, sobject: SfObjectName):
     case 'Lead':
       return [crmQueryKeys.leadsAll(spaceId)]
     case 'Task':
-      return [crmQueryKeys.activities(spaceId), crmQueryKeys.openActivities(spaceId)]
+      // マイタスクの「営業の ToDo」の欄も（取り込んだ ToDo の担当が自分なら欄に出る）
+      return [crmQueryKeys.activities(spaceId), crmQueryKeys.openActivities(spaceId), crmQueryKeys.myOpenTodosAll]
   }
 }
 
