@@ -1,10 +1,12 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef } from 'react'
-import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
+import { focusManager, keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { getFetchTracker, refetchAfter } from '@/lib/crm/fetchTracker'
+import { useFetchStamp } from '@/lib/hooks/useFetchStamp'
 
 interface CrossSpaceRow {
   id: string
@@ -54,19 +56,31 @@ export function useCrmCrossSpaces(
     },
     enabled: active,
     ...(refreshOnOpen
-      ? { refetchOnMount: 'always' as const, refetchOnWindowFocus: 'always' as const, placeholderData: keepPreviousData }
+      ? // タブに戻ったときの取り直しは、下の effect が自分で行う（きっかけより前に始まった取得を取り消すため）
+        { refetchOnMount: 'always' as const, refetchOnWindowFocus: false as const, placeholderData: keepPreviousData }
       : {}),
   })
 
-  // 取得を始めるのは、チェックの確認のあと（enabled が false から true になる）。そのとき refetchOnMount は効かず、
-  // 手元の値が新しいと取り直さないため、開いたとき（組み合わせが決まったとき）に、手元の値があれば自分で取り直す。
-  // 手元の値が無いときは、通常の取得が走るので重ねない
+  // 開いたとき（この組み合わせが対象になったとき）とタブに戻ったときに、きっかけより後に始まった取得の結果を使う。
+  // 手元の値が新しくても取り直し、別の画面（LeftNav など）がきっかけより前に始めた取得が進行中なら取り消して取り直す。
+  // きっかけより後に始まった取得（この画面の自動取得）が進行中なら、新しく送らずそれを待つ
+  const keyHash = JSON.stringify(queryKey)
+  const stamp = useFetchStamp(queryClient, refreshOnOpen && active ? keyHash : null)
   useEffect(() => {
     if (!refreshOnOpen || !active) return
-    const key = crmQueryKeys.crossSpaces(orgId ?? '', ids)
-    const state = queryClient.getQueryState(key)
-    if (state?.data !== undefined && state.fetchStatus === 'idle') void queryClient.refetchQueries({ queryKey: key, exact: true })
-  }, [refreshOnOpen, active, orgId, ids, queryClient])
+    void refetchAfter(queryClient, queryKey, stamp, (options) => refetch(options))
+    // queryKey は keyHash から決まる
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshOnOpen, active, keyHash, stamp, queryClient, refetch])
+  useEffect(() => {
+    if (!refreshOnOpen || !active) return
+    return focusManager.subscribe((focused) => {
+      if (!focused) return
+      void refetchAfter(queryClient, queryKey, getFetchTracker(queryClient).seq(), (options) => refetch(options))
+    })
+    // queryKey は keyHash から決まる
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshOnOpen, active, keyHash, queryClient, refetch])
 
   const info = useMemo(() => {
     if (!active || !data) return null

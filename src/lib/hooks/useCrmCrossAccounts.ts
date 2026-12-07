@@ -10,6 +10,8 @@ import { groupCompanies, type CrossCompany, type CrossSpaceAccounts } from '@/li
 import type { OpenActivitiesData } from '@/lib/crm/activityCache'
 import { useCrmAccessMine, type CrmMyAccessRow } from '@/lib/hooks/useCrmAccess'
 import { useCrmCrossSpaces } from '@/lib/hooks/useCrmCrossSpaces'
+import { refetchAfter } from '@/lib/crm/fetchTracker'
+import { useFetchStamp } from '@/lib/hooks/useFetchStamp'
 import { fetchAccounts, CRM_ACCOUNTS_MAX_ROWS } from '@/lib/hooks/useCrmAccounts'
 import { isListTruncated, shareTruncatedMark } from '@/lib/crm/fetchTruncated'
 import { fetchOpportunities, CRM_OPPORTUNITIES_MAX_ROWS } from '@/lib/hooks/useCrmOpportunities'
@@ -85,6 +87,8 @@ export function useCrmCrossAccounts(orgId: string | null) {
   const [verify, setVerify] = useState<{ key: string; ok: boolean } | null>(null)
   const [serverRows, setServerRows] = useState<{ orgId: string; rows: readonly CrmMyAccessRow[] } | null>(null)
   const verifyKey = `${orgId ?? ''}:${attempt}`
+  // 確認のきっかけ（開いた・復元が終わった・読み直す）の通し番号。これより後に始まった取得だけを確認として認める
+  const mineStamp = useFetchStamp(queryClient, enabledForOrg && orgId && !isRestoring ? verifyKey : null)
   useEffect(() => {
     if (!enabledForOrg || !orgId || isRestoring) return
     let alive = true
@@ -92,7 +96,8 @@ export function useCrmCrossAccounts(orgId: string | null) {
     void (async () => {
       // 別の取り直し（画面に戻った・開いた直後の取得）に取って代わられたとき（結果がまだ取得中）は、数回まで取り直す
       for (let i = 0; i < MAX_VERIFY_TRIES; i++) {
-        const res = await refetchMine()
+        // きっかけより前に始まった取得（別の画面のもの）は取り消して取り直す。後に始まったもの（復元後の LeftNav の自動取得）は待つ
+        const res = await refetchAfter(queryClient, crmQueryKeys.accessMine(orgId), mineStamp, (options) => refetchMine(options))
         if (!alive) return
         if (res.isFetching) continue
         if (res.isSuccess) setServerRows({ orgId, rows: res.data ?? EMPTY_MINE_ROWS })
@@ -104,7 +109,7 @@ export function useCrmCrossAccounts(orgId: string | null) {
     return () => {
       alive = false
     }
-  }, [enabledForOrg, orgId, attempt, refetchMine, isRestoring])
+  }, [enabledForOrg, orgId, attempt, refetchMine, isRestoring, queryClient, mineStamp])
   // サーバーからの取得が成功するたびに、取れた行を持つ（成功で返った取得だけ。manual は setQueryData の書き込み）
   useEffect(() => {
     if (!enabledForOrg || !orgId || isRestoring) return
@@ -170,7 +175,9 @@ export function useCrmCrossAccounts(orgId: string | null) {
 
   const failedCount = states.filter((s) => s.failed).length
   // 結果がまだ出ていない space（全体のエラー・空の表示は、これが 0 になってから決める）
-  const pendingCount = states.filter((s) => !s.loaded && !s.failed).length
+  // 名前の表が前の組み合わせのもの（取得中）のあいだ、表に無い space（増えたチェック）は、名前が取れるまで確認中
+  const unnamedCount = spaceInfo && spaces.isPlaceholder ? mineIds.filter((id) => !spaceInfo.has(id)).length : 0
+  const pendingCount = states.filter((s) => !s.loaded && !s.failed).length + unnamedCount
   // 取引先の取得が上限（5,000 件）に達した space がある（続きがありうる）。
   // 印は取得した配列に付いていて、combine の中で読む（印が無い配列＝復元したキャッシュは配列の長さで決める）
   const truncated = states.some((s) => s.loaded && s.truncated)

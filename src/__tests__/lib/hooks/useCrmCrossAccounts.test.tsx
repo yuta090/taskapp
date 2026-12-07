@@ -23,6 +23,8 @@ vi.mock('@/lib/crm/access', async (orig) => ({
 }))
 
 import { useCrmCrossAccounts, useCrmCompanyDetails } from '@/lib/hooks/useCrmCrossAccounts'
+import { useCrmCrossSpaces } from '@/lib/hooks/useCrmCrossSpaces'
+import { useCrmAccessMine } from '@/lib/hooks/useCrmAccess'
 
 const ORG = 'org-1'
 type Result = { data: unknown; error: unknown }
@@ -59,10 +61,13 @@ function setup(extra?: (call: RecordedCall) => Result | Promise<Result> | undefi
     }
     if (call.table === 'spaces') {
       const ids = (opArgs(call, 'in') ?? [])[1] as string[]
+      // 応答の中身は、DB を読んだ時点（止める前）の状態で決まる
+      const rows = spaceRows.filter((r) => ids.includes(r.id)).map((r) => ({ ...r }))
+      const hold = holdSpaces
       return (async () => {
-        if (holdSpaces) await holdSpaces
+        if (hold) await hold
         if (failSpaces) return { data: null, error: new Error('spaces boom') }
-        return { data: spaceRows.filter((r) => ids.includes(r.id)), error: null }
+        return { data: rows, error: null }
       })()
     }
     if (call.table === 'crm_accounts') {
@@ -604,6 +609,138 @@ describe('useCrmCrossAccounts — space の名前（アーカイブ）の再確�
     gate.resolve()
     await waitFor(() => expect(result.current.status).toBe('ready'))
     expect(spacesOf(result)).toEqual(['s3'])
+  })
+})
+
+describe('useCrmCrossAccounts — きっかけより前に始まった取得は確認にしない', () => {
+  const spacesOf = (r: { current: ReturnType<typeof useCrmCrossAccounts> }) =>
+    Array.from(new Set(r.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId)))).sort()
+  const archivedS2 = () => [spaceRow('s1', '営業A'), spaceRow('s2', '営業B', ORG, '2026-12-01T00:00:00Z')]
+
+  it('LeftNav が先に始めた取得（未アーカイブの応答）が進行中でも、横断画面を開いたら取り直す。古い応答では会社を出さない', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    const gate = deferred()
+    holdSpaces = gate.promise
+    // LeftNav: 先に space の名前の取得を始め、応答を保留する（この時点の DB は s2 が未アーカイブ）
+    renderHook(() => useCrmCrossSpaces(ORG, ['s1', 's2'], true), { wrapper: wrap(qc) })
+    await waitFor(() => expect(qc.isFetching({ queryKey: crmQueryKeys.crossSpacesAll })).toBe(1))
+
+    holdSpaces = null
+    spaceRows = archivedS2() // そのあと s2 がアーカイブされた
+    const seen: string[][] = []
+    const { result } = renderHook(
+      () => {
+        const r = useCrmCrossAccounts(ORG)
+        seen.push(Array.from(new Set(r.companies.flatMap((c) => c.entries.map((e) => e.spaceId)))))
+        return r
+      },
+      { wrapper: wrap(qc) }
+    )
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1']))
+    gate.resolve() // 古い応答（未アーカイブ）が、あとから返る
+    await new Promise((r) => setTimeout(r, 60))
+    expect(spacesOf(result)).toEqual(['s1'])
+    expect(seen.flat()).not.toContain('s2')
+  })
+
+  it('フォーカス復帰の前に始まった取得が進行中でも、フォーカス復帰で取り直す。古い応答は採用しない', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1', 's2']))
+
+    const gate = deferred()
+    holdSpaces = gate.promise
+    act(() => {
+      void qc.refetchQueries({ queryKey: crmQueryKeys.crossSpacesAll }) // フォーカス復帰の前から進行中の取得（未アーカイブ）
+    })
+    await waitFor(() => expect(qc.isFetching({ queryKey: crmQueryKeys.crossSpacesAll })).toBe(1))
+    holdSpaces = null
+    spaceRows = archivedS2()
+    await act(async () => {
+      focusManager.setFocused(false)
+      focusManager.setFocused(true)
+    })
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1']))
+    gate.resolve()
+    await new Promise((r) => setTimeout(r, 60))
+    expect(spacesOf(result)).toEqual(['s1'])
+  })
+
+  it('復元後に LeftNav が始めた権限の取得を待って確認に使う。LeftNav と同時に開いても crm_space_access は 1 回', async () => {
+    const mock = setup()
+    const qc = newClient(0)
+    qc.setQueryData(crmQueryKeys.accessMine(ORG), mine) // 古い（stale な）権限キャッシュ
+    const { result } = renderHook(
+      () => {
+        useCrmAccessMine(ORG) // LeftNav（自動取得に任せる）
+        return useCrmCrossAccounts(ORG)
+      },
+      { wrapper: wrap(qc) }
+    )
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    await new Promise((r) => setTimeout(r, 60))
+    expect(mock.calls.filter((c) => c.table === 'crm_space_access')).toHaveLength(1)
+  })
+})
+
+describe('useCrmCrossAccounts — チェックが増えたあとの確認中', () => {
+  it('既存の space の取引先が 0 件でチェックが増えたとき、新しい space の名前を待つ間は「まだありません」を出さず loading', async () => {
+    mine = [{ space_id: 's1', can_write: false }]
+    accountsBySpace = { s1: [], s2: [acc('b1', 's2', 'ソレカラ')], s3: [acc('c1', 's3', '秘密の会社')] }
+    setup()
+    const qc = newClient(Infinity)
+    const statuses: string[] = []
+    const { result } = renderHook(
+      () => {
+        const r = useCrmCrossAccounts(ORG)
+        statuses.push(`${r.status}:${r.companies.length}`)
+        return r
+      },
+      { wrapper: wrap(qc) }
+    )
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(result.current.companies).toEqual([]) // 0 社で確定（既存 space は空）
+    const settled = statuses.length
+
+    const gate = deferred()
+    holdSpaces = gate.promise
+    mine = [...mine, { space_id: 's2', can_write: false }]
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.accessMine(ORG) })
+    })
+    await new Promise((r) => setTimeout(r, 60))
+    expect(result.current.status).toBe('loading')
+
+    holdSpaces = null
+    gate.resolve()
+    await waitFor(() => expect(result.current.companies.length).toBeGreaterThan(0))
+    expect(statuses.slice(settled)).not.toContain('ready:0') // 確認中に空の確定が一度も出ない
+  })
+
+  it('会社があるときは一覧を保ったまま、新しい space の名前を待つ間は isLoadingMore', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.companies.length).toBeGreaterThan(0))
+    await waitFor(() => expect(result.current.isLoadingMore).toBe(false))
+
+    const gate = deferred()
+    holdSpaces = gate.promise
+    mine = [...mine, { space_id: 's3', can_write: false }]
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.accessMine(ORG) })
+    })
+    await new Promise((r) => setTimeout(r, 60))
+    expect(result.current.status).toBe('ready')
+    expect(result.current.companies.length).toBeGreaterThan(0)
+    expect(result.current.isLoadingMore).toBe(true)
+
+    holdSpaces = null
+    gate.resolve()
+    await waitFor(() => expect(result.current.isLoadingMore).toBe(false))
+    expect(JSON.stringify(result.current.companies)).toContain('秘密の会社')
   })
 })
 
