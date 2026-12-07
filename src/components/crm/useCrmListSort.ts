@@ -19,13 +19,16 @@ export function useCrmListSort<K extends string>(keys: readonly K[]) {
     setSort(parseSort(param, keys))
   }
 
-  const onSort = useCallback((key: K, defaultDir: SortDir) => {
-    setSort((current) => {
-      const next = nextSort(current, key, defaultDir)
+  // 次の並べ方の計算と URL の書き換えは押したときの処理で行う。
+  // setSort の更新関数の中で書き換えると、描画中にルーターを更新し、StrictMode では 2 回走る
+  const onSort = useCallback(
+    (key: K, defaultDir: SortDir) => {
+      const next = nextSort(sort, key, defaultDir)
+      setSort(next)
       replaceQuerySynced('sort', formatSort(next))
-      return next
-    })
-  }, [])
+    },
+    [sort],
+  )
 
   return { sort, onSort }
 }

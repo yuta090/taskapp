@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { StrictMode } from 'react'
 import { renderHook, act } from '@testing-library/react'
 import { useCrmListSort } from '@/components/crm/useCrmListSort'
 
@@ -56,5 +57,15 @@ describe('useCrmListSort', () => {
     searchParamsRef.current = new URLSearchParams('sort=-amount')
     rerender()
     expect(result.current.sort).toEqual({ key: 'amount', dir: 'desc' })
+  })
+
+  it('押したときの URL の書き換えは 1 回だけ（StrictMode で状態の更新関数が 2 回呼ばれても二重にしない）', () => {
+    const spy = vi.spyOn(window.history, 'replaceState')
+    const { result } = renderHook(() => useCrmListSort(KEYS), { wrapper: StrictMode })
+    spy.mockClear()
+    act(() => result.current.onSort('name', 'asc'))
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(result.current.sort).toEqual({ key: 'name', dir: 'asc' })
+    spy.mockRestore()
   })
 })

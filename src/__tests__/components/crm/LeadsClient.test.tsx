@@ -363,7 +363,9 @@ describe('LeadsClient — 見出しで並べ替え', () => {
     searchParamsRef.current = new URLSearchParams('sort=-created')
     setup()
     expect(domRowIds()).toEqual(['l3', 'l1', 'l2'])
-    expect(screen.getByTestId('crm-sort-created').closest('[role="columnheader"]')).toHaveAttribute('aria-sort', 'descending')
+    expect(screen.getByTestId('crm-sort-created').getAttribute('aria-label')).toContain('降順で並べています')
+    // 表の親が無い role="row" は読み上げを誤らせるので付けない
+    expect(document.querySelector('[role="row"], [role="columnheader"]')).toBeNull()
   })
 
   it('知らない列名の ?sort= は無視して、読み込んだ順', () => {

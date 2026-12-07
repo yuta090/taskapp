@@ -402,7 +402,6 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
 
       {/* 一覧のヘッダー */}
       <div
-        role="row"
         data-testid="crm-todos-header"
         className={`${GRID} h-8 pl-12 border-b border-gray-200 bg-gray-50 text-2xs font-medium text-gray-500`}
       >

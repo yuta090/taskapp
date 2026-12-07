@@ -62,11 +62,15 @@ export function sortRows<T>(rows: readonly T[], sort: CrmSort | null, valueOf: (
 }
 
 /**
- * 日時（created_at・updated_at）を並べ替え用の数にする。文字のまま比べると、
- * 小数秒の桁数やタイムゾーンの書き方の違いで前後が逆になる。読めない値は空（末尾）にする
+ * 日時（created_at・updated_at）を並べ替え用の数（マイクロ秒）にする。文字のまま比べると、
+ * 小数秒の桁数やタイムゾーンの書き方の違いで前後が逆になる。Date.parse はミリ秒までしか持たないので、
+ * DB が持つ 6 桁のうち下 3 桁を小数秒の文字から足す。読めない値は空（末尾）にする
  */
 export function timeSortKey(iso: string | null | undefined): number | null {
   if (!iso) return null
   const t = Date.parse(iso)
-  return Number.isNaN(t) ? null : t
+  if (Number.isNaN(t)) return null
+  const frac = /[T ]\d{2}:\d{2}:\d{2}\.(\d+)/.exec(iso)?.[1] ?? ''
+  const micro = Number(frac.slice(3, 6).padEnd(3, '0'))
+  return t * 1000 + micro
 }

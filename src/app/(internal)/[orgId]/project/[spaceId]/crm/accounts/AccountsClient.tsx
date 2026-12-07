@@ -300,7 +300,7 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
       )}
 
       {/* 一覧のヘッダー */}
-      <div role="row" className={`${GRID} h-8 border-b border-gray-200 bg-gray-50 text-[11px] font-medium text-gray-500`}>
+      <div className={`${GRID} h-8 border-b border-gray-200 bg-gray-50 text-[11px] font-medium text-gray-500`}>
         <SortHeaderCell label="取引先名" sortKey="name" defaultDir="asc" sort={sort} onSort={onSort} />
         <SortHeaderCell label="番号" sortKey="number" defaultDir="asc" sort={sort} onSort={onSort} className="hidden md:block" />
         <SortHeaderCell label="電話" sortKey="phone" defaultDir="asc" sort={sort} onSort={onSort} className="hidden md:block" />

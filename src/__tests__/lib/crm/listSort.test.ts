@@ -90,6 +90,15 @@ describe('timeSortKey', () => {
     expect(timeSortKey('2026-12-07T01:30:00Z')!).toBeGreaterThan(timeSortKey('2026-12-07T10:00:00+09:00')!)
   })
 
+  it('同じミリ秒の中でも、マイクロ秒の違いで並ぶ（DB は 6 桁まで持つ）', () => {
+    const a = '2026-12-07T01:00:00.123100+00:00'
+    const b = '2026-12-07T01:00:00.123900+00:00'
+    expect(timeSortKey(b)!).toBeGreaterThan(timeSortKey(a)!)
+    const rows = [{ t: b }, { t: a }]
+    expect(sortRows(rows, { key: 'updated', dir: 'asc' }, (r) => timeSortKey(r.t)).map((r) => r.t)).toEqual([a, b])
+    expect(timeSortKey('2026-12-07T10:00:00.5+09:00')).toBe(timeSortKey('2026-12-07T01:00:00.500000Z'))
+  })
+
   it('null・空・読めない文字は null（並べ替えでは末尾）', () => {
     expect(timeSortKey(null)).toBeNull()
     expect(timeSortKey(undefined)).toBeNull()

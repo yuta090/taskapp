@@ -375,7 +375,6 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
 
       {/* 一覧のヘッダー */}
       <div
-        role="row"
         data-testid="crm-leads-header"
         className={`${GRID} h-8 border-b border-gray-200 bg-gray-50 text-2xs font-medium text-gray-500`}
       >

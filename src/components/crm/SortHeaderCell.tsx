@@ -5,7 +5,8 @@ import type { CrmSort, SortDir } from '@/lib/crm/listSort'
 
 /**
  * 一覧の見出しの 1 列。押すとその列で並べ替える（同じ列をもう一度押すと向きが逆になる）。
- * 並べている列には矢印を出し、aria-sort で読み上げにも伝える
+ * 並べている列には矢印を出し、向きはボタンの名前で読み上げに伝える。
+ * 一覧は div の格子で表の親（role="table"）が無いので、role="columnheader"・aria-sort は付けない
  */
 export function SortHeaderCell<K extends string>({
   label,
@@ -25,11 +26,10 @@ export function SortHeaderCell<K extends string>({
   alignRight?: boolean
 }) {
   const active = sort?.key === sortKey
-  const ariaSort = active ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'
   const buttonLabel = active ? `${label}（${sort.dir === 'asc' ? '昇順' : '降順'}で並べています）` : `${label}で並べ替え`
   const Icon = active && sort.dir === 'asc' ? CaretUp : CaretDown
   return (
-    <span role="columnheader" aria-sort={ariaSort} className={`min-w-0 ${className}`}>
+    <span className={`min-w-0 ${className}`}>
       <button
         type="button"
         aria-label={buttonLabel}

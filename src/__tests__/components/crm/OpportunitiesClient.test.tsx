@@ -499,7 +499,7 @@ describe('OpportunitiesClient — 見出しで並べ替え', () => {
     expect(screen.getByRole('button', { name: '金額（降順で並べています）' })).toBeInTheDocument()
     fireEvent.click(screen.getByTestId('crm-sort-amount'))
     expect(screen.getByRole('button', { name: '金額（昇順で並べています）' })).toBeInTheDocument()
-    expect(screen.getByTestId('crm-opportunities-header')).toHaveAttribute('role', 'row')
+    expect(screen.getByTestId('crm-opportunities-header')).not.toHaveAttribute('role')
   })
 
   it('並べ替えても件数と合計は変わらない', () => {
@@ -512,7 +512,9 @@ describe('OpportunitiesClient — 見出しで並べ替え', () => {
     searchParamsRef.current = new URLSearchParams('sort=amount')
     setup()
     expect(domRowIds()).toEqual(['p2', 'p1'])
-    expect(screen.getByTestId('crm-sort-amount').closest('[role="columnheader"]')).toHaveAttribute('aria-sort', 'ascending')
+    expect(screen.getByTestId('crm-sort-amount').getAttribute('aria-label')).toContain('昇順で並べています')
+    // 表の親が無い role="row" は読み上げを誤らせるので付けない
+    expect(document.querySelector('[role="row"], [role="columnheader"]')).toBeNull()
   })
 
   it('知らない列名の ?sort= は無視して、読み込んだ順', () => {
