@@ -13,6 +13,7 @@ const hook = vi.hoisted(() => ({
 }))
 
 vi.mock('@/lib/hooks/useCrmSavedViews', () => ({
+  SavedViewNotDeletedError: class SavedViewNotDeletedError extends Error {},
   useCrmSavedViews: (args: unknown) => {
     hook.args = args
     return {
@@ -28,6 +29,7 @@ vi.mock('@/lib/hooks/useCrmSavedViews', () => ({
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 
 import { CrmSavedViewsMenu } from '@/components/crm/CrmSavedViewsMenu'
+import { SavedViewNotDeletedError } from '@/lib/hooks/useCrmSavedViews'
 import { toast } from 'sonner'
 
 const view = (id: string, name: string, filters: Record<string, string>): CrmSavedView =>
@@ -152,6 +154,17 @@ describe('CrmSavedViewsMenu', () => {
     })
     expect(hook.deleteView).toHaveBeenCalledWith('a')
     expect(toast.error).toHaveBeenCalled()
+  })
+
+  it('消した件数が 0 件なら、もう無いか権限が無いと知らせる', async () => {
+    hook.views = [view('a', '要対応', { attention: 'only' })]
+    hook.deleteView.mockRejectedValue(new SavedViewNotDeletedError())
+    renderMenu()
+    open()
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '「要対応」を消す' }))
+    })
+    expect(toast.error).toHaveBeenCalledWith('見方はもう無いか、消す権限がありません')
   })
 
   it('上書きボタンで今の条件にする', async () => {

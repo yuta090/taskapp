@@ -12,7 +12,7 @@ vi.mock('@/lib/supabase/client', () => ({
   createClient: () => mocks.client,
 }))
 
-import { useCrmSavedViews } from '@/lib/hooks/useCrmSavedViews'
+import { useCrmSavedViews, SavedViewNotDeletedError } from '@/lib/hooks/useCrmSavedViews'
 
 const SPACE = 'space-1'
 const ORG = 'org-1'
@@ -365,12 +365,56 @@ describe('useCrmSavedViews.deleteView', () => {
     expect(cached().map((v) => v.id)).toEqual(['b'])
   })
 
-  it('消した件数を数えさせ、0 件（権限が外れたなど）なら消せなかったとして戻し、例外を投げる', async () => {
-    const { mock, result, cached } = setup([view('a', 'Account', 'あ')], () => ({ data: null, error: null, count: 0 }))
+  it('消した件数を数えさせ、0 件（もう無い・権限が外れた）なら一覧から外したまま例外を投げる', async () => {
+    const { mock, result, cached } = setup([view('a', 'Account', 'あ'), view('b', 'Account', 'い')], () => ({
+      data: null,
+      error: null,
+      count: 0,
+    }))
     await act(async () => {
-      await expect(result.current.deleteView('a')).rejects.toBeTruthy()
+      await expect(result.current.deleteView('a')).rejects.toBeInstanceOf(SavedViewNotDeletedError)
     })
     expect(opArgs(mock.calls[0], 'delete')).toEqual([{ count: 'exact' }])
+    expect(cached().map((v) => v.id)).toEqual(['b'])
+  })
+
+  it('別の行の書き込みが終わって読み直しても、消している途中の行は出さない', async () => {
+    const reads: Array<(r: MockResult) => void> = []
+    const writes: Array<(r: MockResult) => void> = []
+    const { result, cached } = setup(null, (call) => {
+      if (call.ops.some((o) => o.op === 'update' || o.op === 'delete')) return new Promise<MockResult>((r) => writes.push(r))
+      return new Promise<MockResult>((r) => reads.push(r))
+    })
+    await waitFor(() => expect(reads).toHaveLength(1))
+    await act(async () => {
+      reads[0]({ data: [view('a', 'Account', 'あ', { owner: 'me' }), view('b', 'Account', 'い')], error: null })
+    })
+    await waitFor(() => expect(result.current.views).toHaveLength(2))
+    let upd!: Promise<void>
+    let del!: Promise<void>
+    act(() => {
+      upd = result.current.updateViewFilters('a', { owner: 'u1' })
+    })
+    await waitFor(() => expect(writes).toHaveLength(1))
+    act(() => {
+      del = result.current.deleteView('b')
+    })
+    await waitFor(() => expect(writes).toHaveLength(2))
+    // A の上書きが先に終わり、読み直す（B を消す前の一覧が返る）
+    await act(async () => {
+      writes[0]({ data: view('a', 'Account', 'あ', { owner: 'u1' }), error: null })
+      await upd
+    })
+    await waitFor(() => expect(reads).toHaveLength(2))
+    await act(async () => {
+      reads[1]({ data: [view('a', 'Account', 'あ', { owner: 'u1' }), view('b', 'Account', 'い')], error: null })
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(cached().map((v) => v.id)).toEqual(['a'])
+    await act(async () => {
+      writes[1]({ data: null, error: null, count: 1 })
+      await del
+    })
     expect(cached().map((v) => v.id)).toEqual(['a'])
   })
 

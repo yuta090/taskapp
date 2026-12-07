@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookmarkSimple, CaretDown, Check, ArrowsClockwise, X } from '@phosphor-icons/react'
 import { toast } from 'sonner'
-import { useCrmSavedViews } from '@/lib/hooks/useCrmSavedViews'
+import { useCrmSavedViews, SavedViewNotDeletedError } from '@/lib/hooks/useCrmSavedViews'
 import { replaceQuery } from '@/components/crm/replaceQuery'
 import { notifyUrlSearchChanged } from '@/components/crm/urlSearchStore'
 import {
@@ -115,8 +115,8 @@ export function CrmSavedViewsMenu({ spaceId, orgId, meId, sobject, current, onAp
     async (id: string) => {
       try {
         await deleteView(id)
-      } catch {
-        toast.error('見方を消せませんでした')
+      } catch (e) {
+        toast.error(e instanceof SavedViewNotDeletedError ? '見方はもう無いか、消す権限がありません' : '見方を消せませんでした')
       }
     },
     [deleteView]
