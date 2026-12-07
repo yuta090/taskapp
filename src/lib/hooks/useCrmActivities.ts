@@ -102,7 +102,7 @@ function compareOpen(a: CrmActivity, b: CrmActivity): number {
 /** 手元の行が未完了の一覧に入る条件（読む条件と同じ: Task で、閉じていない） */
 const isOpenTask = (row: CrmActivity): boolean => row.sobject === 'Task' && !row.is_closed
 
-async function fetchOpenActivities(supabase: SupabaseClient, spaceId: string): Promise<OpenActivitiesData> {
+export async function fetchOpenActivities(supabase: SupabaseClient, spaceId: string): Promise<OpenActivitiesData> {
   const fetchPage = (from: number, to: number) =>
     from >= CRM_OPEN_ACTIVITIES_MAX_ROWS
       ? Promise.resolve({ data: [] as CrmActivity[], error: null })

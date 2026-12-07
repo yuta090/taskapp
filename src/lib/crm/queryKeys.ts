@@ -49,6 +49,9 @@ export const LEAD_STATUSES_KEY_VERSION = 'v2'
 /** カスタム項目の定義の一覧の形が変わったら上げる */
 export const CUSTOM_FIELD_DEFS_KEY_VERSION = 'v1'
 
+/** 横断の顧客一覧が読む space の名前・アーカイブ状態の形が変わったら上げる */
+export const CROSS_SPACES_KEY_VERSION = 'v1'
+
 /** 保存する見方の一覧の形が変わったら上げる */
 export const SAVED_VIEWS_KEY_VERSION = 'v1'
 
@@ -65,8 +68,16 @@ export const crmQueryKeys = {
   accessMine: (orgId: string) => ['crm', 'access', 'mine', orgId] as const,
   /** space のチェックの一覧（付けられる人が設定の節で見る・担当の候補にも使う） */
   accessSpace: (spaceId: string) => ['crm', 'access', spaceId] as const,
+  /**
+   * 横断の顧客一覧・LeftNav の「顧客（横断）」が読む、チェックのある space の名前・組織・アーカイブ状態（1 本の select）。
+   * 所属していない社内メンバーも、組織の space の行は読める（spaces の RLS）。spaceIds は重複なし・ソート済み
+   */
+  crossSpaces: (orgId: string, spaceIds: readonly string[]) =>
+    ['crm', 'cross-spaces', orgId, CROSS_SPACES_KEY_VERSION, spaceIds.join(',')] as const,
   /** space の取引先（全件） */
   accounts: (spaceId: string) => ['crm', 'accounts', spaceId, ACCOUNTS_KEY_VERSION] as const,
+  /** 横断の space の名前のキーの先頭（アーカイブ・復元のあと、すべて古くする） */
+  crossSpacesAll: ['crm', 'cross-spaces'] as const,
   /** space の責任者（全件）。取引先の Inspector の「責任者」の節もここから絞る（取引先ごとに取り直さない） */
   contacts: (spaceId: string) => ['crm', 'contacts', spaceId, CONTACTS_KEY_VERSION] as const,
   /** space の商談（全件）。取引先の Inspector の「商談」の節もここから絞る（取引先ごとに取り直さない） */

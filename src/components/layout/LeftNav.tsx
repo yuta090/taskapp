@@ -40,6 +40,7 @@ import {
   Robot,
   Plug,
   Handshake,
+  Buildings,
 } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useUnreadNotificationCount } from '@/lib/hooks/useUnreadNotificationCount'
@@ -56,6 +57,7 @@ import { resetInternalOnboarding } from '@/components/onboarding/InternalOnboard
 import { resetSetupChecklist } from '@/components/onboarding/SetupChecklist'
 import { useHydrated } from '@/lib/hooks/useHydrated'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
+import { useCrmCrossSpaces } from '@/lib/hooks/useCrmCrossSpaces'
 import { isCrmEnabledForOrg } from '@/lib/crm/access'
 
 const STORAGE_KEY = 'taskapp:sidebar:internal:collapsed'
@@ -205,6 +207,44 @@ function CrmSubNavItem({
       icon={<Handshake />}
       label="営業"
       active={isActive(`${basePath}/crm`, pathname.includes(`/project/${spaceId}/crm`))}
+      collapsed={collapsed}
+      onNavigate={onNavigate}
+    />
+  )
+}
+
+/**
+ * 「顧客（横断）」の入口（事務所の節）。許可リストの組織で、チェックのある space（この組織・アーカイブしていない）が
+ * 2 つ以上ある人にだけ出す。画面（顧客（横断））の対象と同じ数え方。
+ * 1 つだけなら、その space の「営業」で足りるため出さない。読み込み中は出さない。
+ */
+function CrmCrossNavItem({
+  orgId,
+  pathname,
+  collapsed,
+  isActive,
+  onNavigate,
+}: {
+  orgId: string
+  pathname: string
+  collapsed: boolean
+  isActive: (href: string, defaultActive: boolean) => boolean
+  onNavigate?: (href: string) => void
+}) {
+  const { rows, isPending } = useCrmAccessMine(orgId)
+  const spaceIds = useMemo(() => rows.map((r) => r.space_id), [rows])
+  // 2 つ未満なら数えるまでもない（space の名前も取りに行かない）
+  const { info } = useCrmCrossSpaces(orgId, spaceIds, !isPending && rows.length >= 2)
+  if (isPending || !info) return null
+  if (spaceIds.filter((id) => info.get(id)?.ok).length < 2) return null
+  const href = `/${orgId}/crm/accounts`
+  return (
+    <NavItem
+      href={href}
+      icon={<Buildings />}
+      label="顧客（横断）"
+      tooltip="チェックのあるプロジェクトの顧客を、会社ごとにまとめて見る"
+      active={isActive(href, pathname === href)}
       collapsed={collapsed}
       onNavigate={onNavigate}
     />
@@ -1254,6 +1294,15 @@ export const LeftNav = memo(function LeftNav() {
                 collapsed={collapsed}
                 onNavigate={setPendingHref}
               />
+              {isCrmEnabledForOrg(orgId) && (
+                <CrmCrossNavItem
+                  orgId={orgId}
+                  pathname={pathname}
+                  collapsed={collapsed}
+                  isActive={isActive}
+                  onNavigate={setPendingHref}
+                />
+              )}
             </div>
           </div>
         )}

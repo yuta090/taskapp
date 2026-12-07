@@ -49,6 +49,12 @@ interface MineOptions {
    * すぐ出すため）。営業の画面・LeftNav は既定の取り直し方のまま
    */
   refreshOnOpen?: boolean
+  /**
+   * 開いたときとタブに戻ったときの取り直しを、呼び出し側が自分で行う（マウント時・フォーカス復帰の自動取得をしない）。
+   * 手元の値があるときに、自動取得と呼び出し側の取り直しの 2 回が飛ぶのを避ける。進行中の古い取得に相乗りしないよう、
+   * 呼び出し側が「きっかけより後に始まった取得」だけを使う（fetchTracker の refetchAfter）
+   */
+  fetchOnMountByCaller?: boolean
 }
 
 /**
@@ -56,12 +62,15 @@ interface MineOptions {
  * LeftNav の「営業」の入口と、営業の画面の「権限がありません」の出し分けに使う。
  * 取引先の読み込みはこれを待たない（権限が無ければ RLS が 0 件を返す）。
  */
-export function useCrmAccessMine(orgId: string | null, { enabled = true, refreshOnOpen = false }: MineOptions = {}) {
+export function useCrmAccessMine(
+  orgId: string | null,
+  { enabled = true, refreshOnOpen = false, fetchOnMountByCaller = false }: MineOptions = {}
+) {
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null)
   if (supabaseRef.current == null) supabaseRef.current = createClient()
   const supabase = supabaseRef.current as unknown as SupabaseClient
 
-  const { data, isPending, isLoadingError, fetchStatus } = useQuery<CrmMyAccessRow[]>({
+  const { data, isPending, isLoadingError, fetchStatus, refetch } = useQuery<CrmMyAccessRow[]>({
     queryKey: crmQueryKeys.accessMine(orgId ?? ''),
     queryFn: async () => {
       const { user } = await getCachedUser(supabase)
@@ -75,7 +84,14 @@ export function useCrmAccessMine(orgId: string | null, { enabled = true, refresh
       return (rows ?? []) as CrmMyAccessRow[]
     },
     enabled: !!orgId && enabled,
-    ...(refreshOnOpen ? { refetchOnMount: 'always' as const, refetchOnWindowFocus: 'always' as const } : {}),
+    ...(refreshOnOpen
+      ? {
+          refetchOnMount: fetchOnMountByCaller ? (false as const) : ('always' as const),
+          refetchOnWindowFocus: fetchOnMountByCaller ? (false as const) : ('always' as const),
+          // 呼び出し側が epoch で取り直す（再接続でも epoch を進める）ので、自動の再取得は二重になるため止める
+          ...(fetchOnMountByCaller ? { refetchOnReconnect: false as const } : {}),
+        }
+      : {}),
   })
 
   return {
@@ -84,7 +100,11 @@ export function useCrmAccessMine(orgId: string | null, { enabled = true, refresh
     isPending: !!orgId && enabled && isPending && !data,
     /** オフラインなどで取得が止まっている（再開を待っている）間だけ true */
     isPaused: fetchStatus === 'paused',
+    /** 取得の最中（通信している間）だけ true */
+    isFetching: fetchStatus === 'fetching',
     isLoadingError,
+    /** 取り直す（成功・失敗の結果を返す）。開いたあとに 1 回取れたかの確認に使う */
+    refetch,
   }
 }
 
