@@ -17,7 +17,7 @@ import type {
   CrmOpportunityUpdate,
 } from '@/types/database'
 import { CRM_ROW_MISSING_MESSAGE, CrmUpdateSkipped, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
-import { claimWrite, failWrite, succeedWrite } from '@/lib/crm/pendingWrites'
+import { claimWrite, failWrite, pickFields, succeedWrite } from '@/lib/crm/pendingWrites'
 import { resetRowUpdateQueuesForTest, sendRowUpdate } from '@/lib/crm/rowUpdateQueue'
 
 /**
@@ -352,7 +352,9 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
         revert()
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
       }
-      if (writeToken !== null) succeedWrite('crm_opportunities', id, writeToken)
+      // この保存で書いた項目は、返ってきた値（DB に入った値）を取り込む。通信中の読み直しで古い値に
+      // 上書きされていても直す（あとの返事待ちの保存が触っている項目は、その楽観更新を残す）
+      const confirmed = writeToken !== null ? pickFields(updated as CrmOpportunity, succeedWrite('crm_opportunities', id, writeToken)) : {}
 
       // 更新時刻などに加え、フェーズから DB が決めた値（確度・予想区分・完了・受注）も取り込む。
       // 確度・予想区分はフェーズを直したときだけ（ほかの更新の返事で、別の更新の確度を戻さない）
@@ -363,7 +365,7 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
       patchList((rows) =>
         rows.map((r) => {
           if (r.id !== id) return r
-          const merged = { ...r, ...serverOwned } as CrmOpportunity
+          const merged = { ...r, ...confirmed, ...serverOwned } as CrmOpportunity
           return applied ? mergeStageDerived(merged, server, applied, derivedOpts) : merged
         })
       )

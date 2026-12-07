@@ -43,4 +43,15 @@ describe('pendingWrites', () => {
     succeedWrite('t', id, owner)
     expect(failWrite('t', id, name)).toEqual({ name: '元の名前' })
   })
+
+  it('成功したら、この保存で書いた項目のうち、あとの返事待ちの保存が触っていない項目を返す（返事の値を取り込んでよい項目）', () => {
+    const id = fresh()
+    const first = claimWrite('t', id, { owner_id: 'A', stage_name: 'x' })
+    claimWrite('t', id, { stage_name: 'y' })
+    expect(succeedWrite('t', id, first).sort()).toEqual(['owner_id'])
+  })
+
+  it('覚えていない保存が成功しても、何も返さない', () => {
+    expect(succeedWrite('t', fresh(), 999999)).toEqual([])
+  })
 })

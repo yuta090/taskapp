@@ -747,3 +747,36 @@ describe('useCrmOpportunities — まとめて変更から呼ぶとき（shouldS
     await waitFor(() => expect(result.current.opportunities[0].owner_id).toBe('C'))
   })
 })
+
+describe('useCrmOpportunities — 通信中に一覧を読み直したとき', () => {
+  it('読み直した古いフェーズで楽観更新が上書きされても、成功したら返事の値（フェーズと DB が決めた値）に直す', async () => {
+    const first = deferred()
+    setup((call) => {
+      if (hasOp(call, 'update')) return first.promise
+      return { data: [opp({ id: 'p' })], error: null }
+    })
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+
+    let p: Promise<void> | undefined
+    act(() => {
+      p = result.current.updateOpportunity('p', { stage_name: '受注' })
+    })
+    await waitFor(() => expect(result.current.opportunities[0].stage_name).toBe('受注'))
+    // 画面に戻ったときの読み直しが、DB に入る前の古いフェーズを持ってくる
+    act(() => {
+      qc.setQueryData(crmQueryKeys.opportunities(SPACE), [opp({ id: 'p' })])
+    })
+    await waitFor(() => expect(result.current.opportunities[0].stage_name).toBe('見積提出'))
+    first.resolve({
+      data: opp({ id: 'p', stage_name: '受注', is_closed: true, is_won: true, probability: 100, forecast_category: 'Closed' }),
+      error: null,
+    })
+    await act(async () => {
+      await p
+    })
+    await waitFor(() => expect(result.current.opportunities[0].stage_name).toBe('受注'))
+    expect(result.current.opportunities[0]).toMatchObject({ is_closed: true, is_won: true, probability: 100, forecast_category: 'Closed' })
+  })
+})

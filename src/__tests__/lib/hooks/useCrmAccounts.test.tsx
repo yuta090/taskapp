@@ -277,7 +277,8 @@ describe('useCrmAccounts — 直す・アーカイブ・消す（楽観的）', 
 
   it('アーカイブは archived_at を入れる。戻すと null', async () => {
     const mock = setup((call) => {
-      if (hasOp(call, 'update')) return { data: account({ id: 'a' }), error: null }
+      // DB は書いた値を返す
+      if (hasOp(call, 'update')) return { data: account({ id: 'a', ...(opArgs(call, 'update')![0] as Partial<CrmAccount>) }), error: null }
       return { data: [account({ id: 'a' })], error: null }
     })
     const qc = newClient()
@@ -603,5 +604,34 @@ describe('useCrmAccounts — 同じ行への保存の順番', () => {
     })
     expect(updates).toBe(2)
     await waitFor(() => expect(result.current.accounts.find((r) => r.id === 'a')?.owner_id).toBe('C'))
+  })
+})
+
+describe('useCrmAccounts — 通信中に一覧を読み直したとき', () => {
+  it('読み直した古い値で楽観更新が上書きされても、成功したら返事の値（DB に入った値）に直す', async () => {
+    const first = deferred()
+    setup((call) => {
+      if (hasOp(call, 'update')) return first.promise
+      return { data: [account({ id: 'a', owner_id: 'A' })], error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(1))
+
+    let p: Promise<void> | undefined
+    act(() => {
+      p = result.current.updateAccount('a', { owner_id: 'B' })
+    })
+    await waitFor(() => expect(result.current.accounts[0].owner_id).toBe('B'))
+    // 画面に戻ったときの読み直しが、DB に入る前の古い担当を持ってくる
+    act(() => {
+      qc.setQueryData(crmQueryKeys.accounts(SPACE), [account({ id: 'a', owner_id: 'A' })])
+    })
+    await waitFor(() => expect(result.current.accounts[0].owner_id).toBe('A'))
+    first.resolve({ data: account({ id: 'a', owner_id: 'B' }), error: null })
+    await act(async () => {
+      await p
+    })
+    await waitFor(() => expect(result.current.accounts[0].owner_id).toBe('B'))
   })
 })
