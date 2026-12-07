@@ -95,14 +95,21 @@ export function getFetchTracker(queryClient: QueryClient): FetchTracker {
 /**
  * epoch より後に始まった取得を起こす。
  * 進行中の取得が epoch より前に始まったものなら取り消してから取り直す。後に始まったものなら、新しく送らずそれに相乗りする。
+ * 止まっていて、epoch より後に始まった取得の結果（成功・失敗）がすでにあるなら、何も送らない（undefined を返す）。
  */
 export async function refetchAfter<T = unknown>(
   queryClient: QueryClient,
   queryKey: QueryKey,
   epoch: number,
   refetch: (options: RefetchOptions) => Promise<QueryObserverResult<T>>
-): Promise<QueryObserverResult<T>> {
+): Promise<QueryObserverResult<T> | undefined> {
   const query = queryClient.getQueryCache().find({ queryKey, exact: true })
+  // 止まっていて、epoch より後に始まった取得がもう終わっている（成功・失敗どちらでも）なら、その結果を判定に使い、再送しない
+  // （再接続の直後に LeftNav などが始めた取得が、横断画面の effect より先に終わることがある）
+  if (query && query.state.fetchStatus === 'idle') {
+    const done = getFetchTracker(queryClient).settled(query.queryHash)
+    if (done && done.start > epoch) return undefined
+  }
   if (query && query.state.fetchStatus !== 'idle') {
     // オフラインで止まっている取得は、まだ queryFn が動いていない（再開後に最新の状態を読む）ので、取り消さずに相乗りする
     if (query.state.fetchStatus === 'paused') return refetch({ cancelRefetch: false })

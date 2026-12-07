@@ -1032,6 +1032,67 @@ describe('useCrmCrossAccounts — 再接続の二重取得をなくす（codex 1
   })
 })
 
+describe('useCrmCrossAccounts — 再接続後に先に終わった取得を使い、再送しない（codex 19 回目）', () => {
+  // 再接続後の応答が、横断画面の effect（act の終わりで走る）より先に終わる状況を作る
+  const reconnectWithResponseFirst = async () => {
+    await act(async () => {
+      onlineManager.setOnline(false)
+    })
+    await act(async () => {
+      onlineManager.setOnline(true)
+      await new Promise((r) => setTimeout(r, 50))
+    })
+  }
+  const count = (mock: ReturnType<typeof setup>, table: string) => mock.calls.filter((c) => c.table === table).length
+
+  it('オフラインで初めて開き、再接続後の応答が先に終わっても、権限の取得は 1 回だけ', async () => {
+    const mock = setup()
+    const qc = newClient(2 * 60 * 1000)
+    onlineManager.setOnline(false)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.mineStatus).toBe('paused'))
+    await act(async () => {
+      onlineManager.setOnline(true)
+      await new Promise((r) => setTimeout(r, 50))
+    })
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(result.current.mineStatus).toBe('confirmed')
+    expect(count(mock, 'crm_space_access')).toBe(1)
+  })
+
+  it('LeftNav 相当の権限取得（useCrmAccessMine）が同居していて、再接続後の応答が先に終わっても、権限の取得は再接続 1 回につき 1 回', async () => {
+    const mock = setup()
+    const qc = newClient(0)
+    const { result } = renderHook(
+      () => ({ cross: useCrmCrossAccounts(ORG), nav: useCrmAccessMine(ORG) }),
+      { wrapper: wrap(qc) }
+    )
+    await waitFor(() => expect(result.current.cross.status).toBe('ready'))
+    await waitFor(() => expect(result.current.cross.mineStatus).toBe('confirmed'))
+    const before = count(mock, 'crm_space_access')
+
+    await reconnectWithResponseFirst()
+    await waitFor(() => expect(result.current.cross.mineStatus).toBe('confirmed'))
+    expect(count(mock, 'crm_space_access')).toBe(before + 1)
+  })
+
+  it('LeftNav 相当のプロジェクト情報取得（useCrmCrossSpaces）が同居していて、再接続後の応答が先に終わっても、取得は再接続 1 回につき 1 回', async () => {
+    const mock = setup()
+    const qc = newClient(0)
+    const { result } = renderHook(
+      () => ({ cross: useCrmCrossAccounts(ORG), nav: useCrmCrossSpaces(ORG, ['s1', 's2'], true) }),
+      { wrapper: wrap(qc) }
+    )
+    await waitFor(() => expect(result.current.cross.status).toBe('ready'))
+    await waitFor(() => expect(result.current.cross.mineStatus).toBe('confirmed'))
+    const spacesBefore = count(mock, 'spaces')
+
+    await reconnectWithResponseFirst()
+    await waitFor(() => expect(result.current.cross.status).toBe('ready'))
+    expect(count(mock, 'spaces')).toBe(spacesBefore + 1)
+  })
+})
+
 describe('useCrmCrossAccounts — space の名前（アーカイブ）の再確認', () => {
   const spacesOf = (r: { current: ReturnType<typeof useCrmCrossAccounts> }) =>
     Array.from(new Set(r.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId)))).sort()
