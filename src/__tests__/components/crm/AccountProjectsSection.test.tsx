@@ -1,0 +1,155 @@
+import React from 'react'
+import { describe, it, expect, vi } from 'vitest'
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react'
+import { AccountProjectsSection, type AccountProjectsSectionData } from '@/components/crm/AccountProjectsSection'
+
+/**
+ * 取引先・商談の Inspector の「プロジェクト」の節。
+ * 取引先の Inspector: 結ぶ・外す。商談の Inspector: 一覧と「プロジェクトを作る」。
+ * 見るだけの人には操作を出さない。保存ボタンは無い。
+ */
+
+const items = [
+  { id: 'l1', name: '開発 A', href: '/o1/project/p1' },
+  { id: 'l2', name: '（見られないプロジェクト）', href: null },
+]
+
+function setup(over: Partial<AccountProjectsSectionData> = {}, canEdit = true) {
+  const handlers = {
+    onLink: vi.fn(async () => {}),
+    onUnlink: vi.fn(async () => {}),
+  }
+  const data: AccountProjectsSectionData = {
+    items,
+    candidates: [
+      { id: 'p2', name: '保守 B' },
+      { id: 'p3', name: '運用 C' },
+    ],
+    ...handlers,
+    ...over,
+  }
+  render(<AccountProjectsSection {...data} canEdit={canEdit} />)
+  return handlers
+}
+
+describe('AccountProjectsSection — 表示', () => {
+  it('見出しに件数を出し、結んだプロジェクトを並べる。見られないものは名前だけでリンクにしない', () => {
+    setup()
+    expect(screen.getByRole('heading', { name: 'プロジェクト (2)' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: '開発 A' })).toHaveAttribute('href', '/o1/project/p1')
+    expect(screen.getByText('（見られないプロジェクト）')).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: '（見られないプロジェクト）' })).toBeNull()
+  })
+
+  it('0 件のときは案内を出す', () => {
+    setup({ items: [] })
+    expect(screen.getByText('結んだプロジェクトはまだありません')).toBeInTheDocument()
+  })
+
+  it('読み込み中は件数を出さず「読み込み中」と出す', () => {
+    setup({ isPending: true })
+    expect(screen.getByRole('heading', { name: 'プロジェクト' })).toBeInTheDocument()
+    expect(screen.getByText('読み込み中…')).toBeInTheDocument()
+  })
+})
+
+describe('AccountProjectsSection — 見るだけの人', () => {
+  it('結ぶ・外す・作るの操作を出さない（一覧とリンクだけ）', () => {
+    setup({ create: { initialName: 'X', disabledReason: null, onCreate: vi.fn(async () => null) } }, false)
+    expect(screen.getByRole('link', { name: '開発 A' })).toBeInTheDocument()
+    expect(screen.queryByRole('button')).toBeNull()
+  })
+})
+
+describe('AccountProjectsSection — 結ぶ・外す（取引先の Inspector）', () => {
+  it('「＋」を押すと候補が出て、選ぶとすぐ結ぶ（保存ボタンは無い）', () => {
+    const h = setup()
+    expect(screen.queryByRole('combobox', { name: '結ぶプロジェクト' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを結ぶ' }))
+    const select = screen.getByRole('combobox', { name: '結ぶプロジェクト' })
+    expect(Array.from(select.querySelectorAll('option')).map((o) => o.textContent)).toEqual(['選んでください', '保守 B', '運用 C'])
+    fireEvent.change(select, { target: { value: 'p3' } })
+    expect(h.onLink).toHaveBeenCalledWith('p3')
+    expect(screen.queryByRole('combobox', { name: '結ぶプロジェクト' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /保存/ })).toBeNull()
+  })
+
+  it('候補が無いときは、選べない理由を出す', () => {
+    setup({ candidates: [] })
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを結ぶ' }))
+    expect(screen.getByText('結べるプロジェクトがありません')).toBeInTheDocument()
+    expect(screen.queryByRole('combobox')).toBeNull()
+  })
+
+  it('外すボタンはプロジェクトごと。押すとその結びつきの id で外す', () => {
+    const h = setup()
+    fireEvent.click(screen.getByRole('button', { name: '開発 Aを外す' }))
+    expect(h.onUnlink).toHaveBeenCalledWith('l1')
+  })
+
+  it('onLink / onUnlink を渡さない節（商談の Inspector）には「＋」も外すも出ない', () => {
+    setup({ onLink: undefined, onUnlink: undefined })
+    expect(screen.queryByRole('button', { name: 'プロジェクトを結ぶ' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /を外す/ })).toBeNull()
+  })
+})
+
+describe('AccountProjectsSection — プロジェクトを作る（商談の Inspector）', () => {
+  function setupCreate(onCreate: (name: string) => Promise<string | null>, disabledReason: string | null = null) {
+    setup({ onLink: undefined, onUnlink: undefined, create: { initialName: '新規導入の商談', disabledReason, onCreate } })
+  }
+
+  it('押すと名前の入力が出る。初期値は商談の名前', () => {
+    setupCreate(vi.fn(async () => null))
+    expect(screen.queryByRole('textbox', { name: 'プロジェクト名' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    expect(screen.getByRole('textbox', { name: 'プロジェクト名' })).toHaveValue('新規導入の商談')
+  })
+
+  it('名前を直して「作る」を押すと、その名前で作る。成功したら入力を閉じる', async () => {
+    const onCreate = vi.fn(async () => null)
+    setupCreate(onCreate)
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'プロジェクト名' }), { target: { value: '  導入 A  ' } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '作る' })) })
+    expect(onCreate).toHaveBeenCalledWith('導入 A')
+    await waitFor(() => expect(screen.queryByRole('textbox', { name: 'プロジェクト名' })).toBeNull())
+  })
+
+  it('名前が空のときは作れない', () => {
+    const onCreate = vi.fn(async () => null)
+    setupCreate(onCreate)
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'プロジェクト名' }), { target: { value: '   ' } })
+    expect(screen.getByRole('button', { name: '作る' })).toBeDisabled()
+    expect(onCreate).not.toHaveBeenCalled()
+  })
+
+  it('失敗したら返ってきた文をそのまま出し、入力は閉じない（結べなかったときの文もここに出る）', async () => {
+    const message = 'プロジェクト「導入」は作りました。結べませんでした。取引先のプロジェクトの節から結び直してください'
+    setupCreate(vi.fn(async () => message))
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '作る' })) })
+    expect(await screen.findByRole('alert')).toHaveTextContent(message)
+    expect(screen.getByRole('textbox', { name: 'プロジェクト名' })).toBeInTheDocument()
+  })
+
+  it('作っている最中は押せない（二重に作らない）', async () => {
+    let finish: (v: string | null) => void = () => {}
+    const onCreate = vi.fn(() => new Promise<string | null>((r) => { finish = r }))
+    setupCreate(onCreate)
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    const button = screen.getByRole('button', { name: '作る' })
+    fireEvent.click(button)
+    fireEvent.click(button)
+    expect(onCreate).toHaveBeenCalledTimes(1)
+    expect(screen.getByRole('button', { name: '作っています…' })).toBeDisabled()
+    await act(async () => { finish(null) })
+  })
+
+  it('取引先が空のときは押せず、理由を出す', () => {
+    setupCreate(vi.fn(async () => null), '取引先を決めると、プロジェクトを作れます')
+    expect(screen.getByRole('button', { name: 'プロジェクトを作る' })).toBeDisabled()
+    expect(screen.getByText('取引先を決めると、プロジェクトを作れます')).toBeInTheDocument()
+  })
+})

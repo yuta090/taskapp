@@ -514,3 +514,34 @@ describe('AccountInspector — その他の項目', () => {
     expect(screen.queryByRole('region', { name: 'その他の項目' })).toBeNull()
   })
 })
+
+describe('AccountInspector — プロジェクト', () => {
+  const projectsSection = () => ({
+    items: [{ id: 'l1', name: '開発 A', href: '/o1/project/p1' }],
+    candidates: [{ id: 'p2', name: '保守 B' }],
+    onLink: vi.fn().mockResolvedValue(undefined),
+    onUnlink: vi.fn().mockResolvedValue(undefined),
+  })
+
+  it('渡すと「プロジェクト」の節を出し、編集できる人には結ぶ・外すを出す。渡さなければ節ごと出さない', () => {
+    const section = projectsSection()
+    const { unmount } = setup({ projectsSection: section })
+    expect(screen.getByRole('region', { name: 'プロジェクト' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: '開発 A' })).toHaveAttribute('href', '/o1/project/p1')
+    fireEvent.click(screen.getByRole('button', { name: '開発 Aを外す' }))
+    expect(section.onUnlink).toHaveBeenCalledWith('l1')
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを結ぶ' }))
+    fireEvent.change(screen.getByRole('combobox', { name: '結ぶプロジェクト' }), { target: { value: 'p2' } })
+    expect(section.onLink).toHaveBeenCalledWith('p2')
+    unmount()
+    setup()
+    expect(screen.queryByRole('region', { name: 'プロジェクト' })).toBeNull()
+  })
+
+  it('見るだけの人には一覧だけで、結ぶ・外すを出さない', () => {
+    setup({ projectsSection: projectsSection(), canEdit: false })
+    expect(screen.getByRole('link', { name: '開発 A' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'プロジェクトを結ぶ' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '開発 Aを外す' })).toBeNull()
+  })
+})

@@ -57,6 +57,8 @@ import { resetInternalOnboarding } from '@/components/onboarding/InternalOnboard
 import { resetSetupChecklist } from '@/components/onboarding/SetupChecklist'
 import { useHydrated } from '@/lib/hooks/useHydrated'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
+import { useCrmAccountProjectsByOrg } from '@/lib/hooks/useCrmAccountProjects'
+import { accountPagePath } from '@/lib/crm/accountProjects'
 import { useCrmCrossSpaces } from '@/lib/hooks/useCrmCrossSpaces'
 import { isCrmEnabledForOrg } from '@/lib/crm/access'
 
@@ -210,6 +212,47 @@ function CrmSubNavItem({
       collapsed={collapsed}
       onNavigate={onNavigate}
     />
+  )
+}
+
+/**
+ * プロジェクトの下に出す「取引先: 〇〇」（営業で、このプロジェクトに結んだ取引先）。行を押すと、営業の取引先の一覧でその取引先の Inspector が開く。
+ * 結びつきは組織ごとに 1 回だけ読む（プロジェクトごとに取りに行かない）。営業の画面を読めない人は RLS で 0 件になり、何も出ない。
+ * 読み込み中・結びつきが無いときは何も出さない。許可リストの組織でだけ使う。
+ */
+function CrmAccountLinkNavItems({
+  orgId,
+  projectSpaceId,
+  collapsed,
+  isActive,
+  onNavigate,
+}: {
+  orgId: string
+  projectSpaceId: string
+  collapsed: boolean
+  isActive: (href: string, defaultActive: boolean) => boolean
+  onNavigate?: (href: string) => void
+}) {
+  const { rows } = useCrmAccountProjectsByOrg(orgId)
+  const mine = rows.filter((r) => r.projectSpaceId === projectSpaceId)
+  if (mine.length === 0) return null
+  return (
+    <>
+      {mine.map((r) => {
+        const href = accountPagePath(orgId, r.spaceId, r.accountId)
+        return (
+          <SubNavItem
+            key={r.id}
+            href={href}
+            icon={<Buildings />}
+            label={`取引先: ${r.accountName || '（名前なし）'}`}
+            active={isActive(href, false)}
+            collapsed={collapsed}
+            onNavigate={onNavigate}
+          />
+        )
+      })}
+    </>
   )
 }
 
@@ -886,6 +929,15 @@ function SpaceNavItem({
               spaceId={space.id}
               basePath={basePath}
               pathname={pathname}
+              collapsed={collapsed}
+              isActive={isActive}
+              onNavigate={onNavigate}
+            />
+          )}
+          {isCrmEnabledForOrg(orgId) && (
+            <CrmAccountLinkNavItems
+              orgId={orgId}
+              projectSpaceId={space.id}
               collapsed={collapsed}
               isActive={isActive}
               onNavigate={onNavigate}

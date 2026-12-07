@@ -62,6 +62,19 @@ vi.mock('@/lib/hooks/useCrmOpportunityContactRoles', () => ({
     removeRole: vi.fn(),
   }),
 }))
+// 取引先とプロジェクトの結びつき・space の一覧（取引先・商談の Inspector の「プロジェクト」の節だけが使う。この画面の対象ではないので空で足りる）
+vi.mock('@/lib/hooks/useCrmAccountProjects', () => ({
+  useCrmAccountProjects: () => ({
+    links: [],
+    isPending: false,
+    isLoadingError: false,
+    error: null,
+    linkProject: vi.fn(),
+    unlinkProject: vi.fn(),
+    createProjectAndLink: vi.fn(),
+  }),
+}))
+vi.mock('@/lib/hooks/useUserSpaces', () => ({ useUserSpaces: () => ({ spaces: [] }) }))
 vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({ useCrmOpportunityStages: (...a: unknown[]) => mockStages(...a) }))
 // リード（Inspector がリードのパネルを出すときだけ使う。この画面の対象ではないので空で足りる）
 // 手元のキャッシュにあるリード（書き出しの Who.Email に使う）

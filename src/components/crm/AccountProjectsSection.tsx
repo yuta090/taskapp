@@ -1,0 +1,243 @@
+'use client'
+
+import { useRef, useState } from 'react'
+import Link from 'next/link'
+import { Plus, X as XIcon } from '@phosphor-icons/react'
+import { INPUT_CLASS } from '@/components/crm/InspectorField'
+
+/** 節に並べる、結んだプロジェクト 1 件 */
+export interface AccountProjectItem {
+  /** 結びつきの id（外すときに渡す） */
+  id: string
+  name: string
+  /** プロジェクトを開く URL。見られないプロジェクト（自分の space の一覧に無い）は null でリンクにしない */
+  href: string | null
+}
+
+/** Inspector の `projectsSection` に渡す、プロジェクトの節の中身（渡さなければ節を出さない） */
+export interface AccountProjectsSectionData {
+  /** 結んだプロジェクト（呼び出し側が、開いた取引先の分だけ読み、名前を引いて渡す。ここからは取りに行かない） */
+  items: readonly AccountProjectItem[]
+  /** 読み込み中（まだ 1 回も届いていない）。この間は件数を出さず「読み込み中」と出す（0 件に見せない） */
+  isPending?: boolean
+  /** 結べるプロジェクト（呼び出し側が絞って渡す。onLink があるときの選択肢） */
+  candidates?: ReadonlyArray<{ id: string; name: string }>
+  /** プロジェクトを結ぶ。渡さなければ「＋」を出さない（商談の Inspector は一覧だけ） */
+  onLink?: (projectSpaceId: string) => Promise<void> | void
+  /** 結びつきを外す（プロジェクトは消えない）。渡さなければ外すボタンを出さない */
+  onUnlink?: (id: string) => Promise<void> | void
+  /**
+   * 「プロジェクトを作る」（商談の Inspector）。渡さなければ出さない。
+   * onCreate は作って結ぶまでを行い、失敗したときだけ画面に出す文を返す（成功は null）
+   */
+  create?: {
+    /** 名前の初期値（商談の名前） */
+    initialName: string
+    /** 空でなければ押せない。その理由を出す（取引先が空のとき） */
+    disabledReason: string | null
+    onCreate: (name: string) => Promise<string | null>
+  }
+}
+
+interface AccountProjectsSectionProps extends AccountProjectsSectionData {
+  /** 編集できる人（営業の space のチェックの「編集」あり）。結ぶ・外す・作るを出す */
+  canEdit: boolean
+}
+
+const NO_CANDIDATES: ReadonlyArray<{ id: string; name: string }> = []
+
+/**
+ * 取引先・商談の Inspector に出す「プロジェクト」の節。取引先に結んだ、同じ組織のプロジェクト（別の space）を並べる。
+ * 結ぶ・外すはその場で反映する（保存ボタンは無い）。「プロジェクトを作る」は名前を確かめてから、作って結ぶ。
+ */
+export function AccountProjectsSection({
+  items,
+  isPending = false,
+  candidates = NO_CANDIDATES,
+  onLink,
+  onUnlink,
+  create,
+  canEdit,
+}: AccountProjectsSectionProps) {
+  const [linking, setLinking] = useState(false)
+  const [creating, setCreating] = useState(false)
+  const [name, setName] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  // state の更新は次の描画まで反映されないので、連打で 2 回目が通らないよう ref でも止める
+  const busyRef = useRef(false)
+
+  const canLink = canEdit && !!onLink
+  const canUnlink = canEdit && !!onUnlink
+  const canCreate = canEdit && !!create
+
+  const openCreate = () => {
+    setName(create?.initialName ?? '')
+    setError(null)
+    setCreating(true)
+  }
+  const closeCreate = () => {
+    setCreating(false)
+    setError(null)
+  }
+
+  const submitCreate = async () => {
+    const trimmed = name.trim()
+    if (!create || trimmed === '' || busyRef.current) return
+    busyRef.current = true
+    setBusy(true)
+    setError(null)
+    try {
+      const message = await create.onCreate(trimmed)
+      if (message == null) setCreating(false)
+      else setError(message)
+    } finally {
+      busyRef.current = false
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section aria-label="プロジェクト" className="space-y-2">
+      <div className="flex items-center gap-2">
+        <h3 className="text-xs font-semibold text-gray-700">{isPending ? 'プロジェクト' : `プロジェクト (${items.length})`}</h3>
+        {canLink && (
+          <button
+            type="button"
+            aria-label="プロジェクトを結ぶ"
+            aria-expanded={linking}
+            onClick={() => setLinking((v) => !v)}
+            className="ml-auto p-1 rounded text-gray-500 hover:text-gray-900 hover:bg-gray-100 transition-colors"
+          >
+            <Plus />
+          </button>
+        )}
+      </div>
+
+      {canLink &&
+        linking &&
+        (candidates.length === 0 ? (
+          <p className="text-xs text-gray-500">結べるプロジェクトがありません</p>
+        ) : (
+          <select
+            aria-label="結ぶプロジェクト"
+            autoFocus
+            value=""
+            onChange={(e) => {
+              if (e.target.value === '') return
+              setLinking(false)
+              void onLink?.(e.target.value)
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                setLinking(false)
+              }
+            }}
+            className={`${INPUT_CLASS} border-dashed`}
+          >
+            <option value="">選んでください</option>
+            {candidates.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+        ))}
+
+      {isPending ? (
+        <p className="text-xs text-gray-400">読み込み中…</p>
+      ) : items.length === 0 ? (
+        <p className="text-xs text-gray-400">結んだプロジェクトはまだありません</p>
+      ) : (
+        <ul className="space-y-1">
+          {items.map((item) => (
+            <li key={item.id} data-testid={`crm-account-project-row-${item.id}`} className="flex items-center gap-2 min-w-0">
+              {item.href ? (
+                <Link href={item.href} className="min-w-0 truncate text-sm text-indigo-ink hover:underline underline-offset-2">
+                  {item.name}
+                </Link>
+              ) : (
+                <span className="min-w-0 truncate text-sm text-gray-400">{item.name}</span>
+              )}
+              {canUnlink && (
+                <button
+                  type="button"
+                  aria-label={`${item.name}を外す`}
+                  onClick={() => void onUnlink?.(item.id)}
+                  className="ml-auto p-1 rounded text-gray-400 hover:text-gray-700 hover:bg-gray-100 transition-colors flex-shrink-0"
+                >
+                  <XIcon />
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {canCreate && create && (
+        <div className="space-y-1.5">
+          {!creating && (
+            <>
+              <button
+                type="button"
+                disabled={create.disabledReason != null}
+                onClick={openCreate}
+                className="h-7 rounded-md px-2.5 text-xs font-medium bg-surface text-gray-700 border border-gray-200 hover:bg-gray-50 transition-colors disabled:opacity-50 disabled:hover:bg-surface disabled:cursor-default"
+              >
+                プロジェクトを作る
+              </button>
+              {create.disabledReason != null && <p className="text-xs text-gray-500">{create.disabledReason}</p>}
+            </>
+          )}
+          {creating && (
+            <form
+              className="space-y-1.5"
+              onSubmit={(e) => {
+                e.preventDefault()
+                void submitCreate()
+              }}
+            >
+              <input
+                type="text"
+                aria-label="プロジェクト名"
+                autoFocus
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && !busy) {
+                    e.preventDefault()
+                    closeCreate()
+                  }
+                }}
+                className={INPUT_CLASS}
+              />
+              <div className="flex items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={busy || name.trim() === ''}
+                  className="h-7 rounded-md px-2.5 text-xs font-medium bg-indigo-600 text-white hover:bg-indigo-500 transition-colors disabled:opacity-50 disabled:cursor-default"
+                >
+                  {busy ? '作っています…' : '作る'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={closeCreate}
+                  className="h-7 rounded-md px-2.5 text-xs font-medium bg-surface text-gray-700 border border-gray-200 hover:bg-gray-50 transition-colors disabled:opacity-50"
+                >
+                  やめる
+                </button>
+              </div>
+              {error && (
+                <p role="alert" className="text-xs text-red-600">
+                  {error}
+                </p>
+              )}
+            </form>
+          )}
+        </div>
+      )}
+    </section>
+  )
+}

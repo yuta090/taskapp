@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { crmCustomFieldListKeys, crmImportInvalidateKeys, crmQueryKeys } from '@/lib/crm/queryKeys'
+import { ACCOUNT_PROJECTS_KEY_VERSION, crmCustomFieldListKeys, crmImportInvalidateKeys, crmQueryKeys } from '@/lib/crm/queryKeys'
 
 describe('crmImportInvalidateKeys（取り込み後に古くする一覧）', () => {
   const S = 'space-1'
@@ -93,5 +93,22 @@ describe('選択肢（フェーズ・リード状況・ToDo の状況）のキ�
 describe('未完了の ToDo の一覧のキー', () => {
   it('形を { rows, truncated } に変えたので、保存済みの古い配列（v1）とは別のキーになる', () => {
     expect(crmQueryKeys.openActivities('s1')).toEqual(['crm', 'activities-open', 's1', 'v2'])
+  })
+})
+
+describe('取引先とプロジェクトの結びつきのキー', () => {
+  it('取引先ごとに別のキーで、space のキーの先頭にぶら下がる', () => {
+    const all = crmQueryKeys.accountProjectsAll('space-1')
+    const a = crmQueryKeys.accountProjects('space-1', 'acc-a')
+    const b = crmQueryKeys.accountProjects('space-1', 'acc-b')
+    expect(a).not.toEqual(b)
+    expect(a.slice(0, all.length)).toEqual([...all])
+    expect(a[0]).toBe('crm')
+  })
+  it('組織ごとのキーは、取引先ごとのキーの先頭（3 つ目が spaceId）と重ならず、組織ごとに別', () => {
+    const org = crmQueryKeys.accountProjectsByOrg('org-1')
+    expect(org[1]).not.toBe(crmQueryKeys.accountProjectsAll('org-1')[1])
+    expect(crmQueryKeys.accountProjectsByOrg('org-2')).not.toEqual(org)
+    expect(org).toContain(ACCOUNT_PROJECTS_KEY_VERSION)
   })
 })

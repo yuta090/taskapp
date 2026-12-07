@@ -55,6 +55,19 @@ vi.mock('@/lib/hooks/useCrmOpportunities', () => ({
   CRM_OPPORTUNITIES_MAX_ROWS: 10000,
 }))
 vi.mock('@/lib/hooks/useCrmOpportunityContactRoles', () => ({ useCrmOpportunityContactRoles: (...a: unknown[]) => mockRoles(...a) }))
+// 取引先とプロジェクトの結びつき・space の一覧（取引先・商談の Inspector の「プロジェクト」の節だけが使う。この画面の対象ではないので空で足りる）
+vi.mock('@/lib/hooks/useCrmAccountProjects', () => ({
+  useCrmAccountProjects: () => ({
+    links: [],
+    isPending: false,
+    isLoadingError: false,
+    error: null,
+    linkProject: vi.fn(),
+    unlinkProject: vi.fn(),
+    createProjectAndLink: vi.fn(),
+  }),
+}))
+vi.mock('@/lib/hooks/useUserSpaces', () => ({ useUserSpaces: () => ({ spaces: [] }) }))
 vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({ useCrmOpportunityStages: (...a: unknown[]) => mockStages(...a) }))
 // 上限を超えた space のサーバー検索（通信はしない。呼ばれ方と、返す結果をテストが決める）
 const searchCalls: Array<{ kind: string; query: string; enabled: boolean; accountIds?: readonly string[] }> = []

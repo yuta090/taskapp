@@ -6,10 +6,11 @@ import { ActiveOrgContext, type ActiveOrgContextValue } from '@/lib/org/ActiveOr
 
 /** 左メニューの「営業」: 許可リストの組織で、この space にチェックがある人にだけ出す */
 
-const { mockEnabled, mockMine, mockCrossSpaces } = vi.hoisted(() => ({
+const { mockEnabled, mockMine, mockCrossSpaces, mockProjectLinks } = vi.hoisted(() => ({
   mockEnabled: vi.fn(() => true),
   mockMine: vi.fn(),
   mockCrossSpaces: vi.fn(),
+  mockProjectLinks: vi.fn(),
 }))
 
 vi.mock('next/navigation', () => ({
@@ -25,6 +26,9 @@ vi.mock('@/lib/hooks/useCrmAccess', () => ({
     const r = rows.find((x) => x.space_id === spaceId)
     return { canRead: !!r, canWrite: !!r?.can_write }
   },
+}))
+vi.mock('@/lib/hooks/useCrmAccountProjects', () => ({
+  useCrmAccountProjectsByOrg: (...a: unknown[]) => mockProjectLinks(...a),
 }))
 vi.mock('@/lib/hooks/useCrmCrossSpaces', () => ({
   useCrmCrossSpaces: (...a: unknown[]) => mockCrossSpaces(...a),
@@ -74,6 +78,7 @@ function renderNav() {
 beforeEach(() => {
   vi.clearAllMocks()
   mockEnabled.mockReturnValue(true)
+  mockProjectLinks.mockReturnValue({ rows: [], isPending: false, isLoadingError: false })
   mockMine.mockReturnValue({ rows: [{ space_id: 'space1', can_write: false }], isPending: false, isLoadingError: false })
   // 既定: チェックのある space はすべて、この組織のアーカイブしていない space
   mockCrossSpaces.mockImplementation((_orgId: string, ids: string[]) => ({
@@ -173,5 +178,62 @@ describe('LeftNav — 「顧客（横断）」の入口（事務所の節）', (
     const calls = mockCrossSpaces.mock.calls
     expect(calls.length).toBeGreaterThan(0)
     expect(calls.every((c) => c[2] === false)).toBe(true)
+  })
+})
+
+describe('LeftNav — プロジェクトの下の「取引先: 〇〇」', () => {
+  const link = (over: Partial<{ id: string; spaceId: string; accountId: string; projectSpaceId: string; accountName: string }> = {}) => ({
+    id: 'l1',
+    spaceId: 'sales1',
+    accountId: 'acc1',
+    projectSpaceId: 'space1',
+    accountName: '株式会社A',
+    ...over,
+  })
+
+  it('このプロジェクトに結んだ取引先があれば出る。営業の space の取引先の一覧で、その取引先の Inspector を開くリンク', () => {
+    mockProjectLinks.mockReturnValue({ rows: [link()], isPending: false, isLoadingError: false })
+    renderNav()
+    expect(screen.getByRole('link', { name: /取引先: 株式会社A/ })).toHaveAttribute(
+      'href',
+      '/org1/project/sales1/crm/accounts?account=acc1'
+    )
+  })
+
+  it('結びつきが無ければ出ない（営業を読めない人は RLS で 0 件）', () => {
+    renderNav()
+    expect(screen.queryByRole('link', { name: /取引先:/ })).toBeNull()
+  })
+
+  it('別のプロジェクトに結んだ取引先は出ない', () => {
+    mockProjectLinks.mockReturnValue({ rows: [link({ projectSpaceId: 'other' })], isPending: false, isLoadingError: false })
+    renderNav()
+    expect(screen.queryByRole('link', { name: /取引先:/ })).toBeNull()
+  })
+
+  it('取引先が複数なら、結んだ順にすべて出る', () => {
+    mockProjectLinks.mockReturnValue({
+      rows: [link(), link({ id: 'l2', accountId: 'acc2', accountName: 'ベータ商事' })],
+      isPending: false,
+      isLoadingError: false,
+    })
+    renderNav()
+    expect(screen.getAllByRole('link', { name: /取引先:/ }).map((a) => a.textContent)).toEqual([
+      '取引先: 株式会社A',
+      '取引先: ベータ商事',
+    ])
+  })
+
+  it('許可リストにない組織では出ず、結びつきも取りに行かない', () => {
+    mockEnabled.mockReturnValue(false)
+    mockProjectLinks.mockReturnValue({ rows: [link()], isPending: false, isLoadingError: false })
+    renderNav()
+    expect(screen.queryByRole('link', { name: /取引先:/ })).toBeNull()
+    expect(mockProjectLinks).not.toHaveBeenCalled()
+  })
+
+  it('組織ごとに読む（org の id を渡す）', () => {
+    renderNav()
+    expect(mockProjectLinks).toHaveBeenCalledWith('org1')
   })
 })

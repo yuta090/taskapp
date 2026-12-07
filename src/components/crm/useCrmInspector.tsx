@@ -11,6 +11,7 @@ import { ActivityInspector, type ActivityRelated } from '@/components/crm/Activi
 import type { ActivitySectionData } from '@/components/crm/ActivitySection'
 import { offerNextTodo } from '@/components/crm/offerNextTodo'
 import type { CustomFieldsSectionData } from '@/components/crm/CustomFieldsSection'
+import type { AccountProjectsSectionData } from '@/components/crm/AccountProjectsSection'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
@@ -20,12 +21,15 @@ import { useCrmContacts } from '@/lib/hooks/useCrmContacts'
 import { useCrmCustomFieldDefs } from '@/lib/hooks/useCrmCustomFieldDefs'
 import { useCrmCustomFieldValue } from '@/lib/hooks/useCrmCustomFieldValue'
 import { useCrmOpportunityContactRoles } from '@/lib/hooks/useCrmOpportunityContactRoles'
+import { useCrmAccountProjects } from '@/lib/hooks/useCrmAccountProjects'
+import { useUserSpaces } from '@/lib/hooks/useUserSpaces'
 import { useCrmLeads } from '@/lib/hooks/useCrmLeads'
 import { useCrmLeadStatuses } from '@/lib/hooks/useCrmLeadStatuses'
 import { defaultEventRange } from '@/lib/crm/activityFields'
 import { NEXT_TODO_SUBJECT } from '@/lib/crm/nextTodo'
 import { convertErrorMessage } from '@/lib/crm/leadFields'
 import { sortCustomFieldDefs, type CustomFieldSobject } from '@/lib/crm/customFields'
+import { linkableProjects, projectNameOf } from '@/lib/crm/accountProjects'
 import { useCrmOpportunities } from '@/lib/hooks/useCrmOpportunities'
 import { useCrmOpportunityStages } from '@/lib/hooks/useCrmOpportunityStages'
 import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
@@ -128,6 +132,19 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     meId,
     enabled: needOpportunities,
   })
+  // 取引先に結んだプロジェクトは、今開いている取引先（商談なら、その商談の取引先）の分だけ読む。何も開いていない間は読まない
+  const openOpportunityAccountId =
+    current?.kind === 'opportunity' ? (opportunities.find((o) => o.id === current.id)?.account_id ?? '') : ''
+  const projectsAccountId = current?.kind === 'account' ? current.id : openOpportunityAccountId
+  const {
+    links: projectLinks,
+    isPending: projectLinksPending,
+    linkProject,
+    unlinkProject,
+    createProjectAndLink,
+  } = useCrmAccountProjects({ spaceId, orgId, accountId: projectsAccountId, meId, enabled: projectsAccountId !== '' })
+  // プロジェクトの名前と、結べるプロジェクトは、LeftNav が読んでいる space の一覧（同じキャッシュ）から引く。新しく読まない
+  const { spaces: userSpaces } = useUserSpaces({ includeArchived: true })
   // 商談の更新（フェーズを変えたときの確度）は、フェーズ一覧を手元のキャッシュから読む。先に読み込んでおく
   const { stages } = useCrmOpportunityStages({ spaceId, enabled: needOpportunities })
   // リードのパネルを出すときだけ、リードとリード状況を読む（一覧が読んでいれば同じキャッシュで、取り直さない）
@@ -256,6 +273,25 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
             },
           }
 
+    // 「プロジェクト」の節: 結んだプロジェクトを、手元の space の一覧から名前にして出す（自分の一覧に無いものは名前を伏せる）
+    const projectsSectionFor = (extra: Pick<AccountProjectsSectionData, 'onLink' | 'onUnlink' | 'create'>): AccountProjectsSectionData => ({
+      items: projectLinks.map((l) => {
+        const known = userSpaces.some((s) => s.id === l.project_space_id)
+        return {
+          id: l.id,
+          name: projectNameOf(userSpaces, l.project_space_id),
+          href: known ? `/${orgId}/project/${l.project_space_id}` : null,
+        }
+      }),
+      isPending: projectLinksPending,
+      candidates: linkableProjects(userSpaces, {
+        orgId,
+        salesSpaceId: spaceId,
+        linkedSpaceIds: projectLinks.map((l) => l.project_space_id),
+      }).map((s) => ({ id: s.id, name: s.name })),
+      ...extra,
+    })
+
     if (current.kind === 'account') {
       const account = accounts.find((a) => a.id === current.id)
       if (!account) {
@@ -273,6 +309,22 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
           contacts={contacts.filter((c) => c.account_id === id)}
           onOpenContact={(contactId) => go({ kind: 'contact', id: contactId })}
           opportunities={opportunities.filter((o) => o.account_id === id)}
+          projectsSection={projectsSectionFor({
+            onLink: async (projectSpaceId) => {
+              try {
+                await linkProject(projectSpaceId)
+              } catch (err) {
+                toast.error(errorText(err, 'プロジェクトを結べませんでした'))
+              }
+            },
+            onUnlink: async (linkId) => {
+              try {
+                await unlinkProject(linkId)
+              } catch (err) {
+                toast.error(errorText(err, '外せませんでした'))
+              }
+            },
+          })}
           activitySection={activitySectionFor((a) => a.account_id === id, { what_account_id: id })}
           customFieldsSection={customFieldsSectionFor('Account', id, account.custom_fields)}
           stageLabels={stageLabels}
@@ -378,6 +430,16 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
             },
             onOpenContact: (contactId) => go({ kind: 'contact', id: contactId }),
           }}
+          projectsSection={projectsSectionFor({
+            create: {
+              initialName: opportunity.name,
+              disabledReason: opportunity.account_id ? null : '取引先を決めると、プロジェクトを作れます',
+              onCreate: async (name) => {
+                const result = await createProjectAndLink(name)
+                return result.ok ? null : result.message
+              },
+            },
+          })}
           activitySection={activitySectionFor((a) => a.what_opportunity_id === id, { what_opportunity_id: id })}
           customFieldsSection={customFieldsSectionFor('Opportunity', id, opportunity.custom_fields)}
           back={backProp}
@@ -560,6 +622,12 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     backTarget,
     accounts,
     contacts,
+    projectLinks,
+    projectLinksPending,
+    userSpaces,
+    linkProject,
+    unlinkProject,
+    createProjectAndLink,
     contactRoles,
     addRole,
     setRole,
