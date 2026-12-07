@@ -1,7 +1,7 @@
 'use client'
 
-import { useCallback, useMemo, useRef } from 'react'
-import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { useCallback, useMemo, useRef, useSyncExternalStore } from 'react'
+import { hashKey, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
@@ -79,18 +79,42 @@ function writesFor(queryClient: QueryClient): Map<string, RowWrites> {
 }
 
 /**
- * 最後に読み込みが通った時刻。QueryClient ごと・キーごとに持つ。
- * setQueryData（楽観更新）は TanStack Query の isError を解くので、読み込みの成否はこちらで見る
+ * 最後の読み込み（読み直しを含む）が失敗したままか。QueryClient ごと・キーごとに持つ。
+ * TanStack Query の isError は楽観更新の setQueryData でも解けるので、キャッシュの出来事から
+ * 「読み込みの失敗」と「読み込みの結果がキャッシュに入った（setQueryData でない成功）」だけを拾う。
+ * 止めた読み込みの応答は成功として入らないので、遅れて届いても失敗を消さない
  */
-const fetchedOkByClient = new WeakMap<QueryClient, Map<string, number>>()
+const loadFailedByClient = new WeakMap<QueryClient, Map<string, boolean>>()
 
-function fetchedOkFor(queryClient: QueryClient): Map<string, number> {
-  let m = fetchedOkByClient.get(queryClient)
+function loadFailedFor(queryClient: QueryClient): Map<string, boolean> {
+  let m = loadFailedByClient.get(queryClient)
   if (!m) {
     m = new Map()
-    fetchedOkByClient.set(queryClient, m)
+    loadFailedByClient.set(queryClient, m)
   }
   return m
+}
+
+function useLoadFailed(queryClient: QueryClient, queryKey: readonly unknown[]): boolean {
+  const hash = hashKey(queryKey)
+  const subscribe = useCallback(
+    (onChange: () => void) =>
+      queryClient.getQueryCache().subscribe((event) => {
+        if (event.type !== 'updated' || event.query.queryHash !== hash) return
+        const action = event.action
+        if (action.type === 'error') loadFailedFor(queryClient).set(hash, true)
+        else if (action.type === 'success' && !action.manual) loadFailedFor(queryClient).set(hash, false)
+        else return
+        onChange()
+      }),
+    [queryClient, hash]
+  )
+  const getSnapshot = useCallback(() => {
+    const known = loadFailedFor(queryClient).get(hash)
+    if (known !== undefined) return known
+    return queryClient.getQueryCache().get(hash)?.state.status === 'error'
+  }, [queryClient, hash])
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 }
 
 const writesPrefix = (spaceId: string, userId: string) => `${spaceId}\u0000${userId}\u0000`
@@ -137,22 +161,17 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
   const userId = meId ?? ''
   const queryKey = useMemo(() => crmQueryKeys.savedViews(spaceId, userId), [spaceId, userId])
 
-  const okKey = writesPrefix(spaceId, userId)
-  const { data, isPending, errorUpdatedAt, refetch } = useQuery<CrmSavedView[]>({
+  const { data, isPending, refetch } = useQuery<CrmSavedView[]>({
     queryKey,
-    queryFn: async () => {
-      const rows = await fetchViews(supabase, spaceId, userId)
-      fetchedOkFor(queryClient).set(okKey, Date.now())
-      return overlayPending(rows, writesFor(queryClient), okKey)
-    },
+    queryFn: async () =>
+      overlayPending(await fetchViews(supabase, spaceId, userId), writesFor(queryClient), writesPrefix(spaceId, userId)),
     enabled: enabled && !!spaceId && !!meId,
   })
 
   const all = meId ? (data ?? EMPTY_VIEWS) : EMPTY_VIEWS
   const views = useMemo(() => all.filter((v) => v.sobject === sobject).sort(byName), [all, sobject])
   // 最初の読み込みだけでなく読み直しの失敗も含める（空の一覧が残っていても「まだありません」と見せて保存させない）。
-  // 楽観更新の setQueryData で isError は解けるので、最後の失敗が最後の成功より後かで決める
-  const failed = errorUpdatedAt > 0 && errorUpdatedAt >= (fetchedOkFor(queryClient).get(okKey) ?? 0)
+  const failed = useLoadFailed(queryClient, queryKey)
   const isLoadingError = !!meId && failed
   const isLoading = !!meId && isPending && !failed
 

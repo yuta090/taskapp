@@ -158,6 +158,67 @@ describe('useCrmSavedViews の読み込みの失敗と書き込みの重なり',
     expect(result.current.isLoadingError).toBe(true)
   })
 
+  it('読み直しが失敗したあと、同じ（空の）一覧が読めたら isLoadingError を下ろす', async () => {
+    let fail = false
+    const { result } = setup(null, () => (fail ? { data: null, error: { message: 'network' } } : { data: [], error: null }))
+    await waitFor(() => expect(result.current.isLoading).toBe(false))
+    fail = true
+    await act(async () => {
+      await result.current.refetch()
+    })
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    fail = false
+    await act(async () => {
+      await result.current.refetch()
+    })
+    await waitFor(() => expect(result.current.isLoadingError).toBe(false))
+  })
+
+  it('止めた読み直しの応答が遅れて届いても、その後の失敗を消さない', async () => {
+    let mode: 'defer' | 'fail' = 'defer'
+    const updates: Array<(r: MockResult) => void> = []
+    const selects: Array<(r: MockResult) => void> = []
+    let initial = true
+    const { result, cached, remount } = setup(null, (call) => {
+      if (call.ops.some((o) => o.op === 'update')) return new Promise<MockResult>((r) => updates.push(r))
+      if (initial) {
+        initial = false
+        return { data: [view('a', 'Account', 'あ'), view('b', 'Account', 'い')], error: null }
+      }
+      if (mode === 'fail') return { data: null, error: { message: 'network' } }
+      return new Promise<MockResult>((r) => selects.push(r))
+    })
+    await waitFor(() => expect(result.current.views).toHaveLength(2))
+    let first!: Promise<void>
+    act(() => {
+      first = result.current.updateViewFilters('a', { owner: 'u1' })
+    })
+    await waitFor(() => expect(updates).toHaveLength(1))
+    act(() => {
+      void result.current.refetch()
+    })
+    await waitFor(() => expect(selects).toHaveLength(1))
+    // 0 件で途中の読み直しを止める
+    await act(async () => {
+      updates[0]({ data: null, error: null })
+      await expect(first).rejects.toBeInstanceOf(SavedViewNotUpdatedError)
+    })
+    mode = 'fail'
+    await act(async () => {
+      await result.current.refetch()
+    })
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    // 止めた読み直しの応答が遅れて届く
+    await act(async () => {
+      selects[0]({ data: [view('b', 'Account', 'い')], error: null })
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    expect(result.current.isLoadingError).toBe(true)
+    expect(cached().map((v) => v.id)).toEqual(['b'])
+    // 描き直しても（一覧を開き直しても）失敗のまま
+    expect(remount().result.current.isLoadingError).toBe(true)
+  })
+
   it('上書き 2 本の 1 本目が 0 件になるのと読み直しの反映が重なっても、行を戻さない', async () => {
     const updates: Array<(r: MockResult) => void> = []
     const selects: Array<(r: MockResult) => void> = []
