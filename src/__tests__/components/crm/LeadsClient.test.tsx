@@ -233,6 +233,8 @@ const rowIds = (all: CrmLead[]) => all.filter((l) => screen.queryByTestId(`crm-l
 
 beforeEach(() => {
   vi.clearAllMocks()
+  // 並べ方はブラウザの URL を正本に読むので、前のテストで書いた ?sort= を消す
+  window.history.replaceState(null, '', '/')
   searchCalls.length = 0
   searchState.data = undefined
   searchState.hasMore = false
@@ -316,6 +318,62 @@ describe('LeadsClient — 一覧', () => {
     fireEvent.click(screen.getByRole('button', { name: '自分' }))
     fireEvent.click(screen.getByRole('button', { name: '未対応' }))
     expect(screen.getByText('条件に合うリードはありません')).toBeInTheDocument()
+  })
+})
+
+// 画面に出ている行の並び（DOM の順）
+const domRowIds = () =>
+  screen.queryAllByTestId(/^crm-lead-row-/).map((el) => (el.getAttribute('data-testid') ?? '').replace('crm-lead-row-', ''))
+
+describe('LeadsClient — 見出しで並べ替え', () => {
+  it('並べ替えなしのときは、読み込んだ順のまま', () => {
+    setup()
+    expect(domRowIds()).toEqual(['l1', 'l2', 'l3'])
+  })
+
+  it('状況の見出しを押すと選択肢の並び順（未対応 → 対応中）で並び、もう一度押すと逆になる。URL にも残る', () => {
+    setup({ leads: [L2, L1, L3] })
+    fireEvent.click(screen.getByTestId('crm-sort-status'))
+    expect(domRowIds()).toEqual(['l1', 'l3', 'l2'])
+    expect(window.location.search).toContain('sort=status')
+    fireEvent.click(screen.getByTestId('crm-sort-status'))
+    expect(domRowIds()).toEqual(['l2', 'l1', 'l3'])
+    expect(window.location.search).toContain('sort=-status')
+  })
+
+  it('作成日の見出しは新しい順が先（既定は降順）。もう一度押すと古い順', () => {
+    setup()
+    fireEvent.click(screen.getByTestId('crm-sort-created'))
+    expect(domRowIds()).toEqual(['l3', 'l1', 'l2'])
+    fireEvent.click(screen.getByTestId('crm-sort-created'))
+    expect(domRowIds()).toEqual(['l2', 'l1', 'l3'])
+  })
+
+  it('担当は担当者名で並べ、担当なしは末尾', () => {
+    // 山田(l1)・田中(l2)・なし(l3)。漢字の並びは照合順に任せ、向きを逆にしても「なし」が末尾のままなことを確かめる
+    setup({ leads: [L3, L2, L1] })
+    fireEvent.click(screen.getByTestId('crm-sort-owner'))
+    const asc = domRowIds()
+    expect(asc[2]).toBe('l3')
+    fireEvent.click(screen.getByTestId('crm-sort-owner'))
+    const desc = domRowIds()
+    expect(desc[2]).toBe('l3')
+    expect(desc.slice(0, 2)).toEqual([...asc.slice(0, 2)].reverse())
+  })
+
+  it('?sort= の URL から開くと、その順で出る', () => {
+    window.history.replaceState(null, '', '/?sort=-created')
+    setup()
+    expect(domRowIds()).toEqual(['l3', 'l1', 'l2'])
+    expect(screen.getByTestId('crm-sort-created').getAttribute('aria-label')).toContain('降順で並べています')
+    // 表の親が無い role="row" は読み上げを誤らせるので付けない
+    expect(document.querySelector('[role="row"], [role="columnheader"]')).toBeNull()
+  })
+
+  it('知らない列名の ?sort= は無視して、読み込んだ順', () => {
+    window.history.replaceState(null, '', '/?sort=bogus')
+    setup()
+    expect(domRowIds()).toEqual(['l1', 'l2', 'l3'])
   })
 })
 

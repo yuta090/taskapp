@@ -9,6 +9,8 @@ import { AccountPicker } from '@/components/crm/AccountPicker'
 import { FollowUpBadges } from '@/components/crm/FollowUpBadges'
 import { useCrmInspector } from '@/components/crm/useCrmInspector'
 import { replaceQuery } from '@/components/crm/replaceQuery'
+import { SortHeaderCell } from '@/components/crm/SortHeaderCell'
+import { useCrmListSort } from '@/components/crm/useCrmListSort'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
@@ -37,6 +39,7 @@ import {
   type OpportunityStatusView,
 } from '@/lib/crm/opportunitySearch'
 import { formatMonthDayJst } from '@/lib/crm/time'
+import { sortRows, timeSortKey } from '@/lib/crm/listSort'
 import type { CrmOpportunity } from '@/types/database'
 
 interface OpportunitiesClientProps {
@@ -51,6 +54,8 @@ const SKELETON_ROWS = 8
 // md〜は 商談名・取引先・フェーズ・金額・担当、スマホは 商談名・担当 に絞る
 const GRID =
   'grid grid-cols-[minmax(0,1fr)_72px] md:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_96px_104px_72px] 2xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_96px_96px_104px_72px_56px] items-center gap-3 px-4'
+// 見出しを押して並べられる列（URL の ?sort=amount / ?sort=-close）
+const SORT_KEYS = ['name', 'account', 'stage', 'close', 'amount', 'owner', 'updated'] as const
 const MD_ONLY = 'hidden md:block 2xl:block'
 const WIDE_ONLY = 'hidden 2xl:block'
 
@@ -164,6 +169,7 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
   const [attention, setAttention] = useState<Attention>(searchParams.get('attention') === 'only' ? 'only' : 'all')
   const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState<string | null>(searchParams.get('opportunity'))
+  const { sort, onSort } = useCrmListSort(SORT_KEYS)
 
   const [draftName, setDraftName] = useState('')
   const [draftAccountId, setDraftAccountId] = useState<string | null>(null)
@@ -232,13 +238,39 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
     () => countFollowUps(new Map(inView.map((o) => [o.id, issuesById.get(o.id) ?? NO_ISSUES]))),
     [inView, issuesById]
   )
-  const visible = useMemo(
+  const filtered = useMemo(
     // 判定できない間（読み込み中・失敗・打ち切り）は絞らない（全部が「抜け漏れなし」で空になるのを避ける）
     () => (attention === 'only' && followUpReady ? inView.filter((o) => (issuesById.get(o.id)?.length ?? 0) > 0) : inView),
     [inView, issuesById, attention, followUpReady]
   )
+  // 見出しで選んだ列で並べる（フェーズは選択肢の並び順。ラベルの五十音ではない）。
+  // stages は DB の sort_order, api_name の順で届くので、その位置を使う（sort_order が同じでも設定画面と同じ順になる）
+  const visible = useMemo(() => {
+    const stageOrder = new Map(stages.map((s, i) => [s.api_name, i]))
+    return sortRows(filtered, sort, (o) => {
+      switch (sort?.key) {
+        case 'name':
+          return o.name
+        case 'account':
+          return accountNameOf(o.account_id)
+        case 'stage':
+          return stageOrder.get(o.stage_name)
+        case 'close':
+          return o.close_date
+        case 'amount':
+          return o.amount
+        case 'owner':
+          return o.owner_id ? ownerNameById.get(o.owner_id) : null
+        case 'updated':
+          return timeSortKey(o.updated_at)
+        default:
+          return null
+      }
+    })
+  }, [filtered, sort, stages, accountNameOf, ownerNameById])
   const counts = useMemo(() => countByStatusView(sourceRows, filterBase), [sourceRows, filterBase])
-  const totalAmount = useMemo(() => visible.reduce((sum, o) => sum + (o.amount ?? 0), 0), [visible])
+  // 合計は並べ替える前の行から足す（足す順で小数の端数が変わり、並べ替えで合計がずれないように）
+  const totalAmount = useMemo(() => filtered.reduce((sum, o) => sum + (o.amount ?? 0), 0), [filtered])
 
   // 右の Inspector（商談 ⇄ 取引先の行き来もここで持つ）
   useCrmInspector({
@@ -428,13 +460,13 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
         data-testid="crm-opportunities-header"
         className={`${GRID} h-8 border-b border-gray-200 bg-gray-50 text-2xs font-medium text-gray-500`}
       >
-        <span>商談名</span>
-        <span className={MD_ONLY}>取引先</span>
-        <span className={MD_ONLY}>フェーズ</span>
-        <span className={WIDE_ONLY}>完了予定日</span>
-        <span className={`${MD_ONLY} text-right`}>金額</span>
-        <span>担当</span>
-        <span className={WIDE_ONLY}>更新</span>
+        <SortHeaderCell label="商談名" sortKey="name" defaultDir="asc" sort={sort} onSort={onSort} />
+        <SortHeaderCell label="取引先" sortKey="account" defaultDir="asc" sort={sort} onSort={onSort} className={MD_ONLY} />
+        <SortHeaderCell label="フェーズ" sortKey="stage" defaultDir="asc" sort={sort} onSort={onSort} className={MD_ONLY} />
+        <SortHeaderCell label="完了予定日" sortKey="close" defaultDir="asc" sort={sort} onSort={onSort} className={WIDE_ONLY} />
+        <SortHeaderCell label="金額" sortKey="amount" defaultDir="desc" sort={sort} onSort={onSort} className={`${MD_ONLY} text-right`} alignRight />
+        <SortHeaderCell label="担当" sortKey="owner" defaultDir="asc" sort={sort} onSort={onSort} />
+        <SortHeaderCell label="更新" sortKey="updated" defaultDir="desc" sort={sort} onSort={onSort} className={WIDE_ONLY} />
       </div>
 
       {/* 一覧（仮想化。10,000 件でも描くのは見える分だけ） */}

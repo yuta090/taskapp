@@ -7,6 +7,8 @@ import { CircleDashed, MagnifyingGlass } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useCrmInspector } from '@/components/crm/useCrmInspector'
 import { replaceQuery } from '@/components/crm/replaceQuery'
+import { SortHeaderCell } from '@/components/crm/SortHeaderCell'
+import { useCrmListSort } from '@/components/crm/useCrmListSort'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmLeads, CRM_LEADS_MAX_ROWS } from '@/lib/hooks/useCrmLeads'
@@ -21,6 +23,7 @@ import type { OwnerFilter } from '@/lib/crm/accountSearch'
 import { isLeadUntouched, LEAD_UNTOUCHED_LABEL } from '@/lib/crm/followUp'
 import { filterLeads, filterLeadsByQuery, LEAD_STATUS_VIEWS, type LeadStatusView } from '@/lib/crm/leadSearch'
 import { formatMonthDayJst } from '@/lib/crm/time'
+import { sortRows, timeSortKey } from '@/lib/crm/listSort'
 import type { CrmLead } from '@/types/database'
 
 interface LeadsClientProps {
@@ -35,6 +38,8 @@ const SKELETON_ROWS = 8
 // md〜は 氏名・会社名・状況・注意、スマホは 氏名・状況 に絞る
 const GRID =
   'grid grid-cols-[minmax(0,1fr)_88px] md:grid-cols-[minmax(0,1.2fr)_minmax(0,1.2fr)_88px_104px] 2xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1.2fr)_120px_88px_72px_56px_104px] items-center gap-3 px-4'
+// 見出しを押して並べられる列（URL の ?sort=name / ?sort=-created）
+const SORT_KEYS = ['name', 'company', 'phone', 'status', 'owner', 'created'] as const
 const MD_ONLY = 'hidden md:block 2xl:block'
 const WIDE_ONLY = 'hidden 2xl:block'
 
@@ -110,6 +115,7 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
   // 検索欄は、読み込みの上限を超えた space にだけ出す（上限内は今までどおり、検索欄なし）
   const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState<string | null>(searchParams.get('lead'))
+  const { sort, onSort } = useCrmListSort(SORT_KEYS)
 
   // リードの読み込みは自分のチェックの確認を待たない（権限が無ければ RLS が 0 件を返す）。同じ階層で並べて始める
   const { meId } = useCrmPermissions(orgId, spaceId)
@@ -121,7 +127,7 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
     meId,
     includeConverted,
   })
-  const { defaultStatus, statusLabels } = useCrmLeadStatuses({ spaceId })
+  const { statuses, defaultStatus, statusLabels } = useCrmLeadStatuses({ spaceId })
   const { ownerNameById, owners } = useCrmOwners({ spaceId, orgId, meId })
   const defaultStatusName = defaultStatus?.api_name ?? null
 
@@ -174,7 +180,7 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
   const searching = useServerSearch && (!searchSettled || !searchRows || search.isFetching)
 
   // サーバーの結果にも、担当・状況などの絞り込みを手元で同じようにかける
-  const visible = useMemo(
+  const filtered = useMemo(
     () =>
       filterLeads(activeQuery === '' ? sourceRows : filterLeadsByQuery(sourceRows, activeQuery), {
         ownerFilter,
@@ -185,6 +191,28 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
       }),
     [sourceRows, activeQuery, ownerFilter, meId, statusView, includeConverted, defaultStatusName]
   )
+  // 見出しで選んだ列で並べる（状況は選択肢の並び順。ラベルの五十音ではない）
+  const visible = useMemo(() => {
+    const statusOrder = new Map(statuses.map((s, i) => [s.api_name, i]))
+    return sortRows(filtered, sort, (l) => {
+      switch (sort?.key) {
+        case 'name':
+          return l.name
+        case 'company':
+          return l.company
+        case 'phone':
+          return l.phone ?? l.mobile_phone
+        case 'status':
+          return statusOrder.get(l.status)
+        case 'owner':
+          return l.owner_id ? ownerNameById.get(l.owner_id) : null
+        case 'created':
+          return timeSortKey(l.created_at)
+        default:
+          return null
+      }
+    })
+  }, [filtered, sort, statuses, ownerNameById])
   // 書き出すのは未変換のリードだけ（取引開始済みは取り込むと、ふつうのリードに戻ってしまうため）
   const exportRows = useMemo(() => visible.filter((l) => !l.is_converted), [visible])
 
@@ -350,12 +378,12 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
         data-testid="crm-leads-header"
         className={`${GRID} h-8 border-b border-gray-200 bg-gray-50 text-2xs font-medium text-gray-500`}
       >
-        <span>氏名</span>
-        <span className={MD_ONLY}>会社名</span>
-        <span className={WIDE_ONLY}>電話</span>
-        <span>状況</span>
-        <span className={WIDE_ONLY}>担当</span>
-        <span className={WIDE_ONLY}>作成日</span>
+        <SortHeaderCell label="氏名" sortKey="name" defaultDir="asc" sort={sort} onSort={onSort} />
+        <SortHeaderCell label="会社名" sortKey="company" defaultDir="asc" sort={sort} onSort={onSort} className={MD_ONLY} />
+        <SortHeaderCell label="電話" sortKey="phone" defaultDir="asc" sort={sort} onSort={onSort} className={WIDE_ONLY} />
+        <SortHeaderCell label="状況" sortKey="status" defaultDir="asc" sort={sort} onSort={onSort} />
+        <SortHeaderCell label="担当" sortKey="owner" defaultDir="asc" sort={sort} onSort={onSort} className={WIDE_ONLY} />
+        <SortHeaderCell label="作成日" sortKey="created" defaultDir="desc" sort={sort} onSort={onSort} className={WIDE_ONLY} />
         <span className={MD_ONLY}>注意</span>
       </div>
 

@@ -229,6 +229,7 @@ function setup(
     canWrite?: boolean
     canManage?: boolean
     opps?: CrmOpportunity[]
+    stages?: CrmOpportunityStage[]
     accounts?: CrmAccount[]
     pending?: boolean
     truncated?: boolean
@@ -313,7 +314,8 @@ function setup(
     isLoadingError: false,
     error: null,
   })
-  mockStages.mockReturnValue({ stages: STAGES, activeStages: STAGES, isPending: false, isLoadingError: false, error: null })
+  const stagesList = opts.stages ?? STAGES
+  mockStages.mockReturnValue({ stages: stagesList, activeStages: stagesList, isPending: false, isLoadingError: false, error: null })
   mockSpaceAccess.mockReturnValue({
     rows: [
       { space_id: 's1', org_id: 'o1', user_id: ME, can_write: true },
@@ -340,6 +342,8 @@ const idsShown = () => OPPS.filter((o) => screen.queryByTestId(`crm-opportunity-
 
 beforeEach(() => {
   vi.clearAllMocks()
+  // 並べ方はブラウザの URL を正本に読むので、前のテストで書いた ?sort= を消す
+  window.history.replaceState(null, '', '/')
   searchCalls.length = 0
   searchState.data = undefined
   searchState.hasMore = false
@@ -455,6 +459,83 @@ describe('OpportunitiesClient — 一覧', () => {
   it('上限で打ち切ったときは、そう伝える', () => {
     setup({ truncated: true })
     expect(screen.getByText(/10,000 件までを表示しています/)).toBeInTheDocument()
+  })
+})
+
+// 画面に出ている行の並び（DOM の順）
+const domRowIds = () =>
+  screen.queryAllByTestId(/^crm-opportunity-row-/).map((el) => (el.getAttribute('data-testid') ?? '').replace('crm-opportunity-row-', ''))
+
+describe('OpportunitiesClient — 見出しで並べ替え', () => {
+  it('並べ替えなしのときは、読み込んだ順のまま', () => {
+    setup()
+    expect(domRowIds()).toEqual(['p1', 'p2'])
+  })
+
+  it('金額の見出しを押すと大きい順（既定は降順）で並び、もう一度押すと小さい順。金額なしは末尾。URL にも残る', () => {
+    setup({
+      opps: [
+        opp({ id: 'n', name: '金額なし', amount: null }),
+        opp({ id: 's', name: '小', amount: 500000 }),
+        opp({ id: 'b', name: '大', amount: 3000000 }),
+      ],
+    })
+    fireEvent.click(screen.getByTestId('crm-sort-amount'))
+    expect(domRowIds()).toEqual(['b', 's', 'n'])
+    expect(window.location.search).toContain('sort=-amount')
+    fireEvent.click(screen.getByTestId('crm-sort-amount'))
+    expect(domRowIds()).toEqual(['s', 'b', 'n'])
+    expect(window.location.search).toContain('sort=amount')
+  })
+
+  it('並び順（sort_order）が同じフェーズどうしも、設定画面と同じ順（取得した並び）で分かれる', () => {
+    // 設定画面は sort_order, api_name の順。procedure < quote なので、同じ 10 なら 契約手続き → 見積提出
+    const tied = [
+      { ...STAGES[1], sort_order: 10 },
+      { ...STAGES[0], sort_order: 10 },
+    ]
+    setup({ opps: [OPPS[0], OPPS[1]], stages: tied })
+    fireEvent.click(screen.getByTestId('crm-sort-stage'))
+    expect(domRowIds()).toEqual(['p2', 'p1'])
+  })
+
+  it('フェーズの見出しは選択肢の並び順（見積提出 → 契約手続き）で並び、もう一度押すと逆になる', () => {
+    setup({ opps: [OPPS[1], OPPS[0]] })
+    fireEvent.click(screen.getByTestId('crm-sort-stage'))
+    expect(domRowIds()).toEqual(['p1', 'p2'])
+    fireEvent.click(screen.getByTestId('crm-sort-stage'))
+    expect(domRowIds()).toEqual(['p2', 'p1'])
+  })
+
+  it('見出しのボタンに、並べている向きを伝える aria-label が付く', () => {
+    setup()
+    expect(screen.getByRole('button', { name: '金額で並べ替え' })).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('crm-sort-amount'))
+    expect(screen.getByRole('button', { name: '金額（降順で並べています）' })).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('crm-sort-amount'))
+    expect(screen.getByRole('button', { name: '金額（昇順で並べています）' })).toBeInTheDocument()
+    expect(screen.getByTestId('crm-opportunities-header')).not.toHaveAttribute('role')
+  })
+
+  it('並べ替えても件数と合計は変わらない', () => {
+    setup()
+    fireEvent.click(screen.getByTestId('crm-sort-amount'))
+    expect(screen.getByText('2 件 / 合計 ¥3,500,000')).toBeInTheDocument()
+  })
+
+  it('?sort= の URL から開くと、その順で出る', () => {
+    window.history.replaceState(null, '', '/?sort=amount')
+    setup()
+    expect(domRowIds()).toEqual(['p2', 'p1'])
+    expect(screen.getByTestId('crm-sort-amount').getAttribute('aria-label')).toContain('昇順で並べています')
+    // 表の親が無い role="row" は読み上げを誤らせるので付けない
+    expect(document.querySelector('[role="row"], [role="columnheader"]')).toBeNull()
+  })
+
+  it('知らない列名の ?sort= は無視して、読み込んだ順', () => {
+    window.history.replaceState(null, '', '/?sort=bogus')
+    setup()
+    expect(domRowIds()).toEqual(['p1', 'p2'])
   })
 })
 

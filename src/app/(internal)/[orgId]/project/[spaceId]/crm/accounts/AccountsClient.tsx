@@ -7,6 +7,8 @@ import { MagnifyingGlass } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useCrmInspector } from '@/components/crm/useCrmInspector'
 import { replaceQuery } from '@/components/crm/replaceQuery'
+import { SortHeaderCell } from '@/components/crm/SortHeaderCell'
+import { useCrmListSort } from '@/components/crm/useCrmListSort'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccounts, CRM_ACCOUNTS_MAX_ROWS } from '@/lib/hooks/useCrmAccounts'
@@ -18,6 +20,7 @@ import { CsvExportButton } from '@/components/crm/CsvExportButton'
 import { CRM_SEARCH_DEBOUNCE_MS, isServerSearchQuery, overlayLocalRows } from '@/lib/crm/serverSearch'
 import { filterAccounts, findSimilarAccounts, type OwnerFilter } from '@/lib/crm/accountSearch'
 import { formatMonthDayJst } from '@/lib/crm/time'
+import { sortRows, timeSortKey } from '@/lib/crm/listSort'
 import type { CrmAccount } from '@/types/database'
 
 interface AccountsClientProps {
@@ -27,6 +30,8 @@ interface AccountsClientProps {
 
 const ROW_HEIGHT = 44
 const SKELETON_ROWS = 8
+// 見出しを押して並べられる列（URL の ?sort=name / ?sort=-updated）
+const SORT_KEYS = ['name', 'number', 'phone', 'owner', 'updated'] as const
 // 列の幅（ヘッダーと行で同じにする）。モバイルでは番号・電話・更新を隠す
 const GRID = 'grid grid-cols-[minmax(0,1fr)_72px] md:grid-cols-[minmax(0,1fr)_72px_132px_96px_56px] items-center gap-3 px-4'
 
@@ -94,6 +99,7 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
   const [query, setQuery] = useState('')
   const [showArchived, setShowArchived] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(searchParams.get('account'))
+  const { sort, onSort } = useCrmListSort(SORT_KEYS)
 
   const [draftName, setDraftName] = useState('')
 
@@ -121,9 +127,30 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
   const searching = useServerSearch && (!searchSettled || !searchRows || search.isFetching)
 
   // サーバーの結果にも、担当などの絞り込みを手元で同じようにかける
-  const visible = useMemo(
+  const filtered = useMemo(
     () => filterAccounts(sourceRows, { ownerFilter, meId, query, showArchived }),
     [sourceRows, ownerFilter, meId, query, showArchived]
+  )
+  // 見出しで選んだ列で並べる
+  const visible = useMemo(
+    () =>
+      sortRows(filtered, sort, (a) => {
+        switch (sort?.key) {
+          case 'name':
+            return a.name
+          case 'number':
+            return a.account_number
+          case 'phone':
+            return a.phone
+          case 'owner':
+            return a.owner_id ? ownerNameById.get(a.owner_id) : null
+          case 'updated':
+            return timeSortKey(a.updated_at)
+          default:
+            return null
+        }
+      }),
+    [filtered, sort, ownerNameById]
   )
 
   const similar = useMemo(
@@ -274,11 +301,11 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
 
       {/* 一覧のヘッダー */}
       <div className={`${GRID} h-8 border-b border-gray-200 bg-gray-50 text-[11px] font-medium text-gray-500`}>
-        <span>取引先名</span>
-        <span className="hidden md:block">番号</span>
-        <span className="hidden md:block">電話</span>
-        <span>担当</span>
-        <span className="hidden md:block">更新</span>
+        <SortHeaderCell label="取引先名" sortKey="name" defaultDir="asc" sort={sort} onSort={onSort} />
+        <SortHeaderCell label="番号" sortKey="number" defaultDir="asc" sort={sort} onSort={onSort} className="hidden md:block" />
+        <SortHeaderCell label="電話" sortKey="phone" defaultDir="asc" sort={sort} onSort={onSort} className="hidden md:block" />
+        <SortHeaderCell label="担当" sortKey="owner" defaultDir="asc" sort={sort} onSort={onSort} />
+        <SortHeaderCell label="更新" sortKey="updated" defaultDir="desc" sort={sort} onSort={onSort} className="hidden md:block" />
       </div>
 
       {/* 一覧（仮想化。5,000 件でも描くのは見える分だけ） */}
