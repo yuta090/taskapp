@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { Check, MagnifyingGlass } from '@phosphor-icons/react'
@@ -149,6 +149,16 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
     },
     [changeOwnerFilter]
   )
+
+  // URL の ?account= が変わったら選択に反映する（一覧を開いたまま LeftNav のリンクで別の取引先へ・ブラウザの戻る）。
+  // 自分で選んだ・閉じたときも URL を同じ値に書くので、変わったときだけ追う（初回は初期値で足りる）
+  const accountParam = searchParams.get('account')
+  const prevAccountParam = useRef(accountParam)
+  useEffect(() => {
+    if (prevAccountParam.current === accountParam) return
+    prevAccountParam.current = accountParam
+    setSelectedId(accountParam === '' ? null : accountParam)
+  }, [accountParam])
 
   const select = useCallback((id: string | null) => {
     setSelectedId(id)

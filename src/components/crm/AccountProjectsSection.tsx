@@ -1,6 +1,6 @@
 'use client'
 
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import { Plus, X as XIcon } from '@phosphor-icons/react'
 import { INPUT_CLASS } from '@/components/crm/InspectorField'
@@ -35,6 +35,11 @@ export interface AccountProjectsSectionData {
    * 押すと resume に created を渡して呼ぶ（作らず、そのプロジェクトへ結ぶだけにする）
    */
   create?: {
+    /**
+     * 結ぶ先の取引先（商談の取引先。空なら送信できない）。フォームと「結び直す」の状態は、この取引先のものとして持ち、
+     * 取引先が変わったら捨てる（作ったプロジェクトを、別の取引先へ結んでしまわないため）
+     */
+    accountId: string | null
     /** 名前の初期値（商談の名前） */
     initialName: string
     /** 空でなければ押せない。その理由を出す（取引先が空のとき） */
@@ -71,8 +76,10 @@ export function AccountProjectsSection({
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  // 作れたが結べなかったプロジェクト。あるあいだは名前を変えられず、「結び直す」で結ぶだけにする
-  const [resume, setResume] = useState<{ id: string; name: string } | null>(null)
+  // 作れたが結べなかったプロジェクト。操作を始めたときの取引先の id と組で持つ。あるあいだは名前を変えられず、「結び直す」で結ぶだけにする
+  const [resume, setResume] = useState<{ id: string; name: string; accountId: string } | null>(null)
+  // フォームを開いたときの取引先（これと今の取引先が違えば、フォームも再試行の状態も捨てる）
+  const [formAccountId, setFormAccountId] = useState<string | null>(null)
   // state の更新は次の描画まで反映されないので、連打で 2 回目が通らないよう ref でも止める
   const busyRef = useRef(false)
 
@@ -80,10 +87,30 @@ export function AccountProjectsSection({
   const canUnlink = canEdit && !!onUnlink
   const canCreate = canEdit && !!create
 
+  const accountId = create?.accountId ?? null
+  // 通信から返ってきたとき、操作を始めたあとに取引先が変わっていないか確かめる用
+  const accountIdRef = useRef(accountId)
+  useEffect(() => {
+    accountIdRef.current = accountId
+  }, [accountId])
+
+  // 取引先が変わった（空になった）ら、開いているフォームを初期化する（描画の途中で、自分の state だけを直す）
+  if (creating && formAccountId !== accountId) {
+    setCreating(false)
+    setError(null)
+    setResume(null)
+    setName('')
+    setFormAccountId(null)
+  }
+  // 今の取引先のぶんの再試行だけを有効にする
+  const activeResume = resume && resume.accountId === accountId ? resume : null
+
   const openCreate = () => {
+    if (accountId == null) return
     setName(create?.initialName ?? '')
     setError(null)
     setResume(null)
+    setFormAccountId(accountId)
     setCreating(true)
   }
   const closeCreate = () => {
@@ -94,12 +121,16 @@ export function AccountProjectsSection({
 
   const submitCreate = async () => {
     const trimmed = name.trim()
-    if (!create || (!resume && trimmed === '') || busyRef.current) return
+    // 結ぶ先の取引先がこの操作の間ずっと同じかを、始めた時点の id で確かめる
+    const startedFor = accountId
+    if (!create || startedFor == null || (!activeResume && trimmed === '') || busyRef.current) return
     busyRef.current = true
     setBusy(true)
     setError(null)
     try {
-      const result = resume ? await create.onCreate(resume.name, resume) : await create.onCreate(trimmed)
+      const result = activeResume ? await create.onCreate(activeResume.name, { id: activeResume.id, name: activeResume.name }) : await create.onCreate(trimmed)
+      // 返事を待つ間に取引先が変わったときは、その結果をいまのフォームへ入れない
+      if (accountIdRef.current !== startedFor) return
       if (result == null) {
         setCreating(false)
         setResume(null)
@@ -107,7 +138,7 @@ export function AccountProjectsSection({
         setError(result)
       } else {
         setError(result.message)
-        setResume(result.created)
+        setResume({ ...result.created, accountId: startedFor })
       }
     } finally {
       busyRef.current = false
@@ -221,8 +252,8 @@ export function AccountProjectsSection({
                 type="text"
                 aria-label="プロジェクト名"
                 autoFocus
-                value={resume ? resume.name : name}
-                disabled={resume != null}
+                value={activeResume ? activeResume.name : name}
+                disabled={activeResume != null}
                 onChange={(e) => setName(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Escape' && !busy) {
@@ -235,10 +266,10 @@ export function AccountProjectsSection({
               <div className="flex items-center gap-2">
                 <button
                   type="submit"
-                  disabled={busy || (!resume && name.trim() === '')}
+                  disabled={busy || accountId == null || (!activeResume && name.trim() === '')}
                   className="h-7 rounded-md px-2.5 text-xs font-medium bg-indigo-600 text-white hover:bg-indigo-500 transition-colors disabled:opacity-50 disabled:cursor-default"
                 >
-                  {busy ? (resume ? '結んでいます…' : '作っています…') : resume ? '結び直す' : '作る'}
+                  {busy ? (activeResume ? '結んでいます…' : '作っています…') : activeResume ? '結び直す' : '作る'}
                 </button>
                 <button
                   type="button"

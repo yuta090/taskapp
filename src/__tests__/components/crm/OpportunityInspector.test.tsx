@@ -430,7 +430,7 @@ describe('OpportunityInspector — その他の項目', () => {
 describe('OpportunityInspector — プロジェクト', () => {
   const projectsSection = (disabledReason: string | null = null) => ({
     items: [{ id: 'l1', name: '開発 A', href: '/o1/project/p1' }],
-    create: { initialName: '基幹刷新', disabledReason, onCreate: vi.fn().mockResolvedValue(null) },
+    create: { accountId: 'a1', initialName: '基幹刷新', disabledReason, onCreate: vi.fn().mockResolvedValue(null) },
   })
 
   it('取引先に結んだプロジェクトの一覧と「プロジェクトを作る」を出す（商談の名前が初期値）。結ぶ・外すは出さない', () => {
@@ -448,6 +448,36 @@ describe('OpportunityInspector — プロジェクト', () => {
     setup({ projectsSection: projectsSection('取引先を決めると、プロジェクトを作れます') })
     expect(screen.getByRole('button', { name: 'プロジェクトを作る' })).toBeDisabled()
     expect(screen.getByText('取引先を決めると、プロジェクトを作れます')).toBeInTheDocument()
+  })
+
+  it('取引先 A で作れたが結べなかったあと、商談の取引先を B に変えたら、「結び直す」は消える（A 向けのプロジェクトを B に結ばない）', async () => {
+    const created = { id: 'p9', name: '導入 A' }
+    const onCreate = vi.fn().mockResolvedValue({ message: '結べませんでした', created })
+    const section = (accountId: string | null) => ({
+      items: [],
+      create: { accountId, initialName: '基幹刷新', disabledReason: accountId ? null : '取引先を決めると、プロジェクトを作れます', onCreate },
+    })
+    const view = setup({ projectsSection: section('a1') })
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    fireEvent.click(screen.getByRole('button', { name: '作る' }))
+    expect(await screen.findByRole('button', { name: '結び直す' })).toBeInTheDocument()
+    onCreate.mockClear()
+
+    view.rerender(
+      <OpportunityInspector
+        opportunity={{ ...opportunity, account_id: 'a2' }}
+        stages={stages}
+        accounts={accounts}
+        owners={owners}
+        canEdit
+        canDelete
+        {...handlers}
+        projectsSection={section('a2')}
+      />
+    )
+    expect(screen.queryByRole('button', { name: '結び直す' })).toBeNull()
+    expect(screen.queryByRole('textbox', { name: 'プロジェクト名' })).toBeNull()
+    expect(onCreate).not.toHaveBeenCalled()
   })
 
   it('見るだけの人には作るを出さない。渡さなければ節ごと出さない', () => {

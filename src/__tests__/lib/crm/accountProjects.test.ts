@@ -11,7 +11,7 @@ import {
 const ORG = 'org-1'
 const SALES = 'space-sales'
 
-function space(over: { id: string } & Partial<{ name: string; orgId: string; role: 'admin' | 'editor' | 'viewer' | 'client'; archivedAt: string | null }>) {
+function space(over: { id: string } & Partial<{ name: string; orgId: string; role: 'admin' | 'editor' | 'viewer' | 'client' | 'vendor'; archivedAt: string | null }>) {
   return { name: over.id, orgId: ORG, role: 'editor' as const, archivedAt: null, ...over }
 }
 
@@ -31,6 +31,7 @@ describe('linkableProjects（結べるプロジェクト）', () => {
     space({ id: 'p1', name: 'A', role: 'admin' }),
     space({ id: 'p2', name: 'B', role: 'viewer' }),
     space({ id: 'p3', name: 'C', role: 'client' }),
+    space({ id: 'p7', name: 'G', role: 'vendor' }),
     space({ id: 'p4', name: 'D', archivedAt: '2026-01-01T00:00:00Z' }),
     space({ id: 'p5', name: 'E', orgId: 'org-2' }),
     space({ id: 'p6', name: 'F' }),

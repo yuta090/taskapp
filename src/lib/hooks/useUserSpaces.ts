@@ -11,7 +11,7 @@ export interface UserSpace {
   name: string
   orgId: string
   orgName: string
-  role: 'admin' | 'editor' | 'viewer' | 'client'
+  role: 'admin' | 'editor' | 'viewer' | 'client' | 'vendor'
   archivedAt: string | null
   groupId: string | null
   sortOrder: number

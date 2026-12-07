@@ -218,7 +218,7 @@ function CrmSubNavItem({
 /**
  * プロジェクトの下に出す「取引先: 〇〇」（営業で、このプロジェクトに結んだ取引先）。行を押すと、営業の取引先の一覧でその取引先の Inspector が開く。
  * 結びつきは、展開しているプロジェクト（この部品が出ているもの）の分だけ読む。営業のチェックが 1 つも無い人は取りに行かない。
- * 読み込み中・結びつきが無いときは何も出さない。許可リストの組織でだけ使う。
+ * 営業のチェックで読めない space の行・読み込み中・結びつきが無いときは何も出さない。許可リストの組織でだけ使う。
  */
 function CrmAccountLinkNavItems({
   orgId,
@@ -235,7 +235,12 @@ function CrmAccountLinkNavItems({
 }) {
   const { rows: access } = useCrmAccessMine(orgId)
   const { rows } = useCrmAccountProjectsByProject(orgId, projectSpaceId, { enabled: access.length > 0 })
-  const mine = useMemo(() => rows.filter((r) => r.projectSpaceId === projectSpaceId), [rows, projectSpaceId])
+  // 出すのは、今のチェックで読める営業の space の行だけ。対応表はメモリのキャッシュを返し続けるため（取り直しが失敗しても残る）、
+  // 同じセッションでチェックを外された営業の取引先名・リンクが残らないよう、最新のチェックで絞る。チェックが取れていなければ何も出ない
+  const mine = useMemo(
+    () => rows.filter((r) => r.projectSpaceId === projectSpaceId && selectMyAccess(access, r.spaceId).canRead),
+    [rows, access, projectSpaceId]
+  )
   if (mine.length === 0) return null
   return (
     <>

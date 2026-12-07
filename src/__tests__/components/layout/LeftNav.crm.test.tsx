@@ -182,6 +182,18 @@ describe('LeftNav — 「顧客（横断）」の入口（事務所の節）', (
 })
 
 describe('LeftNav — プロジェクトの下の「取引先: 〇〇」', () => {
+  // 営業 sales1 のチェックがある人（対応表の行は、営業の space の分だけ出す）
+  beforeEach(() => {
+    mockMine.mockReturnValue({
+      rows: [
+        { space_id: 'space1', can_write: false },
+        { space_id: 'sales1', can_write: false },
+      ],
+      isPending: false,
+      isLoadingError: false,
+    })
+  })
+
   const link = (over: Partial<{ id: string; spaceId: string; accountId: string; projectSpaceId: string; accountName: string }> = {}) => ({
     id: 'l1',
     spaceId: 'sales1',
@@ -222,6 +234,32 @@ describe('LeftNav — プロジェクトの下の「取引先: 〇〇」', () =>
       '取引先: 株式会社A',
       '取引先: ベータ商事',
     ])
+  })
+
+  it('同じセッションで営業 A のチェックだけ外れたら、A の取引先名とリンクを出さない（B は残る。対応表の取り直しが失敗してもメモリの古い行を出さない）', () => {
+    mockMine.mockReturnValue({ rows: [{ space_id: 'salesB', can_write: false }], isPending: false, isLoadingError: false })
+    mockProjectLinks.mockReturnValue({
+      rows: [
+        link({ id: 'l1', spaceId: 'salesA', accountId: 'accA', accountName: '株式会社A' }),
+        link({ id: 'l2', spaceId: 'salesB', accountId: 'accB', accountName: 'ベータ商事' }),
+      ],
+      isPending: false,
+      isLoadingError: true,
+    })
+    renderNav()
+    expect(screen.queryByText(/株式会社A/)).toBeNull()
+    expect(document.querySelector('a[href*="salesA"]')).toBeNull()
+    expect(screen.getByRole('link', { name: /取引先: ベータ商事/ })).toHaveAttribute(
+      'href',
+      '/org1/project/salesB/crm/accounts?account=accB'
+    )
+  })
+
+  it('チェックの取得が済んでいない・失敗している間は、対応表の行を出さない', () => {
+    mockMine.mockReturnValue({ rows: [], isPending: false, isLoadingError: true })
+    mockProjectLinks.mockReturnValue({ rows: [link()], isPending: false, isLoadingError: false })
+    renderNav()
+    expect(screen.queryByRole('link', { name: /取引先:/ })).toBeNull()
   })
 
   it('許可リストにない組織では出ず、結びつきも取りに行かない', () => {

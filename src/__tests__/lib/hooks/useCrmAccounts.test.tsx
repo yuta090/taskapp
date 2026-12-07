@@ -528,6 +528,42 @@ describe('useCrmAccounts — LeftNav に出す結びつき（取引先名・取�
     expect(qc.getQueryState(byProjectKey)?.isInvalidated).toBe(true)
   })
 
+  it('取引先の削除が確定したら、その取引先の個別取得のキャッシュを捨て、通信中の個別取得は止める（同じ URL で、消えた取引先を出さない）', async () => {
+    setupRows()
+    const qc = newClient()
+    const byIdKey = crmQueryKeys.search('account-by-id', SPACE, 'a')
+    const otherKey = crmQueryKeys.search('account-by-id', SPACE, 'b')
+    qc.setQueryData(otherKey, account({ id: 'b' }))
+    // 削除の返事より前に始まった個別取得（まだ消える前の行を持って返ってくる）
+    let resolveFetch: (row: CrmAccount) => void = () => {}
+    void qc.fetchQuery({ queryKey: byIdKey, queryFn: () => new Promise<CrmAccount>((r) => { resolveFetch = r }) }).catch(() => {})
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(2))
+    expect(qc.getQueryState(byIdKey)?.fetchStatus).toBe('fetching')
+
+    await act(async () => { await result.current.deleteAccount('a') })
+    await act(async () => { resolveFetch(account({ id: 'a' })) })
+
+    expect(qc.getQueryState(byIdKey)).toBeUndefined()
+    expect(qc.getQueryData(byIdKey)).toBeUndefined()
+    expect(qc.getQueryData(otherKey)).toEqual(account({ id: 'b' }))
+  })
+
+  it('取引先の名前の変更が確定したら、その取引先の個別取得のキャッシュを古くする（名前以外では古くしない）', async () => {
+    setupRows(account({ id: 'a', name: '新しい名前' }))
+    const qc = newClient()
+    const byIdKey = crmQueryKeys.search('account-by-id', SPACE, 'a')
+    qc.setQueryData(byIdKey, account({ id: 'a', name: '旧名' }))
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(2))
+
+    await act(async () => { await result.current.updateAccount('a', { owner_id: 'x' }) })
+    expect(qc.getQueryState(byIdKey)?.isInvalidated).toBe(false)
+
+    await act(async () => { await result.current.updateAccount('a', { name: '新しい名前' }) })
+    expect(qc.getQueryState(byIdKey)?.isInvalidated).toBe(true)
+  })
+
   it('削除が失敗したら、結びつきのキャッシュはそのまま', async () => {
     setup((call) => (hasOp(call, 'delete') ? { data: null, error: new Error('forbidden') } : { data: [account({ id: 'a' })], error: null }))
     const qc = newClient()

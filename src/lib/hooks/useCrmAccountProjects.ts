@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useMemo, useRef } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
@@ -16,6 +16,12 @@ const TABLE = 'crm_account_projects'
 const EMPTY_LINKS: CrmAccountProject[] = []
 const EMPTY_ORG_ROWS: AccountProjectOrgRow[] = []
 const EMPTY_IDS: ReadonlySet<string> = new Set()
+
+/**
+ * キャッシュに入れる行。楽観的に足して DB の返事をまだ待っている行だけ __pending を持つ
+ * （フックのインスタンスでなく QueryClient 側で持つので、画面を移って同じ取引先を開き直しても外せない）
+ */
+type CachedLink = CrmAccountProject & { __pending?: true }
 
 /** DB が決める列。返事が来たら、これだけを手元の行へ取り込む */
 const SERVER_OWNED_KEYS = ['updated_at', 'updated_by', 'created_by', 'created_at'] as const
@@ -53,7 +59,7 @@ export type CreateProjectAndLinkResult =
 
 export interface UseCrmAccountProjectsResult {
   links: CrmAccountProject[]
-  /** 楽観的に足して、DB に入るのをまだ待っている行の id（この間は外せない） */
+  /** 楽観的に足して、DB に入るのをまだ待っている行の id（この間は外せない。フックを作り直しても残る） */
   pendingIds: ReadonlySet<string>
   /** 一度も取れていない（キャッシュも無い）間だけ true */
   isPending: boolean
@@ -114,14 +120,11 @@ export function useCrmAccountProjects({
 
   const links = data ?? EMPTY_LINKS
 
-  // 楽観的に足して、DB の返事をまだ待っている行。ref は連打の判定用（すぐ読める）、state は画面で「外す」を止める用
-  const pendingRef = useRef<Set<string>>(new Set())
-  const [pendingIds, setPendingIds] = useState<ReadonlySet<string>>(EMPTY_IDS)
-  const setPending = useCallback((id: string, pending: boolean) => {
-    if (pending) pendingRef.current.add(id)
-    else pendingRef.current.delete(id)
-    setPendingIds(pendingRef.current.size === 0 ? EMPTY_IDS : new Set(pendingRef.current))
-  }, [])
+  // 楽観的に足して、DB の返事をまだ待っている行（画面で「外す」を止める用）。キャッシュの行の印から出す
+  const pendingIds = useMemo<ReadonlySet<string>>(() => {
+    const ids = links.filter((r) => (r as CachedLink).__pending).map((r) => r.id)
+    return ids.length === 0 ? EMPTY_IDS : new Set(ids)
+  }, [links])
 
   const patchList = useCallback(
     (updater: (rows: CrmAccountProject[]) => CrmAccountProject[]) => {
@@ -170,43 +173,50 @@ export function useCrmAccountProjects({
         account_id: accountId,
         project_space_id: projectSpaceId,
       }
-      const optimistic: CrmAccountProject = {
+      const optimistic: CachedLink = {
         ...payload,
         id,
         created_by: meId,
         updated_by: null,
         created_at: now,
         updated_at: now,
+        __pending: true,
       }
 
       const neverLoaded = await cancelInFlightList()
       patchList((rows) => [...rows, optimistic])
-      setPending(id, true)
 
       let created: unknown
       try {
         const { data: createdRow, error: err } = await supabase.from(TABLE).insert(payload).select('*').single()
-        if (err) {
-          patchList((rows) => rows.filter((r) => r.id !== id))
-          throw toError(err, 'プロジェクトを結べませんでした')
-        }
+        if (err) throw err
         created = createdRow
-      } finally {
-        setPending(id, false)
+      } catch (err) {
+        // エラー返却も通信の例外も同じ。楽観行を戻し、最初の読み込みを止めていたなら取り直す（空配列を確定させない）
+        patchList((rows) => rows.filter((r) => r.id !== id))
+        void markListStale(neverLoaded)
+        throw toError(err, 'プロジェクトを結べませんでした')
       }
 
       const serverOwned = pickServerOwned(created as CrmAccountProject | null)
-      patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...serverOwned } : r)))
+      patchList((rows) =>
+        rows.map((r) => {
+          if (r.id !== id) return r
+          const settled: CachedLink = { ...r, ...serverOwned }
+          delete settled.__pending
+          return settled
+        })
+      )
       void markListStale(neverLoaded)
       void markOrgStale()
     },
-    [spaceId, orgId, accountId, meId, supabase, readList, patchList, setPending, cancelInFlightList, markListStale, markOrgStale]
+    [spaceId, orgId, accountId, meId, supabase, readList, patchList, cancelInFlightList, markListStale, markOrgStale]
   )
 
   const unlinkProject = useCallback(
     async (id: string): Promise<void> => {
       // 追加の返事を待っている行は外せない（delete が先に処理されて 0 行になり、あとから insert が入って食い違うため）
-      if (pendingRef.current.has(id)) throw new Error('追加の反映が済むまで外せません')
+      if ((readList().find((r) => r.id === id) as CachedLink | undefined)?.__pending) throw new Error('追加の反映が済むまで外せません')
       const neverLoaded = await cancelInFlightList()
       const rows = readList()
       const index = rows.findIndex((r) => r.id === id)

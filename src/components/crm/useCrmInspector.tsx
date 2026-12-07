@@ -442,6 +442,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
           }}
           projectsSection={projectsSectionFor({
             create: {
+              accountId: opportunity.account_id,
               initialName: opportunity.name,
               disabledReason: opportunity.account_id ? null : '取引先を決めると、プロジェクトを作れます',
               onCreate: async (name, resume) => {

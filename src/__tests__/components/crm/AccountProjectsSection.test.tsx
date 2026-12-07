@@ -55,7 +55,7 @@ describe('AccountProjectsSection — 表示', () => {
 
 describe('AccountProjectsSection — 見るだけの人', () => {
   it('結ぶ・外す・作るの操作を出さない（一覧とリンクだけ）', () => {
-    setup({ create: { initialName: 'X', disabledReason: null, onCreate: vi.fn(async () => null) } }, false)
+    setup({ create: { accountId: 'acc-1', initialName: 'X', disabledReason: null, onCreate: vi.fn(async () => null) } }, false)
     expect(screen.getByRole('link', { name: '開発 A' })).toBeInTheDocument()
     expect(screen.queryByRole('button')).toBeNull()
   })
@@ -109,7 +109,7 @@ describe('AccountProjectsSection — プロジェクトを作る（商談の Ins
     onCreate: (name: string, resume?: { id: string; name: string }) => Promise<CreateResult>,
     disabledReason: string | null = null
   ) {
-    setup({ onLink: undefined, onUnlink: undefined, create: { initialName: '新規導入の商談', disabledReason, onCreate } })
+    setup({ onLink: undefined, onUnlink: undefined, create: { accountId: 'acc-1', initialName: '新規導入の商談', disabledReason, onCreate } })
   }
 
   it('押すと名前の入力が出る。初期値は商談の名前', () => {
@@ -204,5 +204,89 @@ describe('AccountProjectsSection — プロジェクトを作る（商談の Ins
     setupCreate(vi.fn(async () => null), '取引先を決めると、プロジェクトを作れます')
     expect(screen.getByRole('button', { name: 'プロジェクトを作る' })).toBeDisabled()
     expect(screen.getByText('取引先を決めると、プロジェクトを作れます')).toBeInTheDocument()
+  })
+})
+
+describe('AccountProjectsSection — 取引先が変わったときの「プロジェクトを作る」', () => {
+  type CreateResult = Awaited<ReturnType<NonNullable<AccountProjectsSectionData['create']>['onCreate']>>
+  type OnCreate = (name: string, resume?: { id: string; name: string }) => Promise<CreateResult>
+
+  function section(accountId: string | null, onCreate: OnCreate) {
+    return (
+      <AccountProjectsSection
+        items={[]}
+        canEdit
+        create={{
+          accountId,
+          initialName: '新規導入の商談',
+          disabledReason: accountId == null ? '取引先を決めると、プロジェクトを作れます' : null,
+          onCreate,
+        }}
+      />
+    )
+  }
+
+  const created = { id: 'p9', name: '導入 A' }
+  const failedLink: OnCreate = async (_name, resume) => (resume ? null : { message: '結べませんでした', created })
+
+  async function reachRetry(onCreate: OnCreate) {
+    const view = render(section('acc-A', onCreate))
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '作る' })) })
+    expect(await screen.findByRole('button', { name: '結び直す' })).toBeInTheDocument()
+    return view
+  }
+
+  it('取引先 A で作れたが結べなかったあと、取引先が B に変わったら、フォームも「結び直す」も捨てる（A 向けのプロジェクトを B に結ばない）', async () => {
+    const onCreate = vi.fn(failedLink)
+    const view = await reachRetry(onCreate)
+    onCreate.mockClear()
+
+    view.rerender(section('acc-B', onCreate))
+    expect(screen.queryByRole('button', { name: '結び直す' })).toBeNull()
+    expect(screen.queryByRole('textbox', { name: 'プロジェクト名' })).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    // 開き直すと、B 向けの新しい形（名前は初期値・「作る」）。結び直しは呼ばれない
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    expect(screen.getByRole('textbox', { name: 'プロジェクト名' })).toHaveValue('新規導入の商談')
+    expect(screen.getByRole('textbox', { name: 'プロジェクト名' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: '作る' })).toBeInTheDocument()
+    expect(onCreate).not.toHaveBeenCalled()
+  })
+
+  it('A に戻っても、前の A の「結び直す」は戻らない（フォームごと捨てている）', async () => {
+    const onCreate = vi.fn(failedLink)
+    const view = await reachRetry(onCreate)
+    view.rerender(section('acc-B', onCreate))
+    view.rerender(section('acc-A', onCreate))
+    expect(screen.queryByRole('button', { name: '結び直す' })).toBeNull()
+    expect(screen.queryByRole('textbox', { name: 'プロジェクト名' })).toBeNull()
+  })
+
+  it('取引先が空になったら、開いているフォームを閉じ、作れない（送信しない）', async () => {
+    const onCreate = vi.fn<OnCreate>(async () => null)
+    const view = render(section('acc-A', onCreate))
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    expect(screen.getByRole('textbox', { name: 'プロジェクト名' })).toBeInTheDocument()
+
+    view.rerender(section(null, onCreate))
+    expect(screen.queryByRole('textbox', { name: 'プロジェクト名' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '作る' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'プロジェクトを作る' })).toBeDisabled()
+    expect(onCreate).not.toHaveBeenCalled()
+  })
+
+  it('通信の返事を待つ間に取引先が変わったら、その返事（結べなかった文・結び直し）を今のフォームへ入れない', async () => {
+    let finish: (v: CreateResult) => void = () => {}
+    const onCreate = vi.fn<OnCreate>(() => new Promise<CreateResult>((r) => { finish = r }))
+    const view = render(section('acc-A', onCreate))
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    fireEvent.click(screen.getByRole('button', { name: '作る' }))
+    view.rerender(section('acc-B', onCreate))
+    await act(async () => { finish({ message: '結べませんでした', created }) })
+
+    expect(screen.queryByRole('button', { name: '結び直す' })).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
   })
 })

@@ -165,7 +165,8 @@ const mockSavedViews = vi.hoisted(() => ({ views: [] as unknown[] }))
 vi.mock('@/lib/hooks/useCrmSavedViews', () => ({
   useCrmSavedViews: () => ({ views: mockSavedViews.views, createView: vi.fn(), updateViewFilters: vi.fn(), deleteView: vi.fn() }),
 }))
-vi.mock('next/navigation', () => ({ useSearchParams: () => new URLSearchParams() }))
+const mockParams = vi.hoisted(() => ({ value: '' }))
+vi.mock('next/navigation', () => ({ useSearchParams: () => new URLSearchParams(mockParams.value) }))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 // jsdom には高さが無く、仮想化すると 1 行も描かれない。ここでは全行を描く
 vi.mock('@tanstack/react-virtual', () => ({
@@ -273,6 +274,7 @@ function lastInspector(): React.ReactNode {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mockParams.value = ''
   searchCalls.length = 0
   searchState.data = undefined
   searchState.hasMore = false
@@ -451,6 +453,33 @@ describe('AccountsClient — 見るだけの人', () => {
 })
 
 describe('AccountsClient — Inspector', () => {
+  it('一覧を開いたまま URL の ?account= だけが変わったら（LeftNav のリンク）、その取引先の Inspector に切り替わる', () => {
+    const view = setup()
+    expect(lastInspector()).toBeNull()
+    mockParams.value = 'account=a2'
+    view.rerender(<AccountsClient orgId="o1" spaceId="s1" />)
+    const first = render(<>{lastInspector()}</>)
+    expect(screen.getByLabelText('取引先名')).toHaveValue('ベータ商事')
+    first.unmount()
+
+    // 別の取引先へのリンク
+    mockParams.value = 'account=a1'
+    view.rerender(<AccountsClient orgId="o1" spaceId="s1" />)
+    render(<>{lastInspector()}</>)
+    expect(screen.getByLabelText('取引先名')).toHaveValue('株式会社アルファ')
+  })
+
+  it('ブラウザの戻る（?account= が消える）で Inspector が閉じる', () => {
+    mockParams.value = 'account=a2'
+    const view = setup()
+    const first = render(<>{lastInspector()}</>)
+    expect(screen.getByLabelText('取引先名')).toHaveValue('ベータ商事')
+    first.unmount()
+    mockParams.value = ''
+    view.rerender(<AccountsClient orgId="o1" spaceId="s1" />)
+    expect(lastInspector()).toBeNull()
+  })
+
   it('行を押すと、右の Inspector にその取引先が出る（編集できる人は入力欄つき）', () => {
     setup()
     expect(lastInspector()).toBeNull()

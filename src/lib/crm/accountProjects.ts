@@ -14,7 +14,7 @@ export interface ProjectSpaceLike {
   id: string
   name: string
   orgId: string
-  role: 'admin' | 'editor' | 'viewer' | 'client'
+  role: 'admin' | 'editor' | 'viewer' | 'client' | 'vendor'
   archivedAt: string | null
 }
 
@@ -23,8 +23,11 @@ export function projectNameOf(spaces: ReadonlyArray<Pick<ProjectSpaceLike, 'id' 
   return spaces.find((s) => s.id === projectSpaceId)?.name ?? UNKNOWN_PROJECT_NAME
 }
 
+/** 結べる space の自分の役割（DB の守り: 結ぶ先は社内として読める space だけ。client・vendor は結べない） */
+const LINKABLE_ROLES: ReadonlySet<ProjectSpaceLike['role']> = new Set(['admin', 'editor', 'viewer'])
+
 /**
- * 結べるプロジェクト: 同じ組織で、自分が社内メンバー（client でない）の、アーカイブしていない space。
+ * 結べるプロジェクト: 同じ組織で、自分が社内メンバー（admin・editor・viewer。client・vendor は除く）の、アーカイブしていない space。
  * 営業の space 自身と、すでに結んだものは除く。名前順。
  * DB の守り（結ぶ先は社内として読める space だけ）に合わせた絞り込みで、本体の判定は DB。
  */
@@ -34,7 +37,7 @@ export function linkableProjects<T extends ProjectSpaceLike>(
 ): T[] {
   const linked = new Set(linkedSpaceIds)
   return spaces
-    .filter((s) => s.orgId === orgId && s.id !== salesSpaceId && s.role !== 'client' && s.archivedAt === null && !linked.has(s.id))
+    .filter((s) => s.orgId === orgId && s.id !== salesSpaceId && LINKABLE_ROLES.has(s.role) && s.archivedAt === null && !linked.has(s.id))
     .sort((a, b) => a.name.localeCompare(b.name, 'ja'))
 }
 

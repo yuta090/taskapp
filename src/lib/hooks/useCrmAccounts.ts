@@ -310,7 +310,11 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
       patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...confirmed, ...serverOwned } : r)))
       void markListStale(neverLoaded)
       // LeftNav の「取引先: 〇〇」は取引先の名前を結びつきの一覧に埋め込んで持つ。名前が変わったら、旧名を出し続けないよう古くする
-      if (keys.includes('name')) void queryClient.invalidateQueries({ queryKey: crmQueryKeys.accountProjectsByOrg(orgId) })
+      if (keys.includes('name')) {
+        void queryClient.invalidateQueries({ queryKey: crmQueryKeys.accountProjectsByOrg(orgId) })
+        // 一覧に無い取引先を 1 件だけ読んだ結果（useCrmAccountById）にも旧名が残るため、同じく古くする
+        void queryClient.invalidateQueries({ queryKey: crmQueryKeys.search('account-by-id', spaceId, id) })
+      }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [queryClient, spaceId, orgId, supabase, patchList, cancelInFlightList, markListStale]
@@ -363,6 +367,10 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
       // DB は取引先を消すと、その取引先の結びつきも一緒に消す（on delete cascade）。消えた取引先の結びつきは捨て、
       // LeftNav 用の一覧（取引先名を埋め込んで持つ）は、消えた取引先へのリンクを出し続けないよう古くする
       queryClient.removeQueries({ queryKey: crmQueryKeys.accountProjects(spaceId, id) })
+      // 個別取得（useCrmAccountById）も同じ。削除の確定前に始まった取得が、消える前の行を持ったまま残らないよう、止めてから捨てる
+      const byIdKey = crmQueryKeys.search('account-by-id', spaceId, id)
+      void queryClient.cancelQueries({ queryKey: byIdKey })
+      queryClient.removeQueries({ queryKey: byIdKey })
       void queryClient.invalidateQueries({ queryKey: crmQueryKeys.accountProjectsByOrg(orgId) })
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps

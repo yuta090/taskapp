@@ -137,6 +137,57 @@ describe('useCrmAccountProjects — 結ぶ（楽観的）', () => {
   })
 })
 
+describe('useCrmAccountProjects — 初回の読み込み中に結んで失敗したら、空にせず取り直す', () => {
+  async function failDuringFirstLoad(insert: () => Result | Promise<Result>) {
+    const first = deferred()
+    let reads = 0
+    const mock = makeSupabaseMock((call) => {
+      if (isRead(call)) {
+        reads += 1
+        return reads === 1 ? first.promise : { data: [link({ id: 'a' })], error: null }
+      }
+      return insert()
+    })
+    mocks.client = mock.client
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(mock.calls.filter(isRead)).toHaveLength(1))
+    // 初回の取得はまだ返っていない
+    expect(result.current.isPending).toBe(true)
+    let thrown: unknown
+    await act(async () => { await result.current.linkProject('proj-new').catch((e) => { thrown = e }) })
+    return { result, qc, mock, thrown }
+  }
+
+  it('INSERT がエラーを返したとき: 楽観行を戻し、取得を再開して DB の結びつきを出す（空配列を確定させない）', async () => {
+    const { result, mock, thrown } = await failDuringFirstLoad(() => ({ data: null, error: { code: '42501', message: 'rls' } }))
+    expect(thrown).toBeTruthy()
+    await waitFor(() => expect(result.current.links.map((r) => r.id)).toEqual(['a']))
+    expect(mock.calls.filter(isRead).length).toBeGreaterThanOrEqual(2)
+    expect(result.current.pendingIds.size).toBe(0)
+  })
+
+  it('INSERT が通信例外で落ちたとき: 同じく楽観行を戻し、取得を再開する', async () => {
+    const { result, mock, thrown } = await failDuringFirstLoad(() => Promise.reject(new Error('network down')))
+    expect(thrown).toBeInstanceOf(Error)
+    await waitFor(() => expect(result.current.links.map((r) => r.id)).toEqual(['a']))
+    expect(mock.calls.filter(isRead).length).toBeGreaterThanOrEqual(2)
+    expect(result.current.pendingIds.size).toBe(0)
+  })
+
+  it('一覧を読めたあとの失敗では、行を戻すだけで取り直しは走らせない（古い印だけ付ける）', async () => {
+    const mock = setup([link({ id: 'a' })], () => Promise.reject(new Error('network down')))
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.links).toHaveLength(1))
+    const readsBefore = mock.calls.filter(isRead).length
+    await act(async () => { await result.current.linkProject('proj-new').catch(() => {}) })
+    expect(result.current.links.map((r) => r.id)).toEqual(['a'])
+    expect(mock.calls.filter(isRead)).toHaveLength(readsBefore)
+    expect(qc.getQueryState(crmQueryKeys.accountProjects(SPACE, ACC))?.isInvalidated).toBe(true)
+  })
+})
+
 describe('useCrmAccountProjects — 外す（楽観的）', () => {
   it('通信の前に消える。delete を id で送る', async () => {
     const d = deferred()
@@ -184,6 +235,35 @@ describe('useCrmAccountProjects — 追加の反映中は外せない・0 行の
     await act(async () => { d.resolve({ data: added, error: null }); await p })
     await waitFor(() => expect(result.current.pendingIds.has(added.id)).toBe(false))
     await act(async () => { await result.current.unlinkProject(added.id) })
+    expect(writes(mock).filter((c) => hasOp(c, 'delete'))).toHaveLength(1)
+  })
+
+  it('追加の返事を待つ間にフックを作り直しても（別の CRM ページへ行って同じ取引先を開き直す）、その行は外せない。delete も送らない', async () => {
+    const d = deferred()
+    const mock = setup([link({ id: 'a' })], (call) => (hasOp(call, 'insert') ? d.promise : { data: [{ id: 'x' }], error: null }))
+    // 開き直しで取り直しが走らない（キャッシュが新しい）ときの話。取り直しが走れば、楽観行は DB の一覧で置き換わる
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+    const first = render(qc)
+    await waitFor(() => expect(first.result.current.links).toHaveLength(1))
+
+    let p: Promise<unknown> = Promise.resolve()
+    act(() => { p = first.result.current.linkProject('proj-new') })
+    await waitFor(() => expect(first.result.current.links).toHaveLength(2))
+    const added = first.result.current.links[1]
+    first.unmount()
+
+    // 同じ QueryClient で、同じ取引先を開き直す（別のインスタンス）
+    const second = render(qc)
+    await waitFor(() => expect(second.result.current.links).toHaveLength(2))
+    expect(second.result.current.pendingIds.has(added.id)).toBe(true)
+    await act(async () => { await expect(second.result.current.unlinkProject(added.id)).rejects.toThrow() })
+    expect(writes(mock).filter((c) => hasOp(c, 'delete'))).toHaveLength(0)
+    expect(cached(qc).map((r) => r.id)).toEqual(['a', added.id])
+
+    // 返事が来れば（フックが作り直されていても）印は外れ、外せる
+    await act(async () => { d.resolve({ data: added, error: null }); await p })
+    await waitFor(() => expect(second.result.current.pendingIds.has(added.id)).toBe(false))
+    await act(async () => { await second.result.current.unlinkProject(added.id) })
     expect(writes(mock).filter((c) => hasOp(c, 'delete'))).toHaveLength(1)
   })
 
