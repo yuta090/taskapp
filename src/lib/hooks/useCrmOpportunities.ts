@@ -16,7 +16,8 @@ import type {
   CrmOpportunityStage,
   CrmOpportunityUpdate,
 } from '@/types/database'
-import { CRM_ROW_MISSING_MESSAGE, CrmUpdateSkipped, revertUnchanged, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
+import { CRM_ROW_MISSING_MESSAGE, CrmUpdateSkipped, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
+import { claimWrite, failWrite, succeedWrite } from '@/lib/crm/pendingWrites'
 
 /**
  * 商談を読む上限。10,000 件までを手元に持ち、見方・検索・絞り込みは手元の全件に対して行う。
@@ -372,9 +373,13 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
         return [next, ...rows.filter((r) => r.id !== id)]
       })
 
+      // 同じ行への保存が重なったとき、失敗で戻す値を送った順で決める（値の見比べでは同じ値の後の保存を消す）
+      const writeToken = appliedRef.row ? claimWrite('crm_opportunities', id, previous) : null
+
       const revert = () => {
-        const mine = appliedRef.row
-        patchList((rows) => rows.map((r) => (r.id === id && mine ? revertUnchanged(r, mine, previous) : r)))
+        if (writeToken === null) return
+        const back = failWrite<CrmOpportunity>('crm_opportunities', id, writeToken)
+        patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...back } : r)))
       }
       let response: Awaited<ReturnType<typeof sendUpdate>>
       const sendUpdate = () => supabase.from('crm_opportunities').update(patch).eq('id', id).select('*').single()
@@ -394,6 +399,7 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
         revert()
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
       }
+      if (writeToken !== null) succeedWrite('crm_opportunities', id, writeToken)
 
       // 更新時刻などに加え、フェーズから DB が決めた値（確度・予想区分・完了・受注）も取り込む。
       // 確度・予想区分はフェーズを直したときだけ（ほかの更新の返事で、別の更新の確度を戻さない）

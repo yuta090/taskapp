@@ -94,16 +94,4 @@ export class CrmUpdateSkipped extends Error {
   }
 }
 
-/**
- * 保存に失敗したとき、楽観更新で入れた値を直す前に戻す。ただし、いまも自分が入れた値のままの項目だけ
- * （あとから同じ行に別の変更が入っていたら、その値を前の値で消さない）
- */
-export function revertUnchanged<T extends object>(row: T, applied: Partial<T>, previous: Partial<T>): T {
-  const next = { ...row }
-  for (const key of Object.keys(previous) as Array<keyof T>) {
-    if (Object.is(row[key], applied[key])) next[key] = previous[key] as T[keyof T]
-  }
-  return next
-}
-
 export const CRM_ROW_MISSING_MESSAGE = '一覧に無い行は変えられません（一覧を読み直してください）'

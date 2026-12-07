@@ -100,8 +100,9 @@ export function CrmBulkBar({
     try {
       const { succeeded, failed, skipped } = await runBulkUpdate(
         ids,
-        // 更新関数の中で前の保存を待つ行もあるので、送る直前にもう一度確かめてもらう
-        (id) => update(id, { requireRow: true, shouldSend: () => stillTargeted(id) }),
+        // 更新関数の中で前の保存を待つ行もあるので、送る直前にバーが残っているか確かめてもらう。
+        // 選択とは照らさない（この変更の楽観更新で絞り込みから外れた行まで止めてしまうため）。選択は呼ぶ前の shouldRun で見る
+        (id) => update(id, { requireRow: true, shouldSend: () => mounted.current }),
         { shouldRun: stillTargeted }
       )
       if (succeeded.length > 0) {

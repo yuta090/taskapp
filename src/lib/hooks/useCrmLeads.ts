@@ -11,7 +11,8 @@ import { buildContactName, buildContactPhoneDigits, nullIfBlank } from '@/lib/cr
 import { convertedLeadStatusOf, defaultLeadStatusOf } from '@/lib/crm/leadFields'
 import { todayJstYmd } from '@/lib/crm/followUp'
 import type { CrmLead, CrmLeadInsert, CrmLeadStatus, CrmLeadUpdate } from '@/types/database'
-import { CrmUpdateSkipped, revertUnchanged, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
+import { CrmUpdateSkipped, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
+import { claimWrite, failWrite, succeedWrite } from '@/lib/crm/pendingWrites'
 
 /**
  * 未変換のリード・取引開始済みのリードを、それぞれ読む上限。5,000 件までを手元に持ち、
@@ -314,7 +315,7 @@ export function useCrmLeads({ spaceId, orgId, meId = null, enabled = true, inclu
 
       const now = localTimestamp()
       // 直した行は先頭へ（読み込みの並び＝updated_at の新しい順に合わせる）
-      // 手元へ入れた行（失敗して戻すとき、あとから別の変更が入った項目を見分ける比べ元）
+      // 手元へ入れた行（入れられたときだけ、失敗で戻す値を覚える）
       const appliedRef: { row: CrmLead | null } = { row: null }
       patchList((rows) => {
         const target = rows.find((r) => r.id === id)
@@ -324,6 +325,9 @@ export function useCrmLeads({ spaceId, orgId, meId = null, enabled = true, inclu
         return [next, ...rows.filter((r) => r.id !== id)]
       })
 
+      // 同じ行への保存が重なったとき、失敗で戻す値を送った順で決める（値の見比べでは同じ値の後の保存を消す）
+      const writeToken = appliedRef.row ? claimWrite('crm_leads', id, previous) : null
+
       const { data: updated, error: err } = await supabase
         .from('crm_leads')
         .update(patch)
@@ -332,10 +336,13 @@ export function useCrmLeads({ spaceId, orgId, meId = null, enabled = true, inclu
         .single()
 
       if (err) {
-        const mine = appliedRef.row
-        patchList((rows) => rows.map((r) => (r.id === id && mine ? revertUnchanged(r, mine, previous) : r)))
+        if (writeToken !== null) {
+          const back = failWrite<CrmLead>('crm_leads', id, writeToken)
+          patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...back } : r)))
+        }
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
       }
+      if (writeToken !== null) succeedWrite('crm_leads', id, writeToken)
 
       const serverOwned = pickServerOwned(updated as CrmLead)
       patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...serverOwned } : r)))

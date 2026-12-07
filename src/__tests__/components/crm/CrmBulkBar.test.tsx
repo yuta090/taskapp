@@ -197,6 +197,36 @@ describe('CrmBulkBar', () => {
     release()
   })
 
+  it('更新関数に渡す shouldSend は、行が選択から外れても true のまま（自分の変更で絞り込みから外れた行を止めない）', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => {
+      release = r
+    })
+    const seen: Array<() => boolean> = []
+    const updateOwner = vi.fn((_id: string, _owner: string, options: { shouldSend?: () => boolean }) => {
+      if (options.shouldSend) seen.push(options.shouldSend)
+      return gate
+    })
+    const props: React.ComponentProps<typeof CrmBulkBar> = {
+      selectedIds: ['a'],
+      visibleCount: 1,
+      allChecked: true,
+      onToggleAll: vi.fn(),
+      onExit: vi.fn(),
+      onDeselect: vi.fn(),
+      onBusyChange: vi.fn(),
+      owners,
+      updateOwner,
+    }
+    const { rerender } = render(<CrmBulkBar {...props} />)
+    fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: 'u1' } })
+    await waitFor(() => expect(seen).toHaveLength(1))
+    // 担当を変えた楽観更新で、「担当 → 自分」の絞り込みから行が外れた
+    rerender(<CrmBulkBar {...props} selectedIds={[]} visibleCount={0} allChecked={false} />)
+    expect(seen[0]()).toBe(true)
+    release()
+  })
+
   it('1 件も選んでいないときは変えられない', () => {
     renderBar({ selectedIds: [] })
     expect(screen.getByRole('combobox', { name: '担当をまとめて変える' })).toBeDisabled()

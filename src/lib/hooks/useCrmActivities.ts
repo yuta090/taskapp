@@ -18,7 +18,8 @@ import type {
   CrmOpportunity,
   CrmTaskStatus,
 } from '@/types/database'
-import { CRM_ROW_MISSING_MESSAGE, CrmUpdateSkipped, revertUnchanged, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
+import { CRM_ROW_MISSING_MESSAGE, CrmUpdateSkipped, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
+import { claimWrite, failWrite, succeedWrite } from '@/lib/crm/pendingWrites'
 
 /**
  * 活動を読む上限。10,000 件までを手元に持ち、見方・絞り込みは手元の全件に対して行う。
@@ -451,7 +452,7 @@ export function useCrmActivities({
       const statuses = statusesNow()
       const now = localTimestamp()
       // 並び（作った新しい順）は変えない。直した行をその場で差し替える（未完了の一覧は、完了にすると外れ、戻すと入る）
-      // 手元へ入れた行（失敗して戻すとき、あとから別の変更が入った項目を見分ける比べ元）
+      // 手元へ入れた行（入れられたときだけ、失敗で戻す値を覚える）
       const appliedRef: { row: CrmActivity | null } = { row: null }
       replaceRow(id, (r) => {
         const next = withDerivedActivity(r, patch, statuses, now)
@@ -465,6 +466,9 @@ export function useCrmActivities({
         return row
       })
 
+      // 同じ行への保存が重なったとき、失敗で戻す値を送った順で決める（値の見比べでは同じ値の後の保存を消す）
+      const writeToken = appliedRef.row ? claimWrite('crm_activities', id, previous) : null
+
       const { data: updated, error: err } = await supabase
         .from('crm_activities')
         .update(patch)
@@ -473,10 +477,13 @@ export function useCrmActivities({
         .single()
 
       if (err) {
-        const mine = appliedRef.row
-        replaceRow(id, (r) => (mine ? revertUnchanged(r, mine, previous) : r))
+        if (writeToken !== null) {
+          const back = failWrite<CrmActivity>('crm_activities', id, writeToken)
+          replaceRow(id, (r) => ({ ...r, ...back }))
+        }
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
       }
+      if (writeToken !== null) succeedWrite('crm_activities', id, writeToken)
 
       const serverOwned = pickServerOwned(updated as CrmActivity)
       replaceRow(id, (r) => ({ ...r, ...serverOwned }))

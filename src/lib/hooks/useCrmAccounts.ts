@@ -9,7 +9,8 @@ import { crmQueryKeys } from '@/lib/crm/queryKeys'
 import { syncActivitiesAfterAccountDelete } from '@/lib/crm/activityCache'
 import { localTimestamp } from '@/lib/crm/time'
 import type { CrmAccount, CrmAccountInsert, CrmAccountUpdate, CrmContact } from '@/types/database'
-import { CRM_ROW_MISSING_MESSAGE, CrmUpdateSkipped, revertUnchanged, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
+import { CRM_ROW_MISSING_MESSAGE, CrmUpdateSkipped, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
+import { claimWrite, failWrite, succeedWrite } from '@/lib/crm/pendingWrites'
 
 /**
  * 取引先を読む上限。5,000 件までを手元に持ち、検索・絞り込みは手元の全件に対して行う。
@@ -214,7 +215,7 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
       for (const key of keys) (previous as Record<string, unknown>)[key] = current[key as keyof CrmAccount]
 
       const now = localTimestamp()
-      // 手元へ入れた行（失敗して戻すとき、あとから別の変更が入った項目を見分ける比べ元）
+      // 手元へ入れた行（入れられたときだけ、失敗で戻す値を覚える）
       const appliedRef: { row: CrmAccount | null } = { row: null }
       // 直した行は先頭へ（読み込みの並び＝updated_at の新しい順に合わせる）
       patchList((rows) => {
@@ -225,6 +226,9 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
         return [next, ...rows.filter((r) => r.id !== id)]
       })
 
+      // 同じ行への保存が重なったとき、失敗で戻す値を送った順で決める（値の見比べでは同じ値の後の保存を消す）
+      const writeToken = appliedRef.row ? claimWrite('crm_accounts', id, previous) : null
+
       const { data: updated, error: err } = await supabase
         .from('crm_accounts')
         .update(patch)
@@ -233,10 +237,13 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
         .single()
 
       if (err) {
-        const mine = appliedRef.row
-        patchList((rows) => rows.map((r) => (r.id === id && mine ? revertUnchanged(r, mine, previous) : r)))
+        if (writeToken !== null) {
+          const back = failWrite<CrmAccount>('crm_accounts', id, writeToken)
+          patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...back } : r)))
+        }
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
       }
+      if (writeToken !== null) succeedWrite('crm_accounts', id, writeToken)
 
       const serverOwned = pickServerOwned(updated as CrmAccount)
       patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...serverOwned } : r)))

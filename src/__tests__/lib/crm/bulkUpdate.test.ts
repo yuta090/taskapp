@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { runBulkUpdate, CrmUpdateSkipped, revertUnchanged } from '@/lib/crm/bulkUpdate'
+import { runBulkUpdate, CrmUpdateSkipped } from '@/lib/crm/bulkUpdate'
 
 function deferred() {
   let resolve!: () => void
@@ -109,14 +109,5 @@ describe('runBulkUpdate — 更新関数が送る直前にやめたとき', () =
       if (id === 'b') throw new CrmUpdateSkipped()
     })
     expect(result).toEqual({ succeeded: ['a'], failed: [], skipped: ['b'] })
-  })
-})
-
-describe('revertUnchanged', () => {
-  it('自分が入れた値のままの項目だけ、直す前に戻す（あとから別の変更が入った項目は残す）', () => {
-    const row = { id: 'a', owner_id: 'C', name: '新しい名前', phone: '03' }
-    const applied = { owner_id: 'B', name: '新しい名前' }
-    const previous = { owner_id: 'A', name: '元の名前' }
-    expect(revertUnchanged(row, applied, previous)).toEqual({ id: 'a', owner_id: 'C', name: '元の名前', phone: '03' })
   })
 })

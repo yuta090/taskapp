@@ -510,6 +510,38 @@ describe('useCrmAccounts — 同じ行の変更が重なったとき', () => {
   })
 })
 
+describe('useCrmAccounts — 同じ行の変更が重なったとき（同じ値）', () => {
+  it('先に送った変更が後から失敗しても、同じ値で成功したあとの変更を消さない', async () => {
+    const first = deferred()
+    let updates = 0
+    setup((call) => {
+      if (hasOp(call, 'update')) {
+        updates += 1
+        return updates === 1 ? first.promise : { data: account({ id: 'a', owner_id: 'B' }), error: null }
+      }
+      return { data: [account({ id: 'a', owner_id: 'A' })], error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(1))
+
+    let b: Promise<void> | undefined
+    act(() => {
+      b = result.current.updateAccount('a', { owner_id: 'B' })
+      b.catch(() => {})
+    })
+    await waitFor(() => expect(updates).toBe(1))
+    await act(async () => {
+      await result.current.updateAccount('a', { owner_id: 'B' })
+    })
+    first.resolve({ data: null, error: new Error('boom') })
+    await act(async () => {
+      await expect(b).rejects.toThrow('boom')
+    })
+    expect(result.current.accounts[0].owner_id).toBe('B')
+  })
+})
+
 describe('useCrmAccounts — まとめて変更から呼ぶとき（shouldSend）', () => {
   it('送る直前に shouldSend が false なら、書かずに CrmUpdateSkipped で断り、表示も変えない', async () => {
     const mock = setup(() => ({ data: [account({ id: 'a', owner_id: 'A' })], error: null }))
