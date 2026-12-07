@@ -342,6 +342,8 @@ const idsShown = () => OPPS.filter((o) => screen.queryByTestId(`crm-opportunity-
 
 beforeEach(() => {
   vi.clearAllMocks()
+  // 並べ方はブラウザの URL を正本に読むので、前のテストで書いた ?sort= を消す
+  window.history.replaceState(null, '', '/')
   searchCalls.length = 0
   searchState.data = undefined
   searchState.hasMore = false
@@ -522,7 +524,7 @@ describe('OpportunitiesClient — 見出しで並べ替え', () => {
   })
 
   it('?sort= の URL から開くと、その順で出る', () => {
-    searchParamsRef.current = new URLSearchParams('sort=amount')
+    window.history.replaceState(null, '', '/?sort=amount')
     setup()
     expect(domRowIds()).toEqual(['p2', 'p1'])
     expect(screen.getByTestId('crm-sort-amount').getAttribute('aria-label')).toContain('昇順で並べています')
@@ -531,7 +533,7 @@ describe('OpportunitiesClient — 見出しで並べ替え', () => {
   })
 
   it('知らない列名の ?sort= は無視して、読み込んだ順', () => {
-    searchParamsRef.current = new URLSearchParams('sort=bogus')
+    window.history.replaceState(null, '', '/?sort=bogus')
     setup()
     expect(domRowIds()).toEqual(['p1', 'p2'])
   })

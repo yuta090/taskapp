@@ -233,6 +233,8 @@ const rowIds = (all: CrmLead[]) => all.filter((l) => screen.queryByTestId(`crm-l
 
 beforeEach(() => {
   vi.clearAllMocks()
+  // 並べ方はブラウザの URL を正本に読むので、前のテストで書いた ?sort= を消す
+  window.history.replaceState(null, '', '/')
   searchCalls.length = 0
   searchState.data = undefined
   searchState.hasMore = false
@@ -360,7 +362,7 @@ describe('LeadsClient — 見出しで並べ替え', () => {
   })
 
   it('?sort= の URL から開くと、その順で出る', () => {
-    searchParamsRef.current = new URLSearchParams('sort=-created')
+    window.history.replaceState(null, '', '/?sort=-created')
     setup()
     expect(domRowIds()).toEqual(['l3', 'l1', 'l2'])
     expect(screen.getByTestId('crm-sort-created').getAttribute('aria-label')).toContain('降順で並べています')
@@ -369,7 +371,7 @@ describe('LeadsClient — 見出しで並べ替え', () => {
   })
 
   it('知らない列名の ?sort= は無視して、読み込んだ順', () => {
-    searchParamsRef.current = new URLSearchParams('sort=bogus')
+    window.history.replaceState(null, '', '/?sort=bogus')
     setup()
     expect(domRowIds()).toEqual(['l1', 'l2', 'l3'])
   })
