@@ -14,6 +14,9 @@ interface CrossAccountsClientProps {
 }
 
 const NO_ACCESS_MESSAGE = '権限がありません（組織の管理者に依頼してください）'
+const TRUNCATED_MESSAGE = '一部のプロジェクトで件数の上限に達したため、すべては表示していません'
+/** 上限に達した space では、見つからなくても「なし」とは言えない */
+const OUT_OF_RANGE = '取得範囲内にはありません'
 const SKELETON_ROWS = 6
 const ROW_HEIGHT = 44
 
@@ -48,7 +51,7 @@ function CompanyDetail({ orgId, company }: { orgId: string; company: CrossCompan
                 <dt className="text-gray-500">未完了の商談</dt>
                 <dd>
                   {opportunities.length === 0 ? (
-                    <span className="text-gray-400">なし</span>
+                    <span className="text-gray-400">{detail.opportunitiesTruncated ? OUT_OF_RANGE : 'なし'}</span>
                   ) : (
                     <ul>
                       {opportunities.map((o) => (
@@ -68,7 +71,7 @@ function CompanyDetail({ orgId, company }: { orgId: string; company: CrossCompan
                       {nextTodo.activity_date && <span className="ml-2 tabular-nums text-gray-500">{nextTodo.activity_date}</span>}
                     </>
                   ) : (
-                    <span className="text-gray-400">なし</span>
+                    <span className="text-gray-400">{detail.openActivitiesTruncated ? OUT_OF_RANGE : 'なし'}</span>
                   )}
                 </dd>
               </dl>
@@ -129,7 +132,7 @@ function CompanyRow({
 }
 
 export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
-  const { status, companies, hasError, retry } = useCrmCrossAccounts(orgId)
+  const { status, companies, hasError, isLoadingMore, truncated, retry } = useCrmCrossAccounts(orgId)
   const [query, setQuery] = useState('')
   const visible = useMemo(() => filterCompanies(companies, query), [companies, query])
 
@@ -146,12 +149,14 @@ export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
 
   // 行を開くと高さが変わるので、描いた行の高さを measureElement で測る
   const scrollRef = useRef<HTMLDivElement>(null)
+  // 毎レンダー新しい関数を渡すと、仮想化が全行のキーを引き直す。visible が変わるときだけ作り直す
+  const getItemKey = useCallback((index: number) => visible[index]?.key ?? index, [visible])
   const virtualizer = useVirtualizer({
     count: visible.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_HEIGHT,
     overscan: 12,
-    getItemKey: (index) => visible[index]?.key ?? index,
+    getItemKey,
   })
 
   const denied = status === 'disabled' || status === 'noAccess'
@@ -192,8 +197,15 @@ export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
 
           {status === 'ready' && (
             <div className="flex items-center gap-4 px-4 py-1.5 border-b border-gray-100 text-xs text-gray-500">
-              <span className="tabular-nums">{visible.length} 社</span>
+              <span className="tabular-nums">
+                {visible.length} 社{truncated ? '以上' : ''}
+              </span>
+              {isLoadingMore && <span className="text-gray-400">ほかのプロジェクトを読み込み中...</span>}
             </div>
+          )}
+
+          {truncated && status === 'ready' && (
+            <div className="px-4 py-2 border-b border-gray-100 text-xs text-gray-600">{TRUNCATED_MESSAGE}</div>
           )}
 
           {hasError && status === 'ready' && (

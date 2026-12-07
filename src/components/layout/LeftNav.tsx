@@ -57,6 +57,7 @@ import { resetInternalOnboarding } from '@/components/onboarding/InternalOnboard
 import { resetSetupChecklist } from '@/components/onboarding/SetupChecklist'
 import { useHydrated } from '@/lib/hooks/useHydrated'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
+import { useCrmCrossSpaces } from '@/lib/hooks/useCrmCrossSpaces'
 import { isCrmEnabledForOrg } from '@/lib/crm/access'
 
 const STORAGE_KEY = 'taskapp:sidebar:internal:collapsed'
@@ -213,7 +214,8 @@ function CrmSubNavItem({
 }
 
 /**
- * 「顧客（横断）」の入口（事務所の節）。許可リストの組織で、チェックのある space が 2 つ以上ある人にだけ出す。
+ * 「顧客（横断）」の入口（事務所の節）。許可リストの組織で、チェックのある space（この組織・アーカイブしていない）が
+ * 2 つ以上ある人にだけ出す。画面（顧客（横断））の対象と同じ数え方。
  * 1 つだけなら、その space の「営業」で足りるため出さない。読み込み中は出さない。
  */
 function CrmCrossNavItem({
@@ -230,7 +232,11 @@ function CrmCrossNavItem({
   onNavigate?: (href: string) => void
 }) {
   const { rows, isPending } = useCrmAccessMine(orgId)
-  if (isPending || rows.length < 2) return null
+  const spaceIds = useMemo(() => rows.map((r) => r.space_id), [rows])
+  // 2 つ未満なら数えるまでもない（space の名前も取りに行かない）
+  const { info } = useCrmCrossSpaces(orgId, spaceIds, !isPending && rows.length >= 2)
+  if (isPending || !info) return null
+  if (spaceIds.filter((id) => info.get(id)?.ok).length < 2) return null
   const href = `/${orgId}/crm/accounts`
   return (
     <NavItem

@@ -22,12 +22,24 @@ const ENTITY_WORDS = [
   '(名)',
 ]
 
-/** 全角半角・大文字小文字・空白をそろえ、法人格（前・後・略記）を外した名前 */
+/** 全角半角・大文字小文字・空白をそろえ、先頭と末尾の法人格（前・後・略記）を外した名前。名前の途中の語は残す */
 export function normalizeCompanyName(name: string): string {
   // NFKC で全角英数・全角かっこ・㈱ を半角の形にそろえる
   const base = name.normalize('NFKC').toLowerCase().replace(/\s+/g, '')
   let out = base
-  for (const word of ENTITY_WORDS) out = out.split(word).join('')
+  // 先頭・末尾の法人格だけを、動かなくなるまで外す（「株式会社東京（株）事業部」と「株式会社東京事業部」は別の会社）
+  for (let changed = true; changed; ) {
+    changed = false
+    for (const word of ENTITY_WORDS) {
+      if (out.length > word.length && out.startsWith(word)) {
+        out = out.slice(word.length)
+        changed = true
+      } else if (out.length > word.length && out.endsWith(word)) {
+        out = out.slice(0, out.length - word.length)
+        changed = true
+      }
+    }
+  }
   // 法人格だけの名前は、外すと空になるので元のまま使う
   return out || base
 }

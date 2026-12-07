@@ -6,9 +6,10 @@ import { ActiveOrgContext, type ActiveOrgContextValue } from '@/lib/org/ActiveOr
 
 /** 左メニューの「営業」: 許可リストの組織で、この space にチェックがある人にだけ出す */
 
-const { mockEnabled, mockMine } = vi.hoisted(() => ({
+const { mockEnabled, mockMine, mockCrossSpaces } = vi.hoisted(() => ({
   mockEnabled: vi.fn(() => true),
   mockMine: vi.fn(),
+  mockCrossSpaces: vi.fn(),
 }))
 
 vi.mock('next/navigation', () => ({
@@ -24,6 +25,9 @@ vi.mock('@/lib/hooks/useCrmAccess', () => ({
     const r = rows.find((x) => x.space_id === spaceId)
     return { canRead: !!r, canWrite: !!r?.can_write }
   },
+}))
+vi.mock('@/lib/hooks/useCrmCrossSpaces', () => ({
+  useCrmCrossSpaces: (...a: unknown[]) => mockCrossSpaces(...a),
 }))
 vi.mock('@/lib/hooks/useUnreadNotificationCount', () => ({
   useUnreadNotificationCount: () => ({ count: 0, pendingCount: 0, loading: false, error: null, refresh: vi.fn() }),
@@ -71,6 +75,12 @@ beforeEach(() => {
   vi.clearAllMocks()
   mockEnabled.mockReturnValue(true)
   mockMine.mockReturnValue({ rows: [{ space_id: 'space1', can_write: false }], isPending: false, isLoadingError: false })
+  // 既定: チェックのある space はすべて、この組織のアーカイブしていない space
+  mockCrossSpaces.mockImplementation((_orgId: string, ids: string[]) => ({
+    info: new Map(ids.map((id) => [id, { name: id, ok: true }])),
+    isLoadingError: false,
+    retry: vi.fn(),
+  }))
 })
 
 describe('LeftNav — 「営業」の入口', () => {
@@ -135,5 +145,33 @@ describe('LeftNav — 「顧客（横断）」の入口（事務所の節）', (
     renderNav()
     expect(screen.queryByRole('link', { name: /顧客（横断）/ })).toBeNull()
     expect(mockMine).not.toHaveBeenCalled()
+  })
+
+  it('チェックが 2 つあっても、アーカイブ済み・別の組織の space を除いて 1 つ以下なら出ない（画面と同じ対象）', () => {
+    mockMine.mockReturnValue({ rows: two, isPending: false, isLoadingError: false })
+    mockCrossSpaces.mockReturnValue({
+      info: new Map([
+        ['space1', { name: 'A', ok: true }],
+        ['space2', { name: 'B', ok: false }],
+      ]),
+      isLoadingError: false,
+      retry: vi.fn(),
+    })
+    renderNav()
+    expect(screen.queryByRole('link', { name: /顧客（横断）/ })).toBeNull()
+  })
+
+  it('space の名前（対象かどうか）が読み込み中は出さない', () => {
+    mockMine.mockReturnValue({ rows: two, isPending: false, isLoadingError: false })
+    mockCrossSpaces.mockReturnValue({ info: null, isLoadingError: false, retry: vi.fn() })
+    renderNav()
+    expect(screen.queryByRole('link', { name: /顧客（横断）/ })).toBeNull()
+  })
+
+  it('チェックが 2 つ未満のときは space の名前を取りに行かない（enabled=false）', () => {
+    renderNav()
+    const calls = mockCrossSpaces.mock.calls
+    expect(calls.length).toBeGreaterThan(0)
+    expect(calls.every((c) => c[2] === false)).toBe(true)
   })
 })

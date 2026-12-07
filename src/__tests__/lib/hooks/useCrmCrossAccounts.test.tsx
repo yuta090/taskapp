@@ -8,9 +8,6 @@ import { crmQueryKeys } from '@/lib/crm/queryKeys'
 const mocks = vi.hoisted(() => ({
   client: null as unknown,
   enabled: true,
-  spaces: [] as Array<{ id: string; name: string; orgId: string; archivedAt: string | null }>,
-  spacesState: { isPending: false, isLoadingError: false },
-  spacesArgs: [] as unknown[],
 }))
 
 vi.mock('@/lib/supabase/client', () => ({ createClient: () => mocks.client }))
@@ -20,12 +17,6 @@ vi.mock('@/lib/supabase/cached-auth', () => ({
 vi.mock('@/lib/crm/access', async (orig) => ({
   ...(await orig<typeof import('@/lib/crm/access')>()),
   isCrmEnabledForOrg: () => mocks.enabled,
-}))
-vi.mock('@/lib/hooks/useUserSpaces', () => ({
-  useUserSpaces: (...args: unknown[]) => {
-    mocks.spacesArgs.push(args[0])
-    return { spaces: mocks.spacesState.isPending ? [] : mocks.spaces, refetch: vi.fn(), ...mocks.spacesState }
-  },
 }))
 
 import { useCrmCrossAccounts, useCrmCompanyDetails } from '@/lib/hooks/useCrmCrossAccounts'
@@ -37,19 +28,40 @@ function acc(id: string, space: string, name: string, corporate_number: string |
   return { id, space_id: space, name, corporate_number, archived_at: null, updated_at: '2026-12-01T00:00:00Z' }
 }
 
+type SpaceRow = { id: string; name: string; org_id: string; archived_at: string | null }
 let mine: Array<{ space_id: string; can_write: boolean }> = []
+let spaceRows: SpaceRow[] = []
 let accountsBySpace: Record<string, unknown[]> = {}
 let failAccountsFor: string | null = null
+let failAccountsAll = false
+/** 取引先の取得をこの space だけ、resolve するまで止める */
+let holdAccountsFor: Partial<Record<string, Promise<void>>> = {}
+/** 自分のチェックの取得を、resolve するまで止める・失敗させる */
+let holdMine: Promise<void> | null = null
+let failMine = false
 
-function setup(extra?: (call: RecordedCall) => Result | undefined) {
+function setup(extra?: (call: RecordedCall) => Result | Promise<Result> | undefined) {
   const mock = makeSupabaseMock((call) => {
     const x = extra?.(call)
     if (x) return x
-    if (call.table === 'crm_space_access') return { data: mine, error: null }
+    if (call.table === 'crm_space_access') {
+      return (async () => {
+        if (holdMine) await holdMine
+        if (failMine) return { data: null, error: new Error('mine boom') }
+        return { data: mine, error: null }
+      })()
+    }
+    if (call.table === 'spaces') {
+      const ids = (opArgs(call, 'in') ?? [])[1] as string[]
+      return { data: spaceRows.filter((r) => ids.includes(r.id)), error: null }
+    }
     if (call.table === 'crm_accounts') {
       const spaceId = (opArgs(call, 'eq') as string[])[1]
-      if (failAccountsFor === spaceId) return { data: null, error: new Error('boom') }
-      return { data: accountsBySpace[spaceId] ?? [], error: null }
+      return (async () => {
+        if (holdAccountsFor[spaceId]) await holdAccountsFor[spaceId]
+        if (failAccountsAll || failAccountsFor === spaceId) return { data: null, error: new Error('boom') }
+        return { data: accountsBySpace[spaceId] ?? [], error: null }
+      })()
     }
     return { data: [], error: null }
   })
@@ -57,9 +69,17 @@ function setup(extra?: (call: RecordedCall) => Result | undefined) {
   return mock
 }
 
-function newClient() {
-  return new QueryClient({ defaultOptions: { queries: { retry: false } } })
+function newClient(staleTime = 0) {
+  return new QueryClient({ defaultOptions: { queries: { retry: false, staleTime } } })
 }
+function deferred() {
+  let resolve!: () => void
+  const promise = new Promise<void>((r) => {
+    resolve = r
+  })
+  return { promise, resolve }
+}
+const spaceRow = (id: string, name: string, org_id = ORG, archived_at: string | null = null): SpaceRow => ({ id, name, org_id, archived_at })
 function wrap(qc: QueryClient) {
   return function Wrapper({ children }: { children: React.ReactNode }) {
     return <QueryClientProvider client={qc}>{children}</QueryClientProvider>
@@ -70,13 +90,10 @@ const spaceOf = (call: RecordedCall) => (call.ops.find((o) => o.op === 'eq')?.ar
 
 beforeEach(() => {
   mocks.enabled = true
-  mocks.spaces = [
-    { id: 's1', name: '営業A', orgId: ORG, archivedAt: null },
-    { id: 's2', name: '営業B', orgId: ORG, archivedAt: null },
-    { id: 's3', name: '営業C', orgId: ORG, archivedAt: null },
-  ]
-  mocks.spacesState = { isPending: false, isLoadingError: false }
-  mocks.spacesArgs = []
+  spaceRows = [spaceRow('s1', '営業A'), spaceRow('s2', '営業B'), spaceRow('s3', '営業C')]
+  holdAccountsFor = {}
+  holdMine = null
+  failMine = false
   mine = [
     { space_id: 's1', can_write: false },
     { space_id: 's2', can_write: true },
@@ -87,6 +104,7 @@ beforeEach(() => {
     s3: [acc('c1', 's3', '秘密の会社')],
   }
   failAccountsFor = null
+  failAccountsAll = false
 })
 
 describe('useCrmCrossAccounts', () => {
@@ -135,66 +153,89 @@ describe('useCrmCrossAccounts', () => {
   })
 
   it('別の組織の space・アーカイブ済みの space は対象にしない', async () => {
-    mocks.spaces = [
-      { id: 's1', name: '営業A', orgId: ORG, archivedAt: null },
-      { id: 's2', name: '営業B', orgId: 'other-org', archivedAt: null },
-    ]
-    const mock = setup()
+    spaceRows = [spaceRow('s1', '営業A'), spaceRow('s2', '営業B', 'other-org')]
+    setup()
     const qc = newClient()
     const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
     await waitFor(() => expect(result.current.status).toBe('ready'))
-    expect(accountCalls(mock).map(spaceOf)).toEqual(['s1'])
-  })
-
-  it('space の一覧は LeftNav と同じキャッシュ（includeArchived: true）で読み、アーカイブ済みは手元で除く', async () => {
-    mocks.spaces = [
-      { id: 's1', name: '営業A', orgId: ORG, archivedAt: null },
-      { id: 's2', name: '営業B', orgId: ORG, archivedAt: '2026-11-01T00:00:00Z' },
-    ]
-    const mock = setup()
-    const qc = newClient()
-    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
-    await waitFor(() => expect(result.current.status).toBe('ready'))
-    expect(mocks.spacesArgs.every((a) => (a as { includeArchived?: boolean })?.includeArchived === true)).toBe(true)
-    expect(accountCalls(mock).map(spaceOf)).toEqual(['s1'])
+    // 取得は名前を待たずに始まるが、別の組織の space の会社は出さない
+    expect(result.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId))).toEqual(['s1'])
     expect(result.current.spaceCount).toBe(1)
   })
 
-  it('space の一覧が読み込み中でも、チェックのある space の取引先の取得は始まる（一覧を待たない）', async () => {
-    mocks.spacesState = { isPending: true, isLoadingError: false }
+  it('space の名前は、チェックの space_id 群を 1 本の select で読む。所属（space_memberships）は読まない', async () => {
+    spaceRows = [spaceRow('s1', '営業A'), spaceRow('s2', '営業B', ORG, '2026-11-01T00:00:00Z')]
     const mock = setup()
     const qc = newClient()
-    const { result, rerender } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    const spaceCalls = mock.calls.filter((c) => c.table === 'spaces')
+    expect(spaceCalls).toHaveLength(1)
+    expect(opArgs(spaceCalls[0], 'in')).toEqual(['id', ['s1', 's2']])
+    expect(mock.calls.some((c) => c.table === 'space_memberships')).toBe(false)
+    // アーカイブ済みは手元で除く
+    expect(result.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId))).toEqual(['s1'])
+    expect(result.current.spaceCount).toBe(1)
+  })
+
+  it('プロジェクトに所属していなくても（所属の一覧に無くても）、チェックのある space の会社は出て、権限なしにならない', async () => {
+    // 所属の一覧を経由しないので、space の行（spaces の RLS で読める）だけで名前が分かる
+    const mock = setup()
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(result.current.companies).toHaveLength(2)
+    expect(mock.calls.some((c) => c.table === 'space_memberships')).toBe(false)
+  })
+
+  it('space の名前が読み込み中でも、チェックのある space の取引先の取得は始まる（名前を待たない）', async () => {
+    const gate = deferred()
+    const mock = setup((call) => {
+      if (call.table === 'spaces') {
+        return gate.promise.then(() => ({ data: spaceRows, error: null }))
+      }
+      return undefined
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
     await waitFor(() => expect(accountCalls(mock).map(spaceOf).sort()).toEqual(['s1', 's2']))
     // 名前が分かるまでは読み込み中の扱いで、会社は出さない
+    await waitFor(() => expect(accountCalls(mock)).toHaveLength(2))
     expect(result.current.status).toBe('loading')
     expect(result.current.companies).toEqual([])
     expect(accountCalls(mock).map(spaceOf)).not.toContain('s3')
 
-    mocks.spacesState = { isPending: false, isLoadingError: false }
-    rerender()
+    gate.resolve()
     await waitFor(() => expect(result.current.status).toBe('ready'))
     await waitFor(() => expect(result.current.companies).toHaveLength(2))
-    // 一覧が来る前に始めた取得を、取り直さない（space ごとに 1 回）
+    // 名前が来る前に始めた取得を、取り直さない（space ごとに 1 回）
     expect(accountCalls(mock).map(spaceOf).sort()).toEqual(['s1', 's2'])
   })
 
-  it('先に取得を始めた space が、一覧が来たらアーカイブ済みだったとき、その会社は出さない', async () => {
-    mocks.spacesState = { isPending: true, isLoadingError: false }
-    mocks.spaces = [
-      { id: 's1', name: '営業A', orgId: ORG, archivedAt: null },
-      { id: 's2', name: '営業B', orgId: ORG, archivedAt: '2026-11-01T00:00:00Z' },
-    ]
-    const mock = setup()
+  it('先に取得を始めた space が、名前が来たらアーカイブ済みだったとき、その会社は出さない', async () => {
+    spaceRows = [spaceRow('s1', '営業A'), spaceRow('s2', '営業B', ORG, '2026-11-01T00:00:00Z')]
+    const gate = deferred()
+    const mock = setup((call) => {
+      if (call.table === 'spaces') return gate.promise.then(() => ({ data: spaceRows, error: null }))
+      return undefined
+    })
     const qc = newClient()
-    const { result, rerender } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
     await waitFor(() => expect(accountCalls(mock)).toHaveLength(2))
-    mocks.spacesState = { isPending: false, isLoadingError: false }
-    rerender()
+    gate.resolve()
     await waitFor(() => expect(result.current.status).toBe('ready'))
     expect(result.current.companies.map((c) => c.name)).toEqual(['株式会社ソレカラ'])
     expect(result.current.companies[0].entries.map((e) => e.spaceId)).toEqual(['s1'])
     expect(result.current.spaceCount).toBe(1)
+  })
+
+  it('許可リストにない組織では、space の名前も所属も取りに行かない', async () => {
+    mocks.enabled = false
+    const mock = setup()
+    const qc = newClient()
+    renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(mock.calls).toHaveLength(0)
   })
 
   it('読み込み中は loading。読み込み中に毎回新しい配列を返さない', async () => {
@@ -235,6 +276,156 @@ describe('useCrmCrossAccounts', () => {
   })
 })
 
+describe('useCrmCrossAccounts — 取り消されたチェックを復元したキャッシュから出さない', () => {
+  function seedStale(qc: QueryClient) {
+    // 別の端末で s2・s3 のチェックを取り消す前に、IndexedDB へ保存された手元の値
+    qc.setQueryData(crmQueryKeys.accessMine(ORG), [
+      { space_id: 's1', can_write: false },
+      { space_id: 's2', can_write: true },
+      { space_id: 's3', can_write: true },
+    ])
+    qc.setQueryData(crmQueryKeys.accounts('s3'), accountsBySpace.s3)
+  }
+
+  it('チェックの取得が 1 回成功するまでは、復元したチェックと取引先の会社を出さず loading（取引先も取りに行かない）', async () => {
+    mine = [{ space_id: 's1', can_write: false }]
+    const gate = deferred()
+    holdMine = gate.promise
+    const mock = setup()
+    const qc = newClient(Infinity)
+    seedStale(qc)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+
+    await new Promise((r) => setTimeout(r, 30))
+    expect(result.current.status).toBe('loading')
+    expect(result.current.companies).toEqual([])
+    expect(accountCalls(mock)).toHaveLength(0)
+
+    gate.resolve()
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    // 取り消されたチェックの space は、キャッシュに取引先が残っていても出さない
+    expect(result.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId))).toEqual(['s1'])
+    expect(JSON.stringify(result.current.companies)).not.toContain('秘密の会社')
+    expect(result.current.spaceCount).toBe(1)
+  })
+
+  it('開いたあとのチェックの取得が失敗したら error。古いチェックの会社は出さない', async () => {
+    failMine = true
+    const mock = setup()
+    const qc = newClient(Infinity)
+    seedStale(qc)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('error'))
+    expect(result.current.companies).toEqual([])
+    expect(accountCalls(mock)).toHaveLength(0)
+
+    // 読み直して成功すれば、新しいチェックで表示する
+    failMine = false
+    await act(async () => {
+      await result.current.retry()
+    })
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(result.current.spaceCount).toBe(2)
+  })
+
+  it('取り消しで 0 件になったら、復元したチェックがあっても noAccess', async () => {
+    mine = []
+    setup()
+    const qc = newClient(Infinity)
+    seedStale(qc)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('noAccess'))
+    expect(result.current.companies).toEqual([])
+  })
+})
+
+describe('useCrmCrossAccounts — 取得の途中の状態', () => {
+  it('1 space が失敗しても、残りが取得中なら error にしない（全部の結果が出てから決める）', async () => {
+    failAccountsFor = 's1'
+    const gate = deferred()
+    holdAccountsFor = { s2: gate.promise }
+    setup()
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(result.current.status).toBe('loading')
+
+    gate.resolve()
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(result.current.hasError).toBe(true)
+    expect(result.current.companies.map((c) => c.name).sort()).toHaveLength(2)
+  })
+
+  it('全部が失敗して初めて error', async () => {
+    failAccountsAll = true
+    const gate = deferred()
+    holdAccountsFor = { s2: gate.promise }
+    setup()
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await new Promise((r) => setTimeout(r, 30))
+    // s1 は失敗済み、s2 はまだ取得中
+    expect(result.current.status).toBe('loading')
+    gate.resolve()
+    await waitFor(() => expect(result.current.status).toBe('error'))
+  })
+
+  it('空の space が先に返っても、残りが取得中なら「取引先はまだありません」にしない', async () => {
+    accountsBySpace = { s1: [], s2: [acc('b1', 's2', 'ヤマダ商事')] }
+    const gate = deferred()
+    holdAccountsFor = { s2: gate.promise }
+    setup()
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(result.current.status).toBe('loading')
+    expect(result.current.companies).toEqual([])
+
+    gate.resolve()
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(result.current.companies.map((c) => c.name)).toEqual(['ヤマダ商事'])
+    expect(result.current.isLoadingMore).toBe(false)
+  })
+
+  it('1 件でも読めていて残りが取得中なら ready のまま（取得中の印を出す）', async () => {
+    const gate = deferred()
+    holdAccountsFor = { s2: gate.promise }
+    setup()
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(result.current.isLoadingMore).toBe(true)
+    expect(result.current.companies.map((c) => c.name)).toEqual(['株式会社ソレカラ'])
+
+    gate.resolve()
+    await waitFor(() => expect(result.current.isLoadingMore).toBe(false))
+    expect(result.current.companies).toHaveLength(2)
+  })
+})
+
+describe('useCrmCrossAccounts — 件数の上限', () => {
+  const manyAccounts = (n: number) =>
+    Array.from({ length: n }, (_, i) => acc(`x${i}`, 's1', `会社${i}`, null))
+
+  it('取引先が 5,000 件に達した space があれば truncated。達していなければ false', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    qc.setQueryData(crmQueryKeys.accounts('s1'), manyAccounts(5000))
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    await waitFor(() => expect(result.current.isLoadingMore).toBe(false))
+    expect(result.current.truncated).toBe(true)
+  })
+
+  it('上限に達した space が無ければ truncated は false', async () => {
+    setup()
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.companies).toHaveLength(2))
+    expect(result.current.truncated).toBe(false)
+  })
+})
+
 describe('useCrmCompanyDetails', () => {
   it('enabled=false の間は取りに行かない', async () => {
     const mock = setup()
@@ -264,5 +455,20 @@ describe('useCrmCompanyDetails', () => {
     expect(JSON.stringify(mock.calls.map((c) => c.ops))).not.toContain('s2')
     expect(qc.getQueryData(crmQueryKeys.opportunities('s1'))).toBeDefined()
     expect(qc.getQueryData(crmQueryKeys.openActivities('s1'))).toMatchObject({ rows: [{ id: 't1' }] })
+  })
+
+  it('商談が 10,000 件・未完了の ToDo が上限で切れた space は、見つからなくても切れた印を返す', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    qc.setQueryData(
+      crmQueryKeys.opportunities('s1'),
+      Array.from({ length: 10000 }, (_, i) => ({ id: `o${i}`, account_id: 'zz', is_closed: false }))
+    )
+    qc.setQueryData(crmQueryKeys.openActivities('s1'), { rows: [], truncated: true })
+    qc.setQueryData(crmQueryKeys.opportunities('s2'), [])
+    qc.setQueryData(crmQueryKeys.openActivities('s2'), { rows: [], truncated: false })
+    const { result } = renderHook(() => useCrmCompanyDetails(['s1', 's2'], true), { wrapper: wrap(qc) })
+    expect(result.current.get('s1')).toMatchObject({ opportunitiesTruncated: true, openActivitiesTruncated: true })
+    expect(result.current.get('s2')).toMatchObject({ opportunitiesTruncated: false, openActivitiesTruncated: false })
   })
 })

@@ -4,6 +4,8 @@ import { render, screen, fireEvent, within } from '@testing-library/react'
 import { groupCompanies } from '@/lib/crm/crossAccounts'
 
 const mocks = vi.hoisted(() => ({
+  // useVirtualizer に渡された getItemKey を毎回記録する
+  getItemKeys: [] as Array<(index: number) => string | number>,
   cross: vi.fn(),
   details: vi.fn(),
   // 仮想化の窓（描く行の範囲）。null なら全行
@@ -14,7 +16,9 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/components/announcement/AnnouncementBell', () => ({ AnnouncementBell: () => null }))
 // jsdom には高さが無く、仮想化すると 1 行も描かれない。ここでは窓（mocks.range）の中の行だけを描く
 vi.mock('@tanstack/react-virtual', () => ({
-  useVirtualizer: ({ count }: { count: number }) => ({
+  useVirtualizer: ({ count, getItemKey }: { count: number; getItemKey: (index: number) => string | number }) => {
+    mocks.getItemKeys.push(getItemKey)
+    return {
     getTotalSize: () => count * 44,
     getVirtualItems: () => {
       const [from, to] = mocks.range ?? [0, count]
@@ -27,7 +31,8 @@ vi.mock('@tanstack/react-virtual', () => ({
     },
     measureElement: (el: Element | null) => mocks.measure(el),
     measure: () => {},
-  }),
+    }
+  },
 }))
 vi.mock('@/lib/hooks/useCrmCrossAccounts', () => ({
   useCrmCrossAccounts: (...a: unknown[]) => mocks.cross(...a),
@@ -53,12 +58,13 @@ function companies() {
 }
 
 function ready(overrides: Record<string, unknown> = {}) {
-  mocks.cross.mockReturnValue({ status: 'ready', companies: companies(), hasError: false, spaceCount: 2, retry, ...overrides })
+  mocks.cross.mockReturnValue({ status: 'ready', companies: companies(), hasError: false, isLoadingMore: false, truncated: false, spaceCount: 2, retry, ...overrides })
 }
 
 beforeEach(() => {
   vi.clearAllMocks()
   mocks.range = null
+  mocks.getItemKeys.length = 0
   ready()
   mocks.details.mockReturnValue(
     new Map([
@@ -70,11 +76,16 @@ beforeEach(() => {
             { id: 'o2', account_id: 'a1', name: '終わった商談', is_closed: true, amount: 5 },
           ],
           openActivities: [{ id: 't1', account_id: 'a1', subject: '見積を送る', activity_date: '2026-12-20', is_closed: false }],
+          opportunitiesTruncated: false,
+          openActivitiesTruncated: false,
           isPending: false,
           isError: false,
         },
       ],
-      ['s2', { opportunities: [], openActivities: [], isPending: false, isError: false }],
+      [
+        's2',
+        { opportunities: [], openActivities: [], opportunitiesTruncated: false, openActivitiesTruncated: false, isPending: false, isError: false },
+      ],
     ])
   )
 })
@@ -188,5 +199,54 @@ describe('CrossAccountsClient', () => {
   it('ほかのプロジェクトの存在や件数をほのめかす文言を出さない', () => {
     render(<CrossAccountsClient orgId="org1" />)
     expect(screen.queryByText(/ほかのプロジェクト/)).toBeNull()
+  })
+
+  it('getItemKey は、同じ一覧のまま再描画しても同じ関数を渡す（変わるのは一覧が変わるときだけ）', () => {
+    const { rerender } = render(<CrossAccountsClient orgId="org1" />)
+    // 再描画（開閉の状態変化も含む）
+    fireEvent.click(within(screen.getAllByTestId('crm-cross-company')[0]).getByRole('button'))
+    rerender(<CrossAccountsClient orgId="org1" />)
+    expect(mocks.getItemKeys.length).toBeGreaterThanOrEqual(3)
+    expect(new Set(mocks.getItemKeys).size).toBe(1)
+
+    // 絞り込みで一覧が変わると、新しい関数になり、新しい一覧のキーを返す
+    fireEvent.change(screen.getByRole('searchbox', { name: '会社名で絞り込み' }), { target: { value: 'ヤマダ' } })
+    const last = mocks.getItemKeys[mocks.getItemKeys.length - 1]
+    expect(last).not.toBe(mocks.getItemKeys[0])
+    expect(last(0)).toBe('cn:1234567890123')
+    expect(last(5)).toBe(5)
+  })
+
+  it('一部のプロジェクトで上限に達したら、案内を出し、会社の数を「以上」にする', () => {
+    ready({ truncated: true })
+    render(<CrossAccountsClient orgId="org1" />)
+    expect(screen.getByText('一部のプロジェクトで件数の上限に達したため、すべては表示していません')).toBeInTheDocument()
+    expect(screen.getByText(/2 社以上/)).toBeInTheDocument()
+  })
+
+  it('上限に達していなければ、案内を出さない', () => {
+    render(<CrossAccountsClient orgId="org1" />)
+    expect(screen.queryByText(/件数の上限に達した/)).toBeNull()
+    expect(screen.queryByText(/社以上/)).toBeNull()
+  })
+
+  it('ほかのプロジェクトを取得中は、その印を出す', () => {
+    ready({ isLoadingMore: true })
+    render(<CrossAccountsClient orgId="org1" />)
+    expect(screen.getByText(/ほかのプロジェクトを読み込み中/)).toBeInTheDocument()
+  })
+
+  it('商談・ToDo が上限に達した space では「なし」ではなく「取得範囲内にはありません」と出す', () => {
+    mocks.details.mockReturnValue(
+      new Map([
+        ['s1', { opportunities: [], openActivities: [], opportunitiesTruncated: true, openActivitiesTruncated: true, isPending: false, isError: false }],
+        ['s2', { opportunities: [], openActivities: [], opportunitiesTruncated: false, openActivitiesTruncated: false, isPending: false, isError: false }],
+      ])
+    )
+    render(<CrossAccountsClient orgId="org1" />)
+    fireEvent.click(within(screen.getAllByTestId('crm-cross-company')[1]).getByRole('button'))
+    // 営業A（s1）は 2 つとも範囲外、営業B（s2）は本当に「なし」
+    expect(screen.getAllByText('取得範囲内にはありません')).toHaveLength(2)
+    expect(screen.getAllByText('なし')).toHaveLength(2)
   })
 })

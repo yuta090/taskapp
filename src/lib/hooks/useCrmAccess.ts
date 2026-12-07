@@ -61,7 +61,7 @@ export function useCrmAccessMine(orgId: string | null, { enabled = true, refresh
   if (supabaseRef.current == null) supabaseRef.current = createClient()
   const supabase = supabaseRef.current as unknown as SupabaseClient
 
-  const { data, isPending, isLoadingError, fetchStatus } = useQuery<CrmMyAccessRow[]>({
+  const { data, isPending, isLoadingError, isError, isFetchedAfterMount, fetchStatus } = useQuery<CrmMyAccessRow[]>({
     queryKey: crmQueryKeys.accessMine(orgId ?? ''),
     queryFn: async () => {
       const { user } = await getCachedUser(supabase)
@@ -85,6 +85,10 @@ export function useCrmAccessMine(orgId: string | null, { enabled = true, refresh
     /** オフラインなどで取得が止まっている（再開を待っている）間だけ true */
     isPaused: fetchStatus === 'paused',
     isLoadingError,
+    /** 最後の取得が失敗した（前回の値が残っていても true。isLoadingError は前回の値が無いときだけ） */
+    isError,
+    /** この画面（フック）を開いてから、取得が 1 回終わった（成功か失敗かは isError で見る）。復元したキャッシュだけの間は false */
+    isFetchedAfterMount,
   }
 }
 
