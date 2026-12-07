@@ -3,7 +3,7 @@
 import { useCallback, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { formatSort, nextSort, parseSort, type CrmSort, type SortDir } from '@/lib/crm/listSort'
-import { replaceQuerySynced } from '@/components/crm/replaceQuery'
+import { replaceQuery } from '@/components/crm/replaceQuery'
 
 /**
  * 一覧の並べ方を URL の ?sort= と合わせて持つ。
@@ -25,7 +25,7 @@ export function useCrmListSort<K extends string>(keys: readonly K[]) {
     (key: K, defaultDir: SortDir) => {
       const next = nextSort(sort, key, defaultDir)
       setSort(next)
-      replaceQuerySynced('sort', formatSort(next))
+      replaceQuery('sort', formatSort(next))
     },
     [sort],
   )

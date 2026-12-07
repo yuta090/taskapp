@@ -1,18 +1,11 @@
-/** URL のクエリを書き換える（履歴は積まない。画面内の戻るは history.back() に頼らない） */
-export function replaceQuery(key: string, value: string | null) {
-  if (typeof window === 'undefined') return
-  const url = new URL(window.location.href)
-  if (value == null || value === '') url.searchParams.delete(key)
-  else url.searchParams.set(key, value)
-  window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
-}
-
 /**
- * URL のクエリを書き換え、Next.js の useSearchParams にも伝える（履歴は積まない）。
- * replaceQuery は Next.js の内部の履歴の状態を引き継ぐので useSearchParams が変わらない。
- * 表示の正本を URL に置く値（並べ替えなど）はこちらを使う
+ * CRM の一覧の URL のクエリ（並べ方・絞り込み・開いている行）を書き換える（履歴は積まない。
+ * 画面内の戻るは history.back() に頼らない）。
+ *
+ * 履歴の状態は null で書き、Next.js に新しい URL を取り込ませる。Next.js の状態を引き継ぐ書き方と混ぜると、
+ * Next.js が覚えている URL が古いまま残り、次に描き直したときに後から足した値（開いている行など）が URL から消える
  */
-export function replaceQuerySynced(key: string, value: string | null) {
+export function replaceQuery(key: string, value: string | null) {
   if (typeof window === 'undefined') return
   const url = new URL(window.location.href)
   if (value == null || value === '') url.searchParams.delete(key)

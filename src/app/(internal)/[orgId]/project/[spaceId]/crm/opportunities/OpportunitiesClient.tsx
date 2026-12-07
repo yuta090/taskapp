@@ -268,7 +268,8 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
     })
   }, [filtered, sort, stages, accountNameOf, ownerNameById])
   const counts = useMemo(() => countByStatusView(sourceRows, filterBase), [sourceRows, filterBase])
-  const totalAmount = useMemo(() => visible.reduce((sum, o) => sum + (o.amount ?? 0), 0), [visible])
+  // 合計は並べ替える前の行から足す（足す順で小数の端数が変わり、並べ替えで合計がずれないように）
+  const totalAmount = useMemo(() => filtered.reduce((sum, o) => sum + (o.amount ?? 0), 0), [filtered])
 
   // 右の Inspector（商談 ⇄ 取引先の行き来もここで持つ）
   useCrmInspector({
