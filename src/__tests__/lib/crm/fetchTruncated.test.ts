@@ -21,11 +21,34 @@ describe('isListTruncated', () => {
 })
 
 describe('shareTruncatedMark（useQuery の structuralSharing）', () => {
-  it('前回と同じ中身なら前回の配列が使われる。その配列に取得時の印を引き継ぐ', () => {
-    const old = rows(10)
+  it('前回と同じ中身で印も同じなら、前回の配列が使われる', () => {
+    const old = markTruncated(rows(10), true)
     const next = markTruncated(rows(10), true)
     const shared = shareTruncatedMark(old, next) as unknown[]
     expect(shared).toBe(old)
+    expect(isListTruncated(shared, 5000)).toBe(true)
+  })
+
+  it('前回と同じ中身で印だけ変わるときは、前回の配列を使い回さず新しい配列にする（参照の変化で更新を知る画面に届くように）', () => {
+    for (const [oldFlag, newFlag] of [
+      [true, false],
+      [false, true],
+    ]) {
+      const old = markTruncated(rows(10), oldFlag)
+      const next = markTruncated(rows(10), newFlag)
+      const shared = shareTruncatedMark(old, next) as unknown[]
+      expect(shared).not.toBe(old)
+      expect(shared).toEqual(old)
+      expect(isListTruncated(shared, 5000)).toBe(newFlag)
+      expect(isListTruncated(old, 5000)).toBe(oldFlag) // 前回の配列の印は変えない
+    }
+  })
+
+  it('前回の配列に印が無く（復元したキャッシュ）、取得した配列に印があるときも、新しい配列にして印を付ける', () => {
+    const old = rows(10)
+    const next = markTruncated(rows(10), true)
+    const shared = shareTruncatedMark(old, next) as unknown[]
+    expect(shared).not.toBe(old)
     expect(isListTruncated(shared, 5000)).toBe(true)
   })
 

@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useIsRestoring, useQueries, useQueryClient } from '@tanstack/react-query'
+import { hashKey, useIsRestoring, useQueries, useQueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
@@ -75,12 +75,15 @@ export function useCrmCrossAccounts(orgId: string | null) {
   // 「確認できた」は、このフックが開いたあとに自分で呼んだ取り直しが、成功で返ったこと（組織が変われば確認し直す）。
   // 取得済みかどうかの印や時刻では、復元だけで通ってしまう（復元した値は保存時の時刻のまま・未来の時刻のこともある）。
   // - 復元の最中は取り直しを始めない。確認に成功したあとで復元が入ると、キャッシュのチェックが古い値に差し替わるため
-  // - 対象の space は、確認に成功した取り直しの結果の行を持って決める（キャッシュの値は、あとで差し替わっても使わない）
+  // - 対象の space は、サーバーから取れたチェックの行で決める（キャッシュの値は使わない）。確認に成功した取り直しの結果で始め、
+  //   そのあと画面に戻ったときなどの取り直しが成功するたびに更新する（開いたままチェックを取り消された space を、すぐ外す）。
+  //   復元・setQueryData は「サーバーから取れた」ではないので対象にしない
   const isRestoring = useIsRestoring()
   const mine = useCrmAccessMine(orgId, { enabled: enabledForOrg, refreshOnOpen: true })
   const refetchMine = mine.refetch // observer に結び付いた関数で、同じ組織の間は変わらない
   const [attempt, setAttempt] = useState(0)
-  const [verify, setVerify] = useState<{ key: string; ok: boolean; rows: readonly CrmMyAccessRow[] } | null>(null)
+  const [verify, setVerify] = useState<{ key: string; ok: boolean } | null>(null)
+  const [serverRows, setServerRows] = useState<{ orgId: string; rows: readonly CrmMyAccessRow[] } | null>(null)
   const verifyKey = `${orgId ?? ''}:${attempt}`
   useEffect(() => {
     if (!enabledForOrg || !orgId || isRestoring) return
@@ -92,20 +95,32 @@ export function useCrmCrossAccounts(orgId: string | null) {
         const res = await refetchMine()
         if (!alive) return
         if (res.isFetching) continue
-        setVerify({ key, ok: res.isSuccess, rows: res.isSuccess ? (res.data ?? EMPTY_MINE_ROWS) : EMPTY_MINE_ROWS })
+        if (res.isSuccess) setServerRows({ orgId, rows: res.data ?? EMPTY_MINE_ROWS })
+        setVerify({ key, ok: res.isSuccess })
         return
       }
-      if (alive) setVerify({ key, ok: false, rows: EMPTY_MINE_ROWS })
+      if (alive) setVerify({ key, ok: false })
     })()
     return () => {
       alive = false
     }
   }, [enabledForOrg, orgId, attempt, refetchMine, isRestoring])
+  // サーバーからの取得が成功するたびに、取れた行を持つ（成功で返った取得だけ。manual は setQueryData の書き込み）
+  useEffect(() => {
+    if (!enabledForOrg || !orgId || isRestoring) return
+    const hash = hashKey(crmQueryKeys.accessMine(orgId))
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== 'updated' || event.action.type !== 'success' || event.action.manual) return
+      if (event.query.queryHash !== hash) return
+      const rows = (event.query.state.data as CrmMyAccessRow[] | undefined) ?? EMPTY_MINE_ROWS
+      setServerRows((prev) => (prev?.orgId === orgId && prev.rows === rows ? prev : { orgId, rows }))
+    })
+  }, [queryClient, enabledForOrg, orgId, isRestoring])
   const mineVerified = enabledForOrg && verify?.key === verifyKey && verify.ok
   const mineFailed = enabledForOrg && verify?.key === verifyKey && !verify.ok
-  const verifiedRows = verify?.rows
+  const verifiedRows = serverRows?.orgId === orgId ? serverRows.rows : undefined
 
-  // チェックのある space（確認に成功した取り直しの結果だけ。復元しただけの値・あとから差し替わった値は使わない）
+  // チェックのある space（サーバーから取れた行だけ。復元しただけの値・setQueryData で差し替わった値は使わない）
   const mineIds = useMemo(
     () => (mineVerified && verifiedRows && verifiedRows.length > 0 ? verifiedRows.map((r) => r.space_id) : EMPTY_IDS),
     [mineVerified, verifiedRows]
@@ -134,9 +149,6 @@ export function useCrmCrossAccounts(orgId: string | null) {
         // 取得中・止まっている（オフライン）間は idle でない
         const busy = r.fetchStatus !== 'idle'
         const accounts = r.data
-        // 取り直しで行が同じだと配列は使い回され、上限の印だけが変わる。combine が読んだ項目が変わらないと再計算されないので、
-        // 取得の時刻も読んで、取り直しのたびに上限かどうかを読み直す
-        void r.dataUpdatedAt
         return {
           spaceId: targetIds[i],
           accounts,
@@ -233,9 +245,6 @@ export function useCrmCompanyDetails(spaceIds: readonly string[], enabled: boole
     // 上限に達したか（印は query の元の配列に付いている）は、combine の中で真偽値にして返す
     combine: (results) =>
       results.map((r) => {
-        // 取り直しで行が同じだと配列は使い回され、上限の印だけが変わる。combine が読んだ項目（data の参照）が変わらないと
-        // 再計算されないので、取得の時刻も読んで、取り直しのたびに上限かどうかを読み直す
-        void r.dataUpdatedAt
         const data = r.data as CrmOpportunity[] | undefined
         return { data, isError: r.isError, truncated: isListTruncated(data, CRM_OPPORTUNITIES_MAX_ROWS) }
       }),

@@ -421,6 +421,71 @@ describe('useCrmCrossAccounts — 開いたあとに復元されたキャッシ�
   })
 })
 
+describe('useCrmCrossAccounts — 開いたままチェックが変わったとき', () => {
+  const spacesOf = (r: { current: ReturnType<typeof useCrmCrossAccounts> }) =>
+    Array.from(new Set(r.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId)))).sort()
+
+  it('取引先のキャッシュが新しくても、フォーカス復帰相当の取り直しでチェックが消えたら、その space の会社が一覧から消える', async () => {
+    const mock = setup()
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1', 's2']))
+    const calls = accountCalls(mock).length
+
+    mine = [{ space_id: 's1', can_write: false }] // s2 のチェックを取り消された
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.accessMine(ORG) })
+    })
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1']))
+    expect(JSON.stringify(result.current.companies)).not.toContain('ヤマダ商事')
+    expect(result.current.spaceCount).toBe(1)
+    expect(accountCalls(mock)).toHaveLength(calls) // 取引先は取り直さない（キャッシュは新しい）
+  })
+
+  it('チェックが増えたら、その space の会社が追加される', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1', 's2']))
+
+    mine = [...mine, { space_id: 's3', can_write: false }]
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.accessMine(ORG) })
+    })
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1', 's2', 's3']))
+    expect(JSON.stringify(result.current.companies)).toContain('秘密の会社')
+  })
+
+  it('チェックがすべて消えたら noAccess になる', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1', 's2']))
+
+    mine = []
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.accessMine(ORG) })
+    })
+    await waitFor(() => expect(result.current.status).toBe('noAccess'))
+    expect(result.current.companies).toEqual([])
+  })
+
+  it('取り直しが失敗したときは、手元の確認済みの対象のまま（失敗でチェックを消さない）', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1', 's2']))
+
+    failMine = true
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.accessMine(ORG) })
+    })
+    await new Promise((r) => setTimeout(r, 40))
+    expect(spacesOf(result)).toEqual(['s1', 's2'])
+  })
+})
+
 describe('useCrmCrossAccounts — 実際の復元（PersistQueryClientProvider）', () => {
   const FUTURE = () => Date.now() + 24 * 60 * 60_000 // 端末の時計が戻った・保存した端末の時計が進んでいた
   const staleMine = [
@@ -809,7 +874,7 @@ describe('useCrmCrossAccounts — 件数の上限', () => {
     })
     const second = qc.getQueryData<unknown[]>(crmQueryKeys.accounts('s1'))
     expect(second).toHaveLength(4999)
-    expect(second).toBe(first) // 同じ中身なので前回の配列を使い回している
+    expect(second).toBe(first) // 同じ中身で印も同じなので前回の配列を使い回している
     expect(isListTruncated(second, 5000)).toBe(true)
     expect(result.current.truncated).toBe(true)
   })
@@ -869,7 +934,8 @@ describe('useCrmCrossAccounts — 件数の上限', () => {
     await act(async () => {
       await qc.refetchQueries({ queryKey: crmQueryKeys.accounts('s1') })
     })
-    expect(qc.getQueryData(crmQueryKeys.accounts('s1'))).toBe(first) // 行が同じなので配列は使い回される
+    expect(qc.getQueryData(crmQueryKeys.accounts('s1'))).not.toBe(first) // 印が変わったので新しい配列（行は同じ）
+    expect(qc.getQueryData(crmQueryKeys.accounts('s1'))).toEqual(first)
     await waitFor(() => expect(result.current.truncated).toBe(false))
 
     dup = true
@@ -877,6 +943,43 @@ describe('useCrmCrossAccounts — 件数の上限', () => {
       await qc.refetchQueries({ queryKey: crmQueryKeys.accounts('s1') })
     })
     await waitFor(() => expect(result.current.truncated).toBe(true))
+  })
+
+  it('時計を固定して（取得の時刻が同じ）行が同じまま取り直しても、フラグの変化が画面に届く', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-08T00:00:00Z'))
+    try {
+      mine = [{ space_id: 's1', can_write: false }]
+      let dup = true
+      setup((call) => {
+        if (call.table !== 'crm_accounts') return undefined
+        const [from] = opArgs(call, 'range') as number[]
+        const page = from / 1000
+        const ids = dup
+          ? Array.from({ length: 1000 }, (_, i) => (page === 0 ? i : page * 1000 + i - 1))
+          : Array.from({ length: page === 4 ? 999 : 1000 }, (_, i) => page * 1000 + i)
+        return { data: ids.map((n) => acc(`x${n}`, 's1', `会社${n}`)), error: null }
+      })
+      const qc = newClient()
+      const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+      await waitFor(() => expect(result.current.truncated).toBe(true))
+      const at = qc.getQueryState(crmQueryKeys.accounts('s1'))?.dataUpdatedAt
+
+      dup = false
+      await act(async () => {
+        await qc.refetchQueries({ queryKey: crmQueryKeys.accounts('s1') })
+      })
+      expect(qc.getQueryState(crmQueryKeys.accounts('s1'))?.dataUpdatedAt).toBe(at)
+      await waitFor(() => expect(result.current.truncated).toBe(false))
+
+      dup = true
+      await act(async () => {
+        await qc.refetchQueries({ queryKey: crmQueryKeys.accounts('s1') })
+      })
+      await waitFor(() => expect(result.current.truncated).toBe(true))
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('上限に達した space が無ければ truncated は false', async () => {
@@ -971,7 +1074,8 @@ describe('useCrmCompanyDetails', () => {
     await act(async () => {
       await qc.refetchQueries({ queryKey: crmQueryKeys.opportunities('s1') })
     })
-    expect(qc.getQueryData(crmQueryKeys.opportunities('s1'))).toBe(first)
+    expect(qc.getQueryData(crmQueryKeys.opportunities('s1'))).not.toBe(first)
+    expect(qc.getQueryData(crmQueryKeys.opportunities('s1'))).toEqual(first)
     await waitFor(() => expect(result.current.get('s1')?.opportunitiesTruncated).toBe(false))
 
     dup = true
@@ -979,6 +1083,45 @@ describe('useCrmCompanyDetails', () => {
       await qc.refetchQueries({ queryKey: crmQueryKeys.opportunities('s1') })
     })
     await waitFor(() => expect(result.current.get('s1')?.opportunitiesTruncated).toBe(true))
+  })
+
+  it('時計を固定して（取得の時刻が同じ）商談の行が同じまま取り直しても、フラグの変化が画面に届く', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-08T00:00:00Z'))
+    try {
+      let dup = true
+      setup((call) => {
+        if (call.table === 'crm_opportunities') {
+          const [from] = opArgs(call, 'range') as number[]
+          const page = from / 1000
+          const ids = dup
+            ? Array.from({ length: 1000 }, (_, i) => (page === 0 ? i : page * 1000 + i - 1))
+            : Array.from({ length: page === 9 ? 999 : 1000 }, (_, i) => page * 1000 + i)
+          return { data: ids.map((n) => ({ id: `o${n}`, space_id: 's1', account_id: 'zz', is_closed: false })), error: null }
+        }
+        if (call.table === 'crm_activities') return { data: [], error: null }
+        return undefined
+      })
+      const qc = newClient()
+      const { result } = renderHook(() => useCrmCompanyDetails(['s1'], true), { wrapper: wrap(qc) })
+      await waitFor(() => expect(result.current.get('s1')?.opportunitiesTruncated).toBe(true), { timeout: 3000 })
+      const at = qc.getQueryState(crmQueryKeys.opportunities('s1'))?.dataUpdatedAt
+
+      dup = false
+      await act(async () => {
+        await qc.refetchQueries({ queryKey: crmQueryKeys.opportunities('s1') })
+      })
+      expect(qc.getQueryState(crmQueryKeys.opportunities('s1'))?.dataUpdatedAt).toBe(at)
+      await waitFor(() => expect(result.current.get('s1')?.opportunitiesTruncated).toBe(false))
+
+      dup = true
+      await act(async () => {
+        await qc.refetchQueries({ queryKey: crmQueryKeys.opportunities('s1') })
+      })
+      await waitFor(() => expect(result.current.get('s1')?.opportunitiesTruncated).toBe(true))
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('商談を取得したとき、重複を除く前の件数が 10,000 件なら配列に印を付ける（配列は重複を除いた形のまま）', async () => {

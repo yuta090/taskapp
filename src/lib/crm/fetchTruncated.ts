@@ -30,13 +30,18 @@ export function isListTruncated(list: readonly unknown[] | undefined, max: numbe
 
 /**
  * useQuery の structuralSharing に渡す。既定の共有（replaceEqualDeep）の結果の配列へ、取得した配列の印を引き継ぐ。
- * 取得した配列に印が無いとき（画面での書き換え）は、直前の配列の印を引き継ぐ
+ * 取得した配列に印が無いとき（画面での書き換え）は、直前の配列の印を引き継ぐ。行が同じで印だけ変わるときは、使い回さず新しい配列を返す
  */
 export function shareTruncatedMark(oldData: unknown, newData: unknown): unknown {
-  const shared = replaceEqualDeep(oldData, newData)
-  if (Array.isArray(shared) && Array.isArray(newData)) {
-    const flag = truncatedLists.get(newData) ?? (Array.isArray(oldData) ? truncatedLists.get(oldData) : undefined)
+  const base = replaceEqualDeep(oldData, newData)
+  if (Array.isArray(base) && Array.isArray(newData)) {
+    const oldFlag = Array.isArray(oldData) ? truncatedLists.get(oldData) : undefined
+    const flag = truncatedLists.get(newData) ?? oldFlag
+    // 行が同じで前回の配列が使い回されるときに、印だけが変わるなら、新しい配列にする（同じ参照のままだと、
+    // 参照の変化で更新を知る画面（useQueries の combine など）に、印の変化が届かない）
+    const shared: unknown[] = base === oldData && flag !== undefined && flag !== oldFlag ? [...base] : base
     if (flag !== undefined) truncatedLists.set(shared, flag)
+    return shared
   }
-  return shared
+  return base
 }
