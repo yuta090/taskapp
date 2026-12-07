@@ -73,7 +73,7 @@ function mergeStageDerived(
  * あとから処理されたフェーズ変更のトリガーが確度をフェーズの既定へ戻す。
  * 一覧と右パネルなど、複数の画面がこのフックを使っても同じ列に並ぶよう、モジュールで 1 つだけ持つ。
  */
-const updateQueues = new Map<string, Promise<unknown>>()
+const updateQueues = new Map<string, Promise<boolean>>()
 
 /**
  * 待ち列に残っている更新の数。0 でないあいだは、再読み込み・タブを閉じる前にブラウザの確認を出す。
@@ -101,14 +101,24 @@ export function resetOpportunityUpdateQueuesForTest(): void {
   pendingUpdates = 0
 }
 
-function enqueueUpdate<T>(id: string, send: () => PromiseLike<T>): Promise<T> {
-  const prev = updateQueues.get(id) ?? Promise.resolve()
+/** 返事にエラーが入っていない（supabase はエラーでも reject しないので中を見る） */
+const responseOk = (r: unknown) => !(r && typeof r === 'object' && 'error' in r && (r as { error: unknown }).error)
+
+/** send には、同じ行の前の保存が通ったか（初めてなら true）を渡す */
+function enqueueUpdate<T>(id: string, send: (prevOk: boolean) => PromiseLike<T>): Promise<T> {
+  const prev = updateQueues.get(id) ?? Promise.resolve(true)
   trackPending(1)
-  // 前の更新が失敗しても、続く更新は送る
-  const run = prev.then(send, send)
+  // 前の更新が失敗しても、続く更新は送る（送るかどうかは send が決める）
+  const run = prev.then((ok) => send(ok))
   const tail = run.then(
-    () => trackPending(-1),
-    () => trackPending(-1)
+    (r) => {
+      trackPending(-1)
+      return responseOk(r)
+    },
+    () => {
+      trackPending(-1)
+      return false
+    }
   )
   updateQueues.set(id, tail)
   void tail.then(() => {
@@ -389,10 +399,12 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
       let response: Awaited<ReturnType<typeof sendUpdate>>
       const sendUpdate = () => supabase.from('crm_opportunities').update(patch).eq('id', id).select('*').single()
       try {
-        response = await enqueueUpdate(id, () => {
+        response = await enqueueUpdate(id, (prevOk) => {
           if (shouldSend) {
-            // 前の保存の返事を待つ間に、まとめて変更がやめていた・行が対象から外れていたら送らない
-            if (!shouldSend()) throw new CrmUpdateSkipped()
+            // 前の保存の返事を待つ間に、まとめて変更がやめていた・行が対象から外れていたら送らない。
+            // 前の保存が失敗したときも送らない（失敗で戻った値では、もう絞り込みに合わない行を選んだかもしれない。
+            // 戻した一覧が選択へ届くより先に、ここへ来る）
+            if (!prevOk || !shouldSend()) throw new CrmUpdateSkipped()
             applyOptimistic()
           }
           return sendUpdate()

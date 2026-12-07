@@ -672,6 +672,40 @@ describe('useCrmOpportunities — まとめて変更から呼ぶとき（shouldS
     expect(result.current.opportunities[0].owner_id).toBe('A')
   })
 
+  it('前の保存が失敗したら、待っていたまとめて変更は送らない（前の保存の値を見て選んだ行のため）', async () => {
+    const first = deferred()
+    let updates = 0
+    setup((call) => {
+      if (hasOp(call, 'update')) {
+        updates += 1
+        return first.promise
+      }
+      return { data: [opp({ id: 'p', owner_id: 'A' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+
+    let bulk: Promise<void> | undefined
+    act(() => {
+      result.current.updateOpportunity('p', { name: '検索に合う名前' }).catch(() => {})
+    })
+    await waitFor(() => expect(updates).toBe(1))
+    act(() => {
+      bulk = result.current.updateOpportunity('p', { owner_id: 'C' }, { shouldSend: () => true })
+      bulk.catch(() => {})
+    })
+    // まとめて変更が待ち列に並ぶまで待ってから、前の保存を失敗させる
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0))
+    })
+    first.resolve({ data: null, error: new Error('boom') })
+    await act(async () => {
+      await expect(bulk).rejects.toBeInstanceOf(CrmUpdateSkipped)
+    })
+    expect(updates).toBe(1)
+    expect(result.current.opportunities[0].owner_id).toBe('A')
+  })
+
   it('待ち列から出て送る直前に shouldSend を確かめ、そのときはまだ自分の変更を手元へ入れていない。通れば入れて送る', async () => {
     const first = deferred()
     let updates = 0
