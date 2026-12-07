@@ -636,7 +636,7 @@ describe('useCrmOpportunities — まとめて変更から呼ぶとき（require
 })
 
 describe('useCrmOpportunities — まとめて変更から呼ぶとき（shouldSend）', () => {
-  it('前の保存の返事を待つ間に shouldSend が false になったら、送らずに CrmUpdateSkipped で断り、表示を戻す', async () => {
+  it('前の保存の返事を待つ間に shouldSend が false になったら、送らずに CrmUpdateSkipped で断り、表示も変えない', async () => {
     const first = deferred()
     let updates = 0
     setup((call) => {
@@ -661,13 +661,55 @@ describe('useCrmOpportunities — まとめて変更から呼ぶとき（shouldS
       bulk = result.current.updateOpportunity('p', { owner_id: 'C' }, { shouldSend: () => send })
       bulk.catch(() => {})
     })
-    await waitFor(() => expect(result.current.opportunities[0].owner_id).toBe('C'))
+    // 待っている間は、まだ手元へ入れない（入れると、この変更で絞り込みから外れた行を「外された」と見分けられない）
+    expect(result.current.opportunities[0].owner_id).toBe('A')
     send = false
     first.resolve({ data: opp({ id: 'p', owner_id: 'A', name: '個別の保存' }), error: null })
     await act(async () => {
       await expect(bulk).rejects.toBeInstanceOf(CrmUpdateSkipped)
     })
     expect(updates).toBe(1)
-    await waitFor(() => expect(result.current.opportunities[0].owner_id).toBe('A'))
+    expect(result.current.opportunities[0].owner_id).toBe('A')
+  })
+
+  it('待ち列から出て送る直前に shouldSend を確かめ、そのときはまだ自分の変更を手元へ入れていない。通れば入れて送る', async () => {
+    const first = deferred()
+    let updates = 0
+    setup((call) => {
+      if (hasOp(call, 'update')) {
+        updates += 1
+        return updates === 1 ? first.promise : { data: opp({ id: 'p', owner_id: 'C', name: '個別の保存' }), error: null }
+      }
+      return { data: [opp({ id: 'p', owner_id: 'A' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+
+    const ownerSeen: Array<string | null> = []
+    let bulk: Promise<void> | undefined
+    act(() => {
+      result.current.updateOpportunity('p', { name: '個別の保存' }).catch(() => {})
+    })
+    await waitFor(() => expect(updates).toBe(1))
+    act(() => {
+      bulk = result.current.updateOpportunity(
+        'p',
+        { owner_id: 'C' },
+        {
+          shouldSend: () => {
+            ownerSeen.push(result.current.opportunities[0].owner_id)
+            return true
+          },
+        }
+      )
+    })
+    first.resolve({ data: opp({ id: 'p', owner_id: 'A', name: '個別の保存' }), error: null })
+    await act(async () => {
+      await bulk
+    })
+    expect(updates).toBe(2)
+    expect(ownerSeen.length).toBeGreaterThan(0)
+    expect(ownerSeen.every((o) => o === 'A')).toBe(true)
+    await waitFor(() => expect(result.current.opportunities[0].owner_id).toBe('C'))
   })
 })

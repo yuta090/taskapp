@@ -349,44 +349,52 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
         void markListStale(neverLoaded)
         throw new CrmUpdateSkipped()
       }
-      // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）。
-      // フェーズから作り直した完了・受注・確度・予想区分も、一緒に戻す
-      const previous: Partial<CrmOpportunity> = {}
-      for (const key of keys) (previous as Record<string, unknown>)[key] = current[key as keyof CrmOpportunity]
-      if ('stage_name' in patch) {
-        previous.is_closed = current.is_closed
-        previous.is_won = current.is_won
-        previous.probability = current.probability
-        previous.forecast_category = current.forecast_category
-      }
-
       const stages = stagesNow()
-      const now = localTimestamp()
       // 通信の前に手元へ入れた行（返事の取り込みで、通信中に直した値を消さないための比べ元）
       const appliedRef: { row: CrmOpportunity | null } = { row: null }
-      // 直した行は先頭へ（読み込みの並び＝updated_at の新しい順に合わせる）
-      patchList((rows) => {
-        const target = rows.find((r) => r.id === id)
-        if (!target) return rows
-        const next = { ...withDerived(target, patch, stages), updated_at: now }
-        appliedRef.row = next
-        return [next, ...rows.filter((r) => r.id !== id)]
-      })
-
-      // 同じ行への保存が重なったとき、失敗で戻す値を送った順で決める（値の見比べでは同じ値の後の保存を消す）
-      const writeToken = appliedRef.row ? claimWrite('crm_opportunities', id, previous) : null
-
+      let writeToken: number | null = null
+      // 手元へ入れる。失敗したときに戻す直す前の値は、入れる直前の行から取る（この項目だけ戻す。
+      // フェーズから作り直した完了・受注・確度・予想区分も一緒に戻す）。同じ行への保存が重なったときの
+      // 戻す値は送った順で決める（値の見比べでは、同じ値を入れた後の保存を消してしまう）
+      const applyOptimistic = () => {
+        const now = localTimestamp()
+        // 直した行は先頭へ（読み込みの並び＝updated_at の新しい順に合わせる）
+        patchList((rows) => {
+          const target = rows.find((r) => r.id === id)
+          if (!target) return rows
+          const previous: Partial<CrmOpportunity> = {}
+          for (const key of keys) (previous as Record<string, unknown>)[key] = target[key as keyof CrmOpportunity]
+          if ('stage_name' in patch) {
+            previous.is_closed = target.is_closed
+            previous.is_won = target.is_won
+            previous.probability = target.probability
+            previous.forecast_category = target.forecast_category
+          }
+          const next = { ...withDerived(target, patch, stages), updated_at: now }
+          appliedRef.row = next
+          writeToken = claimWrite('crm_opportunities', id, previous)
+          return [next, ...rows.filter((r) => r.id !== id)]
+        })
+      }
       const revert = () => {
         if (writeToken === null) return
         const back = failWrite<CrmOpportunity>('crm_opportunities', id, writeToken)
         patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...back } : r)))
       }
+
+      // まとめて変更から呼ばれたときは、待ち列から出て送る直前まで手元へ入れない。先に入れると、
+      // この変更で絞り込みから外れた行と、待つ間に利用者が検索で外した行を見分けられない（前者は送り、後者は送らない）。
+      // 1 件ずつの保存は、押したらすぐ出す
+      if (!shouldSend) applyOptimistic()
       let response: Awaited<ReturnType<typeof sendUpdate>>
       const sendUpdate = () => supabase.from('crm_opportunities').update(patch).eq('id', id).select('*').single()
       try {
         response = await enqueueUpdate(id, () => {
-          // 前の保存の返事を待つ間に、まとめて変更がやめていたら送らない
-          if (shouldSend && !shouldSend()) throw new CrmUpdateSkipped()
+          if (shouldSend) {
+            // 前の保存の返事を待つ間に、まとめて変更がやめていた・行が対象から外れていたら送らない
+            if (!shouldSend()) throw new CrmUpdateSkipped()
+            applyOptimistic()
+          }
           return sendUpdate()
         })
       } catch (skipped) {

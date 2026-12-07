@@ -197,7 +197,7 @@ describe('CrmBulkBar', () => {
     release()
   })
 
-  it('更新関数に渡す shouldSend は、行が選択から外れても true のまま（自分の変更で絞り込みから外れた行を止めない）', async () => {
+  it('更新関数に渡す shouldSend は、行が選択から外れたら false（待っている間に検索で外した行は送らない）', async () => {
     let release!: () => void
     const gate = new Promise<void>((r) => {
       release = r
@@ -221,9 +221,9 @@ describe('CrmBulkBar', () => {
     const { rerender } = render(<CrmBulkBar {...props} />)
     fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: 'u1' } })
     await waitFor(() => expect(seen).toHaveLength(1))
-    // 担当を変えた楽観更新で、「担当 → 自分」の絞り込みから行が外れた
+    // 待っている間に、利用者が検索で行を外した
     rerender(<CrmBulkBar {...props} selectedIds={[]} visibleCount={0} allChecked={false} />)
-    expect(seen[0]()).toBe(true)
+    expect(seen[0]()).toBe(false)
     release()
   })
 
