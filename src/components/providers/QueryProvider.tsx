@@ -87,6 +87,9 @@ function shouldDehydrateQuery(query: Query): boolean {
   // 選択肢の設定画面の一覧(['crm', 'picklist-settings', …])も載せない。楽観更新の途中の並びを
   // 持つので、残すと次に開いたとき DB と違う並びから並べ替えを始め、誤って競合になる
   if (query.queryKey[0] === 'crm' && query.queryKey[1] === 'picklist-settings') return false
+  // 一覧の見方(['crm', 'saved-views', …])も載せない。楽観更新の途中の条件を持つので、残すと DB に
+  // 届かなかった上書きが再読み込みのあとに出て、読み直しが返る前に選ぶとそのまま当ててしまう
+  if (query.queryKey[0] === 'crm' && query.queryKey[1] === 'saved-views') return false
   // GitHub Issue の紐付け候補検索(useIssueLinkCandidates)も同じ理由で、入力が空でない
   // ものは載せない(['space-github-issue-candidates', repoIds, 検索語])。打鍵の切れ目
   // ごとに別キーが生まれるため。候補の一覧(検索語が空)はキャッシュ優先で載せてよい

@@ -312,6 +312,27 @@ describe('QueryProvider', () => {
       expect(keys.some((k) => k[0] === 'crm' && k[1] === 'picklist-settings')).toBe(false)
     })
 
+    // 一覧の見方(['crm','saved-views',…])も楽観更新の途中の条件を持つ。残すと、DB に届かなかった
+    // 上書きが再読み込みのあとに出て、そのまま当てられる
+    it('一覧の見方は IDB に載せない', async () => {
+      mockGetSession.mockResolvedValue({ data: { session: sessionFor('user-A') } })
+
+      renderProvider()
+      await flushMicrotasks()
+      expect(capturedClient).not.toBeNull()
+
+      act(() => {
+        capturedClient!.setQueryData(['crm', 'accounts', 'space-1'], [{ id: 'a1' }])
+        capturedClient!.setQueryData(['crm', 'saved-views', 'space-1', 'user-A', 'v1'], [{ id: 'v1' }])
+      })
+      await advance(1000)
+
+      const persisted = (idbSet.mock.calls as Array<[string, PersistedClient]>).at(-1)![1]
+      const keys = persisted.clientState.queries.map((q) => q.queryKey)
+      expect(keys).toContainEqual(['crm', 'accounts', 'space-1'])
+      expect(keys.some((k) => k[0] === 'crm' && k[1] === 'saved-views')).toBe(false)
+    })
+
     // 組織メンバー一覧(['orgMembers', orgId])は、メンバー一覧画面でメールを出すために
     // メールアドレスを持つ。currentUser と同じ理由で、ディスク(IDB)には残さない
     // （取り直しは安い。個人情報がブラウザに居残る場所を増やさない）。

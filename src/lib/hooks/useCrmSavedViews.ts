@@ -1,0 +1,239 @@
+'use client'
+
+import { useCallback, useMemo, useRef } from 'react'
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { createClient } from '@/lib/supabase/client'
+import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import type { SavedViewFilters, SavedViewSobject } from '@/lib/crm/savedViews'
+import type { CrmSavedView } from '@/types/database'
+
+// 読み込み中に毎レンダー新しい [] を返すと、呼び出し側の useMemo の依存が毎回変わるため共有定数にする
+const EMPTY_VIEWS: CrmSavedView[] = []
+
+export interface UseCrmSavedViewsOptions {
+  spaceId: string
+  orgId: string
+  /** 本人の id。分からない間（null）は読まない */
+  meId: string | null
+  sobject: SavedViewSobject
+  /** false の間は取りに行かない。既定 true */
+  enabled?: boolean
+}
+
+export interface UseCrmSavedViewsResult {
+  /** その種類の自分の見方（名前順） */
+  views: CrmSavedView[]
+  /** まだ一度も読めていない間 true（その間は保存させない） */
+  isLoading: boolean
+  /** 作る。DB が決める id が要るので、返ってきてから一覧に足し、読み直す（失敗は例外） */
+  createView: (name: string, filters: SavedViewFilters) => Promise<CrmSavedView>
+  /** 今の条件で上書きする。先に画面へ反映する。同じ行への書き込みは 1 本ずつ送り、全部終わったら DB が受けた値にそろえる（失敗は例外） */
+  updateViewFilters: (id: string, filters: SavedViewFilters) => Promise<void>
+  /** 消す。先に画面から消す。同じ行の上書きのあとに送り、失敗したら DB が受けた値で戻す。0 件なら外したまま（どちらも例外） */
+  deleteView: (id: string) => Promise<void>
+}
+
+async function fetchViews(supabase: SupabaseClient, spaceId: string, userId: string): Promise<CrmSavedView[]> {
+  // RLS でも自分の行しか見えないが、条件にも入れて索引（space_id, user_id, ...）を使う
+  const { data, error } = await supabase
+    .from('crm_saved_views')
+    .select('*')
+    .eq('space_id', spaceId)
+    .eq('user_id', userId)
+  if (error) throw error
+  return (data ?? []) as CrmSavedView[]
+}
+
+const byName = (a: CrmSavedView, b: CrmSavedView) => a.name.localeCompare(b.name, 'ja')
+
+/** 1 行への書き込みの途中の状態。最後の 1 本が終わったら、画面をこの行（DB が受けた値）にそろえる */
+interface RowWrites {
+  pending: number
+  /** DB が最後に受けた行（書き込みを始めた時点の行から始まる） */
+  confirmed: CrmSavedView
+  deleted: boolean
+  /** 画面に出している値（楽観更新の最新。null は消した）。途中で読み直した一覧にも重ねる */
+  shown: CrmSavedView | null
+  /** 前の書き込みが終わってから次を送るための鎖 */
+  chain: Promise<unknown>
+}
+
+/**
+ * 行ごとの書き込みの途中の状態。QueryClient ごとに持つ（一覧を開き直してフックが作り直されても、
+ * 前の書き込みが終わるまで次を送らないため）。キーは space・本人・行
+ */
+const writesByClient = new WeakMap<QueryClient, Map<string, RowWrites>>()
+
+function writesFor(queryClient: QueryClient): Map<string, RowWrites> {
+  let writes = writesByClient.get(queryClient)
+  if (!writes) {
+    writes = new Map()
+    writesByClient.set(queryClient, writes)
+  }
+  return writes
+}
+
+const writesPrefix = (spaceId: string, userId: string) => `${spaceId}\u0000${userId}\u0000`
+
+/** 読み直した一覧に、書き込みの途中の行の画面の値を重ねる（別の行の書き込みのあとの読み直しで、途中の変更を戻さない） */
+function overlayPending(rows: CrmSavedView[], writes: Map<string, RowWrites>, prefix: string): CrmSavedView[] {
+  let out = rows
+  for (const [key, w] of writes) {
+    if (!key.startsWith(prefix)) continue
+    const id = key.slice(prefix.length)
+    const shown = w.shown
+    out = shown ? out.map((r) => (r.id === id ? shown : r)) : out.filter((r) => r.id !== id)
+  }
+  return out
+}
+
+/** 消した件数が 0 件だった（もう無い・RLS で消せない）ときの例外 */
+export class SavedViewNotDeletedError extends Error {
+  constructor() {
+    super('見方を消せませんでした')
+    this.name = 'SavedViewNotDeletedError'
+  }
+}
+
+/**
+ * 一覧の保存する見方（自分の分だけ）。space の全種類を 1 回で読み、種類で絞って返す。
+ * 読めるのも書けるのも、その space の CRM を読める人の自分の行だけ（DB の RLS が確かめる）。
+ */
+export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true }: UseCrmSavedViewsOptions): UseCrmSavedViewsResult {
+  const queryClient = useQueryClient()
+
+  const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null)
+  if (supabaseRef.current == null) supabaseRef.current = createClient()
+  const supabase = supabaseRef.current as unknown as SupabaseClient
+
+  const userId = meId ?? ''
+  const queryKey = useMemo(() => crmQueryKeys.savedViews(spaceId, userId), [spaceId, userId])
+
+  const { data, isPending } = useQuery<CrmSavedView[]>({
+    queryKey,
+    queryFn: async () =>
+      overlayPending(await fetchViews(supabase, spaceId, userId), writesFor(queryClient), writesPrefix(spaceId, userId)),
+    enabled: enabled && !!spaceId && !!meId,
+  })
+
+  const all = meId ? (data ?? EMPTY_VIEWS) : EMPTY_VIEWS
+  const views = useMemo(() => all.filter((v) => v.sobject === sobject).sort(byName), [all, sobject])
+  const isLoading = !!meId && isPending
+
+  const patchList = useCallback(
+    (updater: (rows: CrmSavedView[]) => CrmSavedView[]) => {
+      queryClient.setQueryData<CrmSavedView[]>(queryKey, (old) => updater(old ?? EMPTY_VIEWS))
+    },
+    [queryClient, queryKey]
+  )
+
+  const createView = useCallback(
+    async (name: string, filters: SavedViewFilters): Promise<CrmSavedView> => {
+      const { data: row, error } = await supabase
+        .from('crm_saved_views')
+        .insert({ space_id: spaceId, org_id: orgId, sobject, name, filters })
+        .select('*')
+        .single()
+      if (error) throw error
+      const created = row as CrmSavedView
+      // 読めている一覧にはすぐ足す。そのうえで読み直す（読み込みの途中だったときは、その読み込みが作る前の一覧を
+      // 返しうるので止めてから読み直す。まだ一度も読めていない間の読み込みは、止めないと読み直しに相乗りされる）
+      if (queryClient.getQueryData(queryKey)) {
+        patchList((rows) => (rows.some((r) => r.id === created.id) ? rows : [...rows, created]))
+      }
+      await queryClient.cancelQueries({ queryKey })
+      void queryClient.invalidateQueries({ queryKey })
+      return created
+    },
+    [orgId, patchList, queryClient, queryKey, sobject, spaceId, supabase]
+  )
+
+  const runWrite = useCallback(
+    async (id: string, next: (row: CrmSavedView) => CrmSavedView | null, send: (w: RowWrites) => Promise<void>) => {
+      await queryClient.cancelQueries({ queryKey })
+      const writes = writesFor(queryClient)
+      const writeKey = writesPrefix(spaceId, userId) + id
+      let w = writes.get(writeKey)
+      if (!w) {
+        const row = queryClient.getQueryData<CrmSavedView[]>(queryKey)?.find((r) => r.id === id)
+        if (!row) return
+        w = { pending: 0, confirmed: row, deleted: false, shown: row, chain: Promise.resolve() }
+        writes.set(writeKey, w)
+      }
+      const state = w
+      state.pending += 1
+      const shown = state.shown ? next(state.shown) : null
+      state.shown = shown
+      patchList((rows) => (shown ? rows.map((r) => (r.id === id ? shown : r)) : rows.filter((r) => r.id !== id)))
+      const run = state.chain.then(() => send(state))
+      state.chain = run.catch(() => undefined)
+      try {
+        await run
+      } finally {
+        state.pending -= 1
+        if (state.pending === 0) {
+          // 途中の読み直し（作成後など）は書き込みが DB に入る前の一覧を返しうるので止める。
+          // 止めるのを待つ間に同じ行の書き込みが足されたら、そちらが終わったときにそろえる
+          await queryClient.cancelQueries({ queryKey })
+        }
+        if (state.pending === 0 && writes.get(writeKey) === state) {
+          writes.delete(writeKey)
+          // 画面を DB が受けた値にそろえる（消えたなら消したまま・消すのが失敗したなら戻す）
+          const confirmed = state.confirmed
+          patchList((rows) => {
+            if (state.deleted) return rows.filter((r) => r.id !== id)
+            return rows.some((r) => r.id === id) ? rows.map((r) => (r.id === id ? confirmed : r)) : [...rows, confirmed]
+          })
+          // 書き込みが落ち着いた DB から読み直す
+          void queryClient.invalidateQueries({ queryKey })
+        }
+      }
+    },
+    [patchList, queryClient, queryKey, spaceId, userId]
+  )
+
+  const updateViewFilters = useCallback(
+    (id: string, filters: SavedViewFilters): Promise<void> =>
+      runWrite(
+        id,
+        (row) => ({ ...row, filters }),
+        async (state) => {
+          const { data: row, error } = await supabase
+            .from('crm_saved_views')
+            .update({ filters })
+            .eq('id', id)
+            .select('*')
+            .single()
+          if (error) throw error
+          state.confirmed = (row as CrmSavedView | null) ?? { ...state.confirmed, filters }
+        }
+      ),
+    [runWrite, supabase]
+  )
+
+  const deleteView = useCallback(
+    (id: string): Promise<void> =>
+      runWrite(
+        id,
+        () => null,
+        async (state) => {
+          // RLS で消せないときはエラーにならず 0 件になるので、件数で確かめる
+          const { error, count } = await supabase.from('crm_saved_views').delete({ count: 'exact' }).eq('id', id)
+          if (error) throw error
+          if (count === 0) {
+            // もう無いか見えない行。戻しても使えないので一覧から外したまま、消せなかったことは知らせる
+            state.deleted = true
+            throw new SavedViewNotDeletedError()
+          }
+          state.deleted = true
+        }
+      ),
+    [runWrite, supabase]
+  )
+
+  return useMemo(
+    () => ({ views, isLoading, createView, updateViewFilters, deleteView }),
+    [views, isLoading, createView, updateViewFilters, deleteView]
+  )
+}

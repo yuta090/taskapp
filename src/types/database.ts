@@ -1989,6 +1989,34 @@ export interface Database {
           sort_order?: number
         }
       }
+      /** 一覧の保存する見方（本人だけ。filters は URL のクエリのキー → 値） */
+      crm_saved_views: {
+        Row: {
+          id: string
+          space_id: string
+          org_id: string
+          user_id: string
+          updated_by: string | null
+          created_at: string
+          updated_at: string
+          sobject: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          /** 前後の空白なし・1〜40 文字。同じ人・space・種類で大文字小文字を問わず重ねない */
+          name: string
+          filters: Record<string, string>
+        }
+        // user_id は DB が auth.uid() を入れる（書けない）
+        Insert: {
+          space_id: string
+          org_id: string
+          sobject: 'Account' | 'Contact' | 'Opportunity' | 'Lead' | 'Task'
+          name: string
+          filters?: Record<string, string>
+        }
+        Update: {
+          name?: string
+          filters?: Record<string, string>
+        }
+      }
       crm_activities: {
         Row: {
           id: string
@@ -2506,6 +2534,7 @@ export type CrmOpportunityContactRoleInsert = Tables['crm_opportunity_contact_ro
 export type CrmOpportunityContactRoleUpdate = Tables['crm_opportunity_contact_roles']['Update']
 export type CrmTaskStatus = Tables['crm_task_statuses']['Row']
 export type CrmCustomFieldDef = Tables['crm_custom_field_defs']['Row']
+export type CrmSavedView = Tables['crm_saved_views']['Row']
 export type CrmActivity = Tables['crm_activities']['Row']
 export type CrmActivityInsert = Tables['crm_activities']['Insert']
 export type CrmActivityUpdate = Tables['crm_activities']['Update']

@@ -99,6 +99,10 @@ vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({
 }))
 vi.mock('@/lib/hooks/useSpaceMembers', () => ({ useSpaceMembers: (...a: unknown[]) => mockMembers(...a) }))
 vi.mock('@/components/layout/AppShell', () => ({ useInspector: () => ({ setInspector }) }))
+const mockSavedViews = vi.hoisted(() => ({ views: [] as unknown[] }))
+vi.mock('@/lib/hooks/useCrmSavedViews', () => ({
+  useCrmSavedViews: () => ({ views: mockSavedViews.views, createView: vi.fn(), updateViewFilters: vi.fn(), deleteView: vi.fn() }),
+}))
 vi.mock('next/navigation', () => ({ useSearchParams: () => searchParamsRef.current }))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 // jsdom には高さが無く、仮想化すると 1 行も描かれない。ここでは全行を描く
@@ -290,6 +294,19 @@ describe('LeadsClient — 一覧', () => {
     expect(rowIds(OPEN)).toEqual(['l2'])
     fireEvent.click(screen.getByRole('button', { name: 'すべて' }))
     expect(rowIds(OPEN)).toEqual(['l1', 'l2', 'l3'])
+  })
+
+  it('状況の絞り込みも見方に入る（選ぶとその見方の名前がボタンに出る・当てると戻る）', () => {
+    mockSavedViews.views = [{ id: 'v1', name: '未対応だけ', sobject: 'Lead', filters: { status: 'new' } }]
+    setup()
+    expect(screen.queryByRole('button', { name: /未対応だけ/ })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '未対応' }))
+    expect(screen.getByRole('button', { name: /未対応だけ（見方）/ })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'すべて' }))
+    fireEvent.click(screen.getByRole('button', { name: /見方/ }))
+    fireEvent.click(screen.getByRole('button', { name: '未対応だけ' }))
+    expect(screen.getByRole('button', { name: '未対応' })).toHaveAttribute('aria-pressed', 'true')
+    mockSavedViews.views = []
   })
 
   it('担当の絞り込み: 自分・全員・担当者', () => {

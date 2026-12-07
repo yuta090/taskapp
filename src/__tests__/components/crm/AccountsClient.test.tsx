@@ -145,6 +145,10 @@ vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({
 }))
 vi.mock('@/lib/hooks/useSpaceMembers', () => ({ useSpaceMembers: (...a: unknown[]) => mockMembers(...a) }))
 vi.mock('@/components/layout/AppShell', () => ({ useInspector: () => ({ setInspector }) }))
+const mockSavedViews = vi.hoisted(() => ({ views: [] as unknown[] }))
+vi.mock('@/lib/hooks/useCrmSavedViews', () => ({
+  useCrmSavedViews: () => ({ views: mockSavedViews.views, createView: vi.fn(), updateViewFilters: vi.fn(), deleteView: vi.fn() }),
+}))
 vi.mock('next/navigation', () => ({ useSearchParams: () => new URLSearchParams() }))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 // jsdom には高さが無く、仮想化すると 1 行も描かれない。ここでは全行を描く
@@ -277,6 +281,19 @@ describe('AccountsClient — 一覧', () => {
     fireEvent.click(screen.getByRole('checkbox', { name: 'アーカイブも表示' }))
     expect(screen.getByText('昔のガンマ')).toBeInTheDocument()
     expect(screen.getByText('3 件')).toBeInTheDocument()
+  })
+
+  it('「アーカイブも表示」も見方に入る（付けると、その見方の名前がボタンに出る・当てると付く）', () => {
+    mockSavedViews.views = [{ id: 'v1', name: 'アーカイブ込み', sobject: 'Account', filters: { archived: '1' } }]
+    setup()
+    expect(screen.queryByRole('button', { name: /アーカイブ込み/ })).toBeNull()
+    fireEvent.click(screen.getByRole('checkbox', { name: 'アーカイブも表示' }))
+    expect(screen.getByRole('button', { name: /アーカイブ込み（見方）/ })).toBeTruthy()
+    fireEvent.click(screen.getByRole('checkbox', { name: 'アーカイブも表示' }))
+    fireEvent.click(screen.getByRole('button', { name: /見方/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'アーカイブ込み' }))
+    expect(screen.getByRole('checkbox', { name: 'アーカイブも表示' })).toBeChecked()
+    mockSavedViews.views = []
   })
 
   it('番号・電話・担当・更新日（日本時間）を行に出す', () => {
