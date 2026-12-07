@@ -1,0 +1,178 @@
+'use client'
+
+import { useState } from 'react'
+import { CheckSquare, X as XIcon } from '@phosphor-icons/react'
+import { toast } from 'sonner'
+import { BULK_UPDATE_MAX, runBulkUpdate } from '@/lib/crm/bulkUpdate'
+
+/** 一覧のツールバーに置く「選択」ボタン（編集できる人にだけ出す） */
+export function CrmSelectModeButton({ active, onClick }: { active: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={active}
+      aria-label="まとめて変更"
+      title="複数の行の担当などをまとめて変える"
+      className={`flex flex-shrink-0 items-center gap-1 h-7 px-2.5 text-xs font-medium rounded-md border transition-colors ${
+        active ? 'bg-indigo-50 border-indigo-300 text-indigo-ink' : 'bg-surface border-gray-200 text-gray-700 hover:bg-gray-50'
+      }`}
+    >
+      <CheckSquare className="text-sm" aria-hidden />
+      <span>{active ? '選択中' : '選択'}</span>
+    </button>
+  )
+}
+
+interface Option {
+  value: string
+  label: string
+}
+
+interface CrmBulkBarProps {
+  /** 選んでいる行（見えている行だけ。一覧の順） */
+  selectedIds: readonly string[]
+  /** 見えている行の数（「すべて選ぶ」の件数） */
+  visibleCount: number
+  allChecked: boolean
+  onToggleAll: () => void
+  onExit: () => void
+  /** 変えられた行を選択から外す */
+  onDeselect: (ids: readonly string[]) => void
+  owners: ReadonlyArray<{ id: string; name: string }>
+  updateOwner: (id: string, ownerId: string) => Promise<unknown>
+  /** フェーズ（商談だけ）。渡したときだけ出す */
+  stages?: readonly Option[]
+  updateStage?: (id: string, stageName: string) => Promise<unknown>
+}
+
+const SELECT_CLASS =
+  'h-7 px-2 text-xs text-gray-700 bg-surface border border-gray-200 rounded-md disabled:opacity-40 disabled:cursor-not-allowed'
+
+/**
+ * 選択モードのあいだ一覧の下に出す、まとめて変えるバー（タスク一覧の型）。
+ * 1 件ずつの更新を選んだ行の分だけ呼ぶ。変えられた行は選択から外し、失敗した行は選んだまま件数と理由を出す
+ * （もう一度選び直して試せるように）。
+ */
+export function CrmBulkBar({
+  selectedIds,
+  visibleCount,
+  allChecked,
+  onToggleAll,
+  onExit,
+  onDeselect,
+  owners,
+  updateOwner,
+  stages,
+  updateStage,
+}: CrmBulkBarProps) {
+  const [busy, setBusy] = useState(false)
+  const [failure, setFailure] = useState<string | null>(null)
+  const overLimit = selectedIds.length > BULK_UPDATE_MAX
+  const disabled = busy || selectedIds.length === 0 || overLimit
+
+  const run = async (what: string, label: string, update: (id: string) => Promise<unknown>) => {
+    const ids = [...selectedIds]
+    if (ids.length === 0 || ids.length > BULK_UPDATE_MAX) return
+    setBusy(true)
+    setFailure(null)
+    try {
+      const { succeeded, failed } = await runBulkUpdate(ids, update)
+      if (succeeded.length > 0) {
+        onDeselect(succeeded)
+        toast.success(`${succeeded.length} 件の${what}を「${label}」にしました`)
+      }
+      if (failed.length > 0) {
+        setFailure(`${failed.length} 件は変えられませんでした（${failed[0].message}）`)
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div
+      role="region"
+      aria-label="まとめて変更"
+      className="flex-shrink-0 flex flex-wrap items-center gap-3 border-t border-gray-200 bg-gray-50 px-4 py-2"
+    >
+      <span className="text-xs font-medium text-gray-700 tabular-nums">{`${selectedIds.length} 件選択`}</span>
+      <button
+        type="button"
+        onClick={onToggleAll}
+        disabled={busy || visibleCount === 0}
+        className="text-xs text-gray-600 underline-offset-2 hover:underline disabled:opacity-40"
+      >
+        {allChecked ? 'すべて外す' : `表示中の ${visibleCount.toLocaleString('ja-JP')} 件をすべて選ぶ`}
+      </button>
+
+      <div className="h-4 w-px bg-gray-300" />
+
+      <select
+        aria-label="担当をまとめて変える"
+        value=""
+        disabled={disabled}
+        onChange={(e) => {
+          const ownerId = e.target.value
+          if (ownerId === '') return
+          const name = owners.find((o) => o.id === ownerId)?.name ?? ''
+          void run('担当', name, (id) => updateOwner(id, ownerId))
+        }}
+        className={SELECT_CLASS}
+      >
+        <option value="">担当を変える</option>
+        {owners.map((o) => (
+          <option key={o.id} value={o.id}>
+            {o.name}
+          </option>
+        ))}
+      </select>
+
+      {stages && updateStage && (
+        <select
+          aria-label="フェーズをまとめて変える"
+          value=""
+          disabled={disabled}
+          onChange={(e) => {
+            const stageName = e.target.value
+            if (stageName === '') return
+            const label = stages.find((s) => s.value === stageName)?.label ?? stageName
+            void run('フェーズ', label, (id) => updateStage(id, stageName))
+          }}
+          className={SELECT_CLASS}
+        >
+          <option value="">フェーズを変える</option>
+          {stages.map((s) => (
+            <option key={s.value} value={s.value}>
+              {s.label}
+            </option>
+          ))}
+        </select>
+      )}
+
+      {overLimit && (
+        <span className="text-xs text-gray-500">{`まとめて変えられるのは ${BULK_UPDATE_MAX} 件までです`}</span>
+      )}
+      {busy && (
+        <span role="status" className="text-xs text-gray-500">
+          変更中…
+        </span>
+      )}
+      {failure && !busy && (
+        <span role="alert" className="text-xs text-red-600">
+          {failure}
+        </span>
+      )}
+
+      <div className="flex-1" />
+      <button
+        type="button"
+        onClick={onExit}
+        className="flex items-center gap-1 px-2 py-1 text-xs text-gray-500 hover:text-gray-700 hover:bg-surface rounded transition-colors"
+      >
+        <XIcon className="text-xs" aria-hidden />
+        選択をやめる
+      </button>
+    </div>
+  )
+}

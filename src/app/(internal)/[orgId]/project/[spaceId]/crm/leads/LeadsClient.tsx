@@ -1,9 +1,9 @@
 'use client'
 
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { CircleDashed, MagnifyingGlass } from '@phosphor-icons/react'
+import { Check, CircleDashed, MagnifyingGlass } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useCrmInspector } from '@/components/crm/useCrmInspector'
 import { replaceQuery } from '@/components/crm/replaceQuery'
@@ -18,6 +18,8 @@ import { useCrmServerSearch } from '@/lib/hooks/useCrmServerSearch'
 import { useDebouncedValue } from '@/lib/hooks/useDebouncedValue'
 import { ServerSearchStatus } from '@/components/crm/ServerSearchStatus'
 import { CsvExportButton } from '@/components/crm/CsvExportButton'
+import { CrmBulkBar, CrmSelectModeButton } from '@/components/crm/CrmBulkBar'
+import { useCrmSelection } from '@/components/crm/useCrmSelection'
 import { CRM_SEARCH_DEBOUNCE_MS, isServerSearchQuery, overlayLocalRows } from '@/lib/crm/serverSearch'
 import type { OwnerFilter } from '@/lib/crm/accountSearch'
 import { isLeadUntouched, LEAD_UNTOUCHED_LABEL } from '@/lib/crm/followUp'
@@ -53,7 +55,10 @@ function LeadRowView({
   ownerName,
   untouched,
   selected,
+  selectMode,
+  checked,
   onSelect,
+  onToggle,
   top,
 }: {
   lead: CrmLead
@@ -61,28 +66,43 @@ function LeadRowView({
   ownerName: string
   untouched: boolean
   selected: boolean
+  selectMode: boolean
+  checked: boolean
   onSelect: (id: string) => void
+  onToggle: (id: string) => void
   top: number
 }) {
+  const activate = () => (selectMode ? onToggle(lead.id) : onSelect(lead.id))
   return (
     <div
-      role="button"
+      {...(selectMode
+        ? { role: 'checkbox', 'aria-checked': checked, 'aria-label': lead.name }
+        : { role: 'button', 'aria-pressed': selected })}
       tabIndex={0}
-      aria-pressed={selected}
       data-testid={`crm-lead-row-${lead.id}`}
-      onClick={() => onSelect(lead.id)}
+      onClick={activate}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault()
-          onSelect(lead.id)
+          activate()
         }
       }}
       style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: ROW_HEIGHT, transform: `translateY(${top}px)` }}
       className={`${GRID} border-b border-gray-100 cursor-pointer text-sm text-gray-900 transition-colors ${
-        selected ? 'bg-gray-100' : 'hover:bg-gray-50'
+        selectMode && checked ? 'bg-indigo-50' : selected && !selectMode ? 'bg-gray-100' : 'hover:bg-gray-50'
       }`}
     >
-      <span className="truncate font-medium">{lead.name}</span>
+      <span className="flex min-w-0 items-center gap-2 font-medium">
+        {selectMode && (
+          <span
+            aria-hidden
+            className={`flex h-4 w-4 flex-shrink-0 items-center justify-center rounded border ${checked ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-gray-300 bg-surface'}`}
+          >
+            {checked && <Check weight="bold" className="text-2xs" />}
+          </span>
+        )}
+        <span className="truncate">{lead.name}</span>
+      </span>
       <span className={`text-gray-500 truncate ${MD_ONLY}`}>{lead.company}</span>
       <span className={`text-gray-500 truncate ${WIDE_ONLY}`}>{lead.phone ?? lead.mobile_phone ?? ''}</span>
       <span className="text-gray-500 truncate">{statusLabel}</span>
@@ -121,7 +141,7 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
   const { meId } = useCrmPermissions(orgId, spaceId)
   const { rows: mineRows } = useCrmAccessMine(orgId)
   const { canWrite } = selectMyAccess(mineRows, spaceId)
-  const { leads, convertedLeads, isPending, isLoadingError, truncated, createLead } = useCrmLeads({
+  const { leads, convertedLeads, isPending, isLoadingError, truncated, createLead, updateLead } = useCrmLeads({
     spaceId,
     orgId,
     meId,
@@ -213,6 +233,14 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
       }
     })
   }, [filtered, sort, statuses, ownerNameById])
+  const visibleIds = useMemo(() => visible.map((r) => r.id), [visible])
+  const selection = useCrmSelection(visibleIds)
+  // 取引開始済みも出す見方では選べない（取引開始済みのリードは更新できないため）。その見方に切り替えたら選択を終える
+  const exitSelection = selection.exit
+  useEffect(() => {
+    if (includeConverted) exitSelection()
+  }, [includeConverted, exitSelection])
+
   // 書き出すのは未変換のリードだけ（取引開始済みは取り込むと、ふつうのリードに戻ってしまうため）
   const exportRows = useMemo(() => visible.filter((l) => !l.is_converted), [visible])
 
@@ -331,6 +359,9 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
       <div className="flex items-center gap-4 px-4 py-1.5 border-b border-gray-100 text-xs text-gray-500">
         <span className="tabular-nums">{visible.length} 件</span>
         <div className="ml-auto flex items-center gap-2">
+          {canWrite && !includeConverted && (
+            <CrmSelectModeButton active={selection.selectMode} onClick={selection.toggleMode} />
+          )}
           {includeConverted && <span className="text-[11px] text-gray-400">取引開始済みのリードは書き出しません</span>}
           <CsvExportButton spaceId={spaceId} sobject="Lead" rows={exportRows} />
         </div>
@@ -418,7 +449,10 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
                   ownerName={lead.owner_id ? (ownerNameById.get(lead.owner_id) ?? '') : ''}
                   untouched={isLeadUntouched(lead, defaultStatusName, now)}
                   selected={lead.id === selectedId}
+                  selectMode={selection.selectMode}
+                  checked={selection.isChecked(lead.id)}
                   onSelect={select}
+                  onToggle={selection.toggle}
                   top={vItem.start}
                 />
               )
@@ -431,6 +465,18 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
           </p>
         )}
       </div>
+      {canWrite && selection.selectMode && (
+        <CrmBulkBar
+          selectedIds={selection.selectedIds}
+          visibleCount={visibleIds.length}
+          allChecked={selection.allChecked}
+          onToggleAll={selection.toggleAll}
+          onExit={selection.exit}
+          onDeselect={selection.deselect}
+          owners={owners}
+          updateOwner={(id, ownerId) => updateLead(id, { owner_id: ownerId })}
+        />
+      )}
     </div>
   )
 }

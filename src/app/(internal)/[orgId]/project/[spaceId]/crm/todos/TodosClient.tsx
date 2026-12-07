@@ -3,10 +3,12 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { Circle, CheckCircle } from '@phosphor-icons/react'
+import { Check, Circle, CheckCircle } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useCrmInspector } from '@/components/crm/useCrmInspector'
 import { CsvExportButton } from '@/components/crm/CsvExportButton'
+import { CrmBulkBar, CrmSelectModeButton } from '@/components/crm/CrmBulkBar'
+import { useCrmSelection } from '@/components/crm/useCrmSelection'
 import { replaceQuery } from '@/components/crm/replaceQuery'
 import { SortHeaderCell } from '@/components/crm/SortHeaderCell'
 import { useCrmListSort } from '@/components/crm/useCrmListSort'
@@ -72,8 +74,11 @@ function TodoLine({
   overdue,
   selected,
   canWrite,
+  selectMode,
+  checked,
   onSelect,
   onToggle,
+  onToggleChecked,
   top,
 }: {
   activity: CrmActivity
@@ -84,38 +89,57 @@ function TodoLine({
   overdue: boolean
   selected: boolean
   canWrite: boolean
+  selectMode: boolean
+  checked: boolean
   onSelect: (id: string) => void
   onToggle: (activity: CrmActivity) => void
+  onToggleChecked: (id: string) => void
   top: number
 }) {
   const done = activity.is_closed
+  const activate = () => (selectMode ? onToggleChecked(activity.id) : onSelect(activity.id))
   return (
     <div
       style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: ROW_HEIGHT, transform: `translateY(${top}px)` }}
-      className={`flex items-center border-b border-gray-100 transition-colors ${selected ? 'bg-gray-100' : 'hover:bg-gray-50'}`}
+      className={`flex items-center border-b border-gray-100 transition-colors ${
+        selectMode && checked ? 'bg-indigo-50' : selected && !selectMode ? 'bg-gray-100' : 'hover:bg-gray-50'
+      }`}
     >
-      {/* 左の四角: その場で完了（完了の一覧では未完了に戻す）。行の選択とは別 */}
-      <div className={CHECK_COL}>
-        <button
-          type="button"
-          disabled={!canWrite}
-          aria-label={done ? `「${activity.subject}」を未完了に戻す` : `「${activity.subject}」を完了にする`}
-          onClick={() => onToggle(activity)}
-          className="p-1 rounded-full text-gray-400 hover:text-indigo-ink disabled:opacity-40 disabled:hover:text-gray-400 transition-colors"
-        >
-          {done ? <CheckCircle weight="fill" className="text-lg text-green-600" /> : <Circle className="text-lg" />}
-        </button>
-      </div>
+      {/* 左の四角: その場で完了（完了の一覧では未完了に戻す）。行の選択とは別。
+          選択モード中は完了の四角を隠し、選ぶ四角だけにする（行の四角は 1 つだけ） */}
+      {selectMode ? (
+        <div className={CHECK_COL} onClick={() => onToggleChecked(activity.id)}>
+          <span
+            aria-hidden
+            className={`flex h-4 w-4 flex-shrink-0 items-center justify-center rounded border ${checked ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-gray-300 bg-surface'}`}
+          >
+            {checked && <Check weight="bold" className="text-2xs" />}
+          </span>
+        </div>
+      ) : (
+        <div className={CHECK_COL}>
+          <button
+            type="button"
+            disabled={!canWrite}
+            aria-label={done ? `「${activity.subject}」を未完了に戻す` : `「${activity.subject}」を完了にする`}
+            onClick={() => onToggle(activity)}
+            className="p-1 rounded-full text-gray-400 hover:text-indigo-ink disabled:opacity-40 disabled:hover:text-gray-400 transition-colors"
+          >
+            {done ? <CheckCircle weight="fill" className="text-lg text-green-600" /> : <Circle className="text-lg" />}
+          </button>
+        </div>
+      )}
       <div
-        role="button"
+        {...(selectMode
+          ? { role: 'checkbox', 'aria-checked': checked, 'aria-label': activity.subject }
+          : { role: 'button', 'aria-pressed': selected })}
         tabIndex={0}
-        aria-pressed={selected}
         data-testid={`crm-todo-row-${activity.id}`}
-        onClick={() => onSelect(activity.id)}
+        onClick={activate}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault()
-            onSelect(activity.id)
+            activate()
           }
         }}
         className={`${GRID} h-full flex-1 min-w-0 cursor-pointer text-sm text-gray-900`}
@@ -267,6 +291,9 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
   // 「CSV で書き出す」の対象。いま見ている行の全件（仮想化で画面外の行も含む）
   const exportRows = useMemo(() => items.flatMap((item) => (item.kind === 'row' ? [item.activity] : [])), [items])
 
+  const visibleIds = useMemo(() => exportRows.map((r) => r.id), [exportRows])
+  const selection = useCrmSelection(visibleIds)
+
   // 右の Inspector（ToDo ⇄ 関連先の行き来もここで持つ）
   useCrmInspector({
     orgId,
@@ -364,7 +391,8 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
             {v.label}
           </button>
         ))}
-        <div className="ml-auto">
+        <div className="ml-auto flex items-center gap-2">
+          {canWrite && <CrmSelectModeButton active={selection.selectMode} onClick={selection.toggleMode} />}
           <CsvExportButton
             spaceId={spaceId}
             sobject="Task"
@@ -468,8 +496,11 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
                   overdue={!a.is_closed && a.activity_date != null && a.activity_date < today}
                   selected={a.id === selectedId}
                   canWrite={canWrite}
+                  selectMode={selection.selectMode}
+                  checked={selection.isChecked(a.id)}
                   onSelect={select}
                   onToggle={toggleDone}
+                  onToggleChecked={selection.toggle}
                   top={vItem.start}
                 />
               )
@@ -487,6 +518,18 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
           </p>
         )}
       </div>
+      {canWrite && selection.selectMode && (
+        <CrmBulkBar
+          selectedIds={selection.selectedIds}
+          visibleCount={visibleIds.length}
+          allChecked={selection.allChecked}
+          onToggleAll={selection.toggleAll}
+          onExit={selection.exit}
+          onDeselect={selection.deselect}
+          owners={owners}
+          updateOwner={(id, ownerId) => updateActivity(id, { owner_id: ownerId })}
+        />
+      )}
     </div>
   )
 }

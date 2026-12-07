@@ -650,3 +650,45 @@ describe('AccountsClient — CSV で書き出す', () => {
     expect(screen.getByRole('button', { name: 'CSV で書き出す' })).toBeEnabled()
   })
 })
+
+describe('AccountsClient — まとめて変更（選択モード）', () => {
+  it('編集できない人には「まとめて変更」ボタンが出ない', () => {
+    setup({ canWrite: false })
+    expect(screen.queryByRole('button', { name: 'まとめて変更' })).toBeNull()
+  })
+
+  it('ボタンを押して行を押すと、行が選ばれた状態になる。Inspector は開かない', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    fireEvent.click(screen.getByTestId('crm-account-row-a1'))
+    expect(screen.getByRole('checkbox', { name: '株式会社アルファ' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('checkbox', { name: 'ベータ商事' })).toHaveAttribute('aria-checked', 'false')
+    expect(lastInspector()).toBeNull()
+    // もう一度押すと外れる
+    fireEvent.click(screen.getByTestId('crm-account-row-a1'))
+    expect(screen.getByRole('checkbox', { name: '株式会社アルファ' })).toHaveAttribute('aria-checked', 'false')
+  })
+
+  it('2 行選んで担当をまとめて変えると、updateAccount を 2 行それぞれに呼ぶ', async () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    fireEvent.click(screen.getByTestId('crm-account-row-a1'))
+    fireEvent.click(screen.getByTestId('crm-account-row-a2'))
+    expect(screen.getByText('2 件選択')).toBeInTheDocument()
+    fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: ME } })
+    await waitFor(() => expect(updateAccount).toHaveBeenCalledTimes(2))
+    expect(updateAccount).toHaveBeenCalledWith('a1', { owner_id: ME })
+    expect(updateAccount).toHaveBeenCalledWith('a2', { owner_id: ME })
+  })
+
+  it('「選択をやめる」でバーが消え、行は元の押すと Inspector が開く形に戻る', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    expect(screen.getByRole('region', { name: 'まとめて変更' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '選択をやめる' }))
+    expect(screen.queryByRole('region', { name: 'まとめて変更' })).toBeNull()
+    expect(screen.queryByRole('checkbox', { name: '株式会社アルファ' })).toBeNull()
+    fireEvent.click(screen.getByTestId('crm-account-row-a1'))
+    expect(lastInspector()).not.toBeNull()
+  })
+})
