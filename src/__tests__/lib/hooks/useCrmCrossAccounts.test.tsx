@@ -695,6 +695,102 @@ describe('useCrmCrossAccounts — チェック 0 件から読み直している�
   })
 })
 
+describe('useCrmCrossAccounts — 権限の状態は今の epoch だけで決める（codex 15 回目）', () => {
+  const blur = async () => {
+    await act(async () => {
+      focusManager.setFocused(false)
+      focusManager.setFocused(true)
+    })
+  }
+
+  it('前回の確認が 0 件・再確認に失敗したあと、フォーカス復帰して新しい応答を待つ間は checking。0 件の成功応答が返って初めて confirmed（権限なし）', async () => {
+    setup()
+    mine = []
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('noAccess'))
+    failMine = true
+    await blur()
+    await waitFor(() => expect(result.current.mineStatus).toBe('failed'))
+    failMine = false
+
+    const gate = deferred()
+    holdMine = gate.promise
+    await blur() // 手動の読み直しではなくフォーカス復帰
+    await waitFor(() => expect(result.current.mineStatus).toBe('checking'))
+    expect(result.current.status).toBe('noAccess')
+
+    holdMine = null
+    gate.resolve()
+    await waitFor(() => expect(result.current.mineStatus).toBe('confirmed'))
+    expect(result.current.status).toBe('noAccess')
+  })
+
+  it('同じ状況でオフラインなら paused', async () => {
+    setup()
+    mine = []
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('noAccess'))
+    failMine = true
+    await blur()
+    await waitFor(() => expect(result.current.mineStatus).toBe('failed'))
+    failMine = false
+
+    onlineManager.setOnline(false)
+    try {
+      await blur()
+      await waitFor(() => expect(result.current.mineStatus).toBe('paused'))
+    } finally {
+      await act(async () => {
+        onlineManager.setOnline(true)
+      })
+    }
+    await waitFor(() => expect(result.current.mineStatus).toBe('confirmed'))
+  })
+
+  it('確認済みの権限がまだ無い（初回の失敗）あと、オフラインで読み直すと、status は loading で mineStatus は paused', async () => {
+    setup()
+    failMine = true
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('error'))
+    expect(result.current.mineStatus).toBe('failed')
+    failMine = false
+
+    onlineManager.setOnline(false)
+    try {
+      await act(async () => {
+        await result.current.retry()
+      })
+      await waitFor(() => expect(result.current.mineStatus).toBe('paused'))
+      expect(result.current.status).toBe('loading')
+    } finally {
+      await act(async () => {
+        onlineManager.setOnline(true)
+      })
+    }
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(result.current.mineStatus).toBe('confirmed')
+  })
+
+  it('一覧がある画面では、フォーカス復帰の確認中も一覧のまま（直前の確認済みの表）。mineStatus だけ checking になる', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    const gate = deferred()
+    holdMine = gate.promise
+    await blur()
+    await waitFor(() => expect(result.current.mineStatus).toBe('checking'))
+    expect(result.current.status).toBe('ready')
+    expect(result.current.companies.length).toBeGreaterThan(0)
+    holdMine = null
+    gate.resolve()
+    await waitFor(() => expect(result.current.mineStatus).toBe('confirmed'))
+  })
+})
+
 describe('useCrmCrossAccounts — space の名前（アーカイブ）の再確認', () => {
   const spacesOf = (r: { current: ReturnType<typeof useCrmCrossAccounts> }) =>
     Array.from(new Set(r.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId)))).sort()

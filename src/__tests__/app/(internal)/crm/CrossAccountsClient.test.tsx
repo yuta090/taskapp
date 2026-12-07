@@ -165,6 +165,33 @@ describe('CrossAccountsClient', () => {
     expect(screen.queryByText(/権限がありません/)).toBeNull()
   })
 
+  it('読み込み中で権限の確認が paused のときは「接続を待っています」を出す。checking のときは出さない（codex 15 回目）', () => {
+    mocks.cross.mockReturnValue({ status: 'loading', companies: [], hasError: false, spaceCount: 0, mineStatus: 'paused', retry })
+    const { container, unmount } = render(<CrossAccountsClient orgId="org1" />)
+    expect(container.querySelector('[aria-busy="true"]')).not.toBeNull()
+    expect(screen.getByText('接続を待っています')).toBeInTheDocument()
+    unmount()
+
+    mocks.cross.mockReturnValue({ status: 'loading', companies: [], hasError: false, spaceCount: 0, mineStatus: 'checking', retry })
+    render(<CrossAccountsClient orgId="org1" />)
+    expect(screen.queryByText('接続を待っています')).toBeNull()
+  })
+
+  it('初回の確認の失敗（status が error）では、失敗の案内を重ねて出さない（読み直すは 1 つ）', () => {
+    mocks.cross.mockReturnValue({ status: 'error', companies: [], hasError: false, spaceCount: 0, mineStatus: 'failed', retry })
+    render(<CrossAccountsClient orgId="org1" />)
+    expect(screen.getAllByRole('button', { name: '読み直す' })).toHaveLength(1)
+    expect(screen.queryByText(/最新の権限を確認できませんでした/)).toBeNull()
+  })
+
+  it('一覧がある画面で checking の間は、案内を何も出さない', () => {
+    ready({ mineStatus: 'checking' })
+    render(<CrossAccountsClient orgId="org1" />)
+    expect(screen.getAllByTestId('crm-cross-company')).toHaveLength(2)
+    expect(screen.queryByText(/権限を確認しています/)).toBeNull()
+    expect(screen.queryByText(/最新の権限を確認できませんでした/)).toBeNull()
+  })
+
   it('失敗したら読み直すボタンを出し、押すと取り直す', () => {
     mocks.cross.mockReturnValue({ status: 'error', companies: [], hasError: true, spaceCount: 0, retry })
     render(<CrossAccountsClient orgId="org1" />)

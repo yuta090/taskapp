@@ -116,17 +116,18 @@ export function useCrmCrossAccounts(orgId: string | null) {
   const verifiedRows = confirmedMine && confirmedMine.orgId === orgId ? confirmedMine.rows : undefined
   const mineVerified = enabledForOrg && verifiedRows !== undefined
   const mineFailed = enabledForOrg && !mineVerified && !!mineFresh && !mineFresh.ok
-  // 確認できたあとの再確認（タブに戻ったときなど）の失敗。一覧は残すが、最新の権限を確認できていないことを画面に出す
-  const mineRecheckFailed = enabledForOrg && mineVerified && !!mineFresh && !mineFresh.ok
-  // 「読み直す」を押してから、今の epoch 以降に始まった取得が終わる（mineFresh ができる）までは確認中。
-  // epoch が進んで古い応答が除外されたときも、確認中を続ける。印を外すのは、押した時点より新しい epoch で確認が返った（成功・失敗）とき
-  // （押した直後の、epoch を進める前の描画に残っている古い mineFresh では外さない）
-  const [mineRetriedEpoch, setMineRetriedEpoch] = useState<number | null>(null)
-  if (mineRetriedEpoch !== null && mineFresh && mineEpoch > mineRetriedEpoch) setMineRetriedEpoch(null)
-  const mineRechecking = enabledForOrg && mineVerified && mineRetriedEpoch !== null && !mineFresh
-  // 権限の確認の状態を 1 つにまとめる（画面はこの値だけで分岐する）。
-  // failed=一度確認できたあとの再確認に失敗 / checking=読み直しの確認中 / paused=その確認が保留中（オフラインなど）/ confirmed=それ以外
-  const mineStatus: CrmMineStatus = mineRecheckFailed ? 'failed' : mineRechecking ? (mine.isPaused ? 'paused' : 'checking') : 'confirmed'
+  // 権限の確認の状態は、今の epoch の取得だけで決める（手動の読み直し・タブに戻った・復元完了・開いた・組み合わせの変化はどれも epoch が進む）。
+  // confirmed=今の epoch 以降に始まった取得が成功 / failed=その取得が失敗 / paused=その取得が保留中（オフラインなど）/ checking=まだ返っていない。
+  // 一覧は直前に確認できた表のまま出し、案内だけこの値に従う。画面はこの値だけで分岐する
+  const mineStatus: CrmMineStatus = !enabledForOrg
+    ? 'confirmed'
+    : mineFresh
+      ? mineFresh.ok
+        ? 'confirmed'
+        : 'failed'
+      : mine.isPaused
+        ? 'paused'
+        : 'checking'
 
   // チェックのある space（サーバーから取れた行だけ。復元しただけの値・setQueryData で差し替わった値は使わない）
   const mineIds = useMemo(
@@ -205,16 +206,13 @@ export function useCrmCrossAccounts(orgId: string | null) {
 
   const retry = useCallback(async () => {
     const jobs: Array<Promise<unknown>> = []
-    if (mineFailed || mineRecheckFailed) {
-      setMineRetriedEpoch(mineEpoch)
-      setAttempt((n) => n + 1)
-    }
+    if (mineStatus === 'failed') setAttempt((n) => n + 1)
     if (spaces.isError) setSpacesAttempt((n) => n + 1)
     for (const s of states) {
       if (s.failed) jobs.push(queryClient.refetchQueries({ queryKey: crmQueryKeys.accounts(s.spaceId) }))
     }
     await Promise.all(jobs)
-  }, [queryClient, mineFailed, mineRecheckFailed, mineEpoch, spaces, states, setAttempt, setSpacesAttempt, setMineRetriedEpoch])
+  }, [queryClient, mineStatus, spaces, states, setAttempt, setSpacesAttempt])
 
   return {
     status,
@@ -227,7 +225,7 @@ export function useCrmCrossAccounts(orgId: string | null) {
     truncated,
     /** 読んでいる space の数（チェックのある space の数） */
     spaceCount: targetIds.length,
-    /** 権限の確認の状態（failed の間、一覧は直前に確認できた内容のまま） */
+    /** 権限の確認の状態（今の epoch の取得だけで決まる。failed・checking の間、一覧は直前に確認できた内容のまま） */
     mineStatus,
     retry,
   }

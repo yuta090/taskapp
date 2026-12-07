@@ -198,7 +198,8 @@ export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
   const denied = status === 'disabled' || status === 'noAccess'
   const deniedMessage = mineStatus === 'checking' ? CHECKING_MESSAGE : mineStatus === 'paused' ? WAITING_MESSAGE : mineStatus === 'failed' ? null : NO_ACCESS_MESSAGE
   // 前回の権限確認がチェック 0 件（noAccess）でも、再確認に失敗したら案内と読み直すを出す
-  const recheckNotice = mineStatus === 'failed' ? (
+  // （初回の確認の失敗は status が error で、読み直すも出るので、ここでは重ねない）
+  const recheckNotice = mineStatus === 'failed' && status !== 'error' ? (
     <div role="alert" className="flex items-center gap-3 px-4 py-2 border-b border-gray-100 text-xs text-gray-600">
       <span>
         {status === 'noAccess'
@@ -276,6 +277,7 @@ export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
           <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto">
             {status === 'loading' ? (
               <div aria-busy="true">
+                {mineStatus === 'paused' && <p className="px-4 py-2 text-xs text-gray-500">{WAITING_MESSAGE}</p>}
                 {Array.from({ length: SKELETON_ROWS }).map((_, i) => (
                   <div key={i} className="h-11 border-b border-gray-100 px-4 flex items-center">
                     <div className="h-3 w-48 rounded bg-gray-100" />
