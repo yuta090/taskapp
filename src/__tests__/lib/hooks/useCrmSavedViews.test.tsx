@@ -1,0 +1,173 @@
+import React from 'react'
+import { describe, it, expect, vi } from 'vitest'
+import { renderHook, act, waitFor } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { makeSupabaseMock, opArgs, type MockHandler, type MockResult } from './crmSupabaseMock'
+import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import type { CrmSavedView } from '@/types/database'
+
+const mocks = vi.hoisted(() => ({ client: null as unknown }))
+
+vi.mock('@/lib/supabase/client', () => ({
+  createClient: () => mocks.client,
+}))
+
+import { useCrmSavedViews } from '@/lib/hooks/useCrmSavedViews'
+
+const SPACE = 'space-1'
+const ORG = 'org-1'
+const ME = 'user-1'
+
+const view = (id: string, sobject: string, name: string, filters: Record<string, string> = {}): CrmSavedView =>
+  ({
+    id,
+    space_id: SPACE,
+    org_id: ORG,
+    user_id: ME,
+    sobject,
+    name,
+    filters,
+    created_at: 't0',
+    updated_at: 't0',
+  }) as unknown as CrmSavedView
+
+function setup(rows: CrmSavedView[] | null, handler?: MockHandler, opts: { meId?: string | null; sobject?: string } = {}) {
+  const mock = makeSupabaseMock(handler ?? (() => ({ data: rows ?? [], error: null })))
+  mocks.client = mock.client
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const meId = opts.meId === undefined ? ME : opts.meId
+  if (rows && meId) qc.setQueryData(crmQueryKeys.savedViews(SPACE, meId), rows)
+  const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+  const { result } = renderHook(
+    () =>
+      useCrmSavedViews({
+        spaceId: SPACE,
+        orgId: ORG,
+        meId,
+        sobject: (opts.sobject ?? 'Account') as 'Account',
+        enabled: rows === null,
+      }),
+    { wrapper }
+  )
+  const cached = () => (meId ? (qc.getQueryData<CrmSavedView[]>(crmQueryKeys.savedViews(SPACE, meId)) ?? []) : [])
+  return { mock, qc, result, cached }
+}
+
+describe('useCrmSavedViews の読み込み', () => {
+  it('自分の見方を space で読み、その種類だけを名前順で返す', async () => {
+    const { mock, result } = setup(null, () => ({
+      data: [view('b', 'Account', 'い'), view('x', 'Lead', 'あ'), view('a', 'Account', 'あ')],
+      error: null,
+    }))
+    await waitFor(() => expect(result.current.views.map((v) => v.id)).toEqual(['a', 'b']))
+    const call = mock.calls[0]
+    expect(call.table).toBe('crm_saved_views')
+    expect(call.ops.filter((o) => o.op === 'eq').map((o) => o.args)).toEqual([
+      ['space_id', SPACE],
+      ['user_id', ME],
+    ])
+  })
+
+  it('本人の id が分からない間は読まない', async () => {
+    const { mock, result } = setup(null, undefined, { meId: null })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(mock.calls).toHaveLength(0)
+    expect(result.current.views).toEqual([])
+  })
+
+  it('キーに本人の id を入れる（同じ端末の別の人の見方を出さない）', () => {
+    expect(crmQueryKeys.savedViews(SPACE, 'u1')).not.toEqual(crmQueryKeys.savedViews(SPACE, 'u2'))
+  })
+})
+
+describe('useCrmSavedViews.createView', () => {
+  it('space・組織・種類・名前・条件を入れ、返ってきた行を一覧に足す', async () => {
+    const created = view('n', 'Account', '新しい', { owner: 'me' })
+    const { mock, result, cached } = setup([view('a', 'Account', 'あ')], () => ({ data: created, error: null }))
+    let got: CrmSavedView | undefined
+    await act(async () => {
+      got = await result.current.createView('新しい', { owner: 'me' })
+    })
+    expect(got).toEqual(created)
+    const call = mock.calls[0]
+    expect(opArgs(call, 'insert')?.[0]).toEqual({
+      space_id: SPACE,
+      org_id: ORG,
+      sobject: 'Account',
+      name: '新しい',
+      filters: { owner: 'me' },
+    })
+    expect(cached().map((v) => v.id)).toEqual(['a', 'n'])
+  })
+
+  it('断られたら一覧を変えずに例外を投げる', async () => {
+    const { result, cached } = setup([view('a', 'Account', 'あ')], () => ({ data: null, error: { code: '23505' } }))
+    await act(async () => {
+      await expect(result.current.createView('あ', {})).rejects.toEqual({ code: '23505' })
+    })
+    expect(cached().map((v) => v.id)).toEqual(['a'])
+  })
+})
+
+describe('useCrmSavedViews.updateViewFilters', () => {
+  it('先に一覧へ反映し、その行の条件だけを送る', async () => {
+    const { mock, result, cached } = setup([view('a', 'Account', 'あ', { owner: 'me' })], () => ({
+      data: view('a', 'Account', 'あ', { owner: 'all' }),
+      error: null,
+    }))
+    await act(async () => {
+      await result.current.updateViewFilters('a', { owner: 'all' })
+    })
+    const call = mock.calls[0]
+    expect(opArgs(call, 'update')?.[0]).toEqual({ filters: { owner: 'all' } })
+    expect(opArgs(call, 'eq')).toEqual(['id', 'a'])
+    expect(cached()[0].filters).toEqual({ owner: 'all' })
+  })
+
+  it('失敗したら元の条件に戻して例外を投げる', async () => {
+    let settle!: (r: MockResult) => void
+    const { result, cached } = setup(
+      [view('a', 'Account', 'あ', { owner: 'me' })],
+      () => new Promise<MockResult>((r) => (settle = r))
+    )
+    let pending!: Promise<void>
+    act(() => {
+      pending = result.current.updateViewFilters('a', { owner: 'all' })
+    })
+    await waitFor(() => expect(cached()[0].filters).toEqual({ owner: 'all' }))
+    await act(async () => {
+      settle({ data: null, error: { code: '42501' } })
+      await expect(pending).rejects.toEqual({ code: '42501' })
+    })
+    expect(cached()[0].filters).toEqual({ owner: 'me' })
+  })
+
+  it('一覧に無い行は何もしない', async () => {
+    const { mock, result } = setup([view('a', 'Account', 'あ')])
+    await act(async () => {
+      await result.current.updateViewFilters('zzz', { owner: 'all' })
+    })
+    expect(mock.calls).toHaveLength(0)
+  })
+})
+
+describe('useCrmSavedViews.deleteView', () => {
+  it('先に一覧から消し、その行を消す', async () => {
+    const { mock, result, cached } = setup([view('a', 'Account', 'あ'), view('b', 'Account', 'い')])
+    await act(async () => {
+      await result.current.deleteView('a')
+    })
+    const call = mock.calls[0]
+    expect(call.ops.some((o) => o.op === 'delete')).toBe(true)
+    expect(opArgs(call, 'eq')).toEqual(['id', 'a'])
+    expect(cached().map((v) => v.id)).toEqual(['b'])
+  })
+
+  it('失敗したら戻して例外を投げる', async () => {
+    const { result, cached } = setup([view('a', 'Account', 'あ')], () => ({ data: null, error: { code: '42501' } }))
+    await act(async () => {
+      await expect(result.current.deleteView('a')).rejects.toEqual({ code: '42501' })
+    })
+    expect(cached().map((v) => v.id)).toEqual(['a'])
+  })
+})

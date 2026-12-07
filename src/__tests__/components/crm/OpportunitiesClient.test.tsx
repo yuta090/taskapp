@@ -114,6 +114,10 @@ vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({
 }))
 vi.mock('@/lib/hooks/useSpaceMembers', () => ({ useSpaceMembers: (...a: unknown[]) => mockMembers(...a) }))
 vi.mock('@/components/layout/AppShell', () => ({ useInspector: () => ({ setInspector }) }))
+const mockSavedViews = vi.hoisted(() => ({ views: [] as unknown[] }))
+vi.mock('@/lib/hooks/useCrmSavedViews', () => ({
+  useCrmSavedViews: () => ({ views: mockSavedViews.views, createView: vi.fn(), updateViewFilters: vi.fn(), deleteView: vi.fn() }),
+}))
 vi.mock('next/navigation', () => ({ useSearchParams: () => searchParamsRef.current }))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 // jsdom には高さが無く、仮想化すると 1 行も描かれない。ここでは全行を描く
@@ -751,6 +755,26 @@ describe('OpportunitiesClient — 抜け漏れ（要対応）', () => {
     setupFollowUp()
     fireEvent.click(screen.getByRole('button', { name: '要対応のみ' }))
     expect(tile('期限切れの ToDo あり')).toHaveTextContent('1件')
+  })
+
+  it('保存した見方を選ぶと、状況・要対応・並べ方を当て、見方に無い担当は既定（全員）に戻す', () => {
+    mockSavedViews.views = [
+      { id: 'v1', name: '要対応の受注', sobject: 'Opportunity', filters: { view: 'won', attention: 'only', sort: 'amount.desc' } },
+    ]
+    searchParamsRef.current = new URLSearchParams('owner=me')
+    window.history.replaceState(null, '', '/?owner=me')
+    setupFollowUp()
+    fireEvent.click(screen.getByRole('button', { name: /見方/ }))
+    fireEvent.click(screen.getByRole('button', { name: '要対応の受注' }))
+    expect(screen.getByRole('button', { name: /^受注 \d/ })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: '要対応のみ' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: '全員' })).toHaveAttribute('aria-pressed', 'true')
+    const q = new URLSearchParams(window.location.search)
+    expect(q.get('view')).toBe('won')
+    expect(q.get('attention')).toBe('only')
+    expect(q.get('sort')).toBe('amount.desc')
+    expect(q.get('owner')).toBeNull()
+    mockSavedViews.views = []
   })
 
   it('URL の ?attention=only で開いた絞り込みから始める', () => {

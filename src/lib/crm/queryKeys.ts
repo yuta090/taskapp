@@ -49,6 +49,9 @@ export const LEAD_STATUSES_KEY_VERSION = 'v2'
 /** カスタム項目の定義の一覧の形が変わったら上げる */
 export const CUSTOM_FIELD_DEFS_KEY_VERSION = 'v1'
 
+/** 保存する見方の一覧の形が変わったら上げる */
+export const SAVED_VIEWS_KEY_VERSION = 'v1'
+
 /** 選択肢の設定画面だけが読み書きする一覧の形が変わったら上げる */
 export const PICKLIST_SETTINGS_KEY_VERSION = 'v1'
 
@@ -109,6 +112,11 @@ export const crmQueryKeys = {
    * 保存が通ったあとに取り直すだけで、設定画面は書き換えない（保存が断られる前の値で、商談などを作らないため）
    */
   picklistSettings: (kind: string, spaceId: string) => ['crm', 'picklist-settings', kind, spaceId, PICKLIST_SETTINGS_KEY_VERSION] as const,
+  /**
+   * 自分の保存する見方（space の全種類。1 人・1 種類 30 件まで）。
+   * 同じ端末で別の人が入ったときに前の人の見方を出さないよう、本人の id も入れる
+   */
+  savedViews: (spaceId: string, userId: string) => ['crm', 'saved-views', spaceId, userId, SAVED_VIEWS_KEY_VERSION] as const,
   /** space のリード状況（全件。数は 4 前後なのでページ分けしない） */
   leadStatuses: (spaceId: string) => ['crm', 'lead-statuses', spaceId, LEAD_STATUSES_KEY_VERSION] as const,
   /**

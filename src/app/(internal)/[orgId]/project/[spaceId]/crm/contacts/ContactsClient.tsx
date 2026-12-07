@@ -10,6 +10,7 @@ import { useCrmInspector } from '@/components/crm/useCrmInspector'
 import { replaceQuery } from '@/components/crm/replaceQuery'
 import { SortHeaderCell } from '@/components/crm/SortHeaderCell'
 import { useCrmListSort } from '@/components/crm/useCrmListSort'
+import { CrmSavedViewsMenu } from '@/components/crm/CrmSavedViewsMenu'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
@@ -157,6 +158,14 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
     replaceQuery('owner', next === 'all' ? null : next)
   }, [])
 
+  // 保存した見方を当てる（並べ方は CrmSavedViewsMenu が URL に書く）
+  const applyView = useCallback(
+    (patch: Record<string, string | null>) => {
+      changeOwnerFilter(patch.owner ?? 'all')
+    },
+    [changeOwnerFilter]
+  )
+
   const select = useCallback((id: string | null) => {
     setSelectedId(id)
     replaceQuery('contact', id)
@@ -274,6 +283,7 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
     <div className="flex-1 min-h-0 flex flex-col bg-surface">
       {/* 絞り込み */}
       <div className="flex flex-wrap items-center gap-2 px-4 py-2 border-b border-gray-100">
+        <CrmSavedViewsMenu spaceId={spaceId} orgId={orgId} meId={meId} sobject="Contact" onApply={applyView} />
         <span className="text-xs text-gray-500">担当</span>
         <button type="button" aria-pressed={ownerFilter === 'me'} onClick={() => changeOwnerFilter('me')} className={toggleClass(ownerFilter === 'me')}>
           自分
