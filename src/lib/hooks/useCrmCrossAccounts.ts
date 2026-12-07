@@ -113,6 +113,8 @@ export function useCrmCrossAccounts(orgId: string | null) {
   const verifiedRows = confirmedMine && confirmedMine.orgId === orgId ? confirmedMine.rows : undefined
   const mineVerified = enabledForOrg && verifiedRows !== undefined
   const mineFailed = enabledForOrg && !mineVerified && !!mineFresh && !mineFresh.ok
+  // 確認できたあとの再確認（タブに戻ったときなど）の失敗。一覧は残すが、最新の権限を確認できていないことを画面に出す
+  const mineRecheckFailed = enabledForOrg && mineVerified && !!mineFresh && !mineFresh.ok
 
   // チェックのある space（サーバーから取れた行だけ。復元しただけの値・setQueryData で差し替わった値は使わない）
   const mineIds = useMemo(
@@ -191,13 +193,13 @@ export function useCrmCrossAccounts(orgId: string | null) {
 
   const retry = useCallback(async () => {
     const jobs: Array<Promise<unknown>> = []
-    if (mineFailed) setAttempt((n) => n + 1)
+    if (mineFailed || mineRecheckFailed) setAttempt((n) => n + 1)
     if (spaces.isError) setSpacesAttempt((n) => n + 1)
     for (const s of states) {
       if (s.failed) jobs.push(queryClient.refetchQueries({ queryKey: crmQueryKeys.accounts(s.spaceId) }))
     }
     await Promise.all(jobs)
-  }, [queryClient, mineFailed, spaces, states, setAttempt, setSpacesAttempt])
+  }, [queryClient, mineFailed, mineRecheckFailed, spaces, states, setAttempt, setSpacesAttempt])
 
   return {
     status,
@@ -210,6 +212,8 @@ export function useCrmCrossAccounts(orgId: string | null) {
     truncated,
     /** 読んでいる space の数（チェックのある space の数） */
     spaceCount: targetIds.length,
+    /** 一度確認できたあとの権限の再確認に失敗した（一覧は直前に確認できた内容のまま） */
+    mineRecheckFailed,
     retry,
   }
 }
@@ -248,7 +252,7 @@ export function useCrmCompanyDetails(spaceIds: readonly string[], enabled: boole
     combine: (results) =>
       results.map((r) => {
         const data = r.data as CrmOpportunity[] | undefined
-        return { data, isError: r.isError, truncated: isListTruncated(data, CRM_OPPORTUNITIES_MAX_ROWS) }
+        return { data, isError: r.isError, fetchStatus: r.fetchStatus, truncated: isListTruncated(data, CRM_OPPORTUNITIES_MAX_ROWS) }
       }),
   })
   const acts = useQueries({
@@ -257,7 +261,8 @@ export function useCrmCompanyDetails(spaceIds: readonly string[], enabled: boole
       queryFn: () => fetchOpenActivities(supabase, id),
       enabled,
     })),
-    combine: (results) => results.map((r) => ({ data: r.data as OpenActivitiesData | undefined, isError: r.isError })),
+    combine: (results) =>
+      results.map((r) => ({ data: r.data as OpenActivitiesData | undefined, isError: r.isError, fetchStatus: r.fetchStatus })),
   })
 
   return useMemo(() => {
@@ -270,7 +275,12 @@ export function useCrmCompanyDetails(spaceIds: readonly string[], enabled: boole
         openActivities: a?.data?.rows ?? EMPTY_ACTIVITIES,
         opportunitiesTruncated: o?.truncated ?? false,
         openActivitiesTruncated: a?.data?.truncated ?? false,
-        isPending: enabled && (!o?.data || !a?.data) && !o?.isError && !a?.isError,
+        // 古いキャッシュが空でも、取得中・保留中は「なし」と確定させない（データがあっても isPending は false にならない）
+        isPending:
+          enabled &&
+          (!o?.data || !a?.data || o.fetchStatus !== 'idle' || a.fetchStatus !== 'idle') &&
+          !o?.isError &&
+          !a?.isError,
         isError: !!(o?.isError || a?.isError),
       })
     })

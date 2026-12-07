@@ -503,6 +503,53 @@ describe('useCrmCrossAccounts — 開いたままチェックが変わったと�
   })
 })
 
+describe('useCrmCrossAccounts — 権限の再確認の失敗（codex 11 回目）', () => {
+  const idsOf = (r: { current: ReturnType<typeof useCrmCrossAccounts> }) =>
+    Array.from(new Set(r.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId)))).sort()
+  const blur = async () => {
+    await act(async () => {
+      focusManager.setFocused(false)
+      focusManager.setFocused(true)
+    })
+  }
+
+  it('確認に成功したあと、フォーカス復帰の再確認だけが失敗したら、一覧は残したまま mineRecheckFailed を立てる（初回の失敗とは別）', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(idsOf(result)).toEqual(['s1', 's2']))
+    expect(result.current.mineRecheckFailed).toBe(false)
+
+    failMine = true
+    await blur()
+    await waitFor(() => expect(result.current.mineRecheckFailed).toBe(true))
+    expect(result.current.status).toBe('ready') // 初回確認の失敗（error）ではない
+    expect(idsOf(result)).toEqual(['s1', 's2']) // 一覧は残す
+  })
+
+  it('読み直すで権限（mine）も取り直し、チェックが消えていれば該当の行が外れ、案内も消える', async () => {
+    const mock = setup()
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(idsOf(result)).toEqual(['s1', 's2']))
+
+    mine = [{ space_id: 's1', can_write: false }] // s2 のチェックを取り消された
+    failMine = true
+    await blur()
+    await waitFor(() => expect(result.current.mineRecheckFailed).toBe(true))
+    expect(idsOf(result)).toEqual(['s1', 's2']) // 復帰時の取得だけ失敗したので、古い一覧のまま
+
+    failMine = false
+    const before = mock.calls.filter((c) => c.table === 'crm_space_access').length
+    await act(async () => {
+      await result.current.retry()
+    })
+    await waitFor(() => expect(idsOf(result)).toEqual(['s1']))
+    expect(mock.calls.filter((c) => c.table === 'crm_space_access').length).toBeGreaterThan(before)
+    expect(result.current.mineRecheckFailed).toBe(false)
+  })
+})
+
 describe('useCrmCrossAccounts — space の名前（アーカイブ）の再確認', () => {
   const spacesOf = (r: { current: ReturnType<typeof useCrmCrossAccounts> }) =>
     Array.from(new Set(r.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId)))).sort()
@@ -1768,5 +1815,55 @@ describe('useCrmCompanyDetails', () => {
     expect(cached).toHaveLength(9999)
     expect(isListTruncated(cached, 10000)).toBe(true)
     expect(result.current.get('s1')?.opportunitiesTruncated).toBe(true)
+  })
+
+  describe('古いキャッシュが空のまま取り直している間（codex 11 回目）', () => {
+    const seedEmpty = (qc: QueryClient) => {
+      qc.setQueryData(crmQueryKeys.opportunities('s1'), [])
+      qc.setQueryData(crmQueryKeys.openActivities('s1'), { rows: [], truncated: false })
+    }
+
+    it('空のキャッシュで取り直しを保留している間は isPending のまま（「なし」を確定させない）。応答後に実データが出る', async () => {
+      const gate = deferred()
+      setup((call) => {
+        if (call.table === 'crm_opportunities') {
+          return gate.promise.then(() => ({ data: [{ id: 'o1', space_id: 's1', account_id: 'a1', is_closed: false }], error: null }))
+        }
+        if (call.table === 'crm_activities') {
+          return gate.promise.then(() => ({
+            data: [{ id: 't1', space_id: 's1', account_id: 'a1', is_closed: false, sobject: 'Task', activity_date: null }],
+            error: null,
+          }))
+        }
+        return undefined
+      })
+      const qc = newClient(0)
+      seedEmpty(qc)
+      const { result } = renderHook(() => useCrmCompanyDetails(['s1'], true), { wrapper: wrap(qc) })
+      await waitFor(() => expect(qc.getQueryCache().find({ queryKey: crmQueryKeys.opportunities('s1') })?.state.fetchStatus).toBe('fetching'))
+      await new Promise((r) => setTimeout(r, 40))
+      expect(result.current.get('s1')?.isPending).toBe(true)
+
+      gate.resolve()
+      await waitFor(() => expect(result.current.get('s1')?.isPending).toBe(false))
+      expect(result.current.get('s1')?.opportunities).toHaveLength(1)
+      expect(result.current.get('s1')?.openActivities).toHaveLength(1)
+    })
+
+    it('オフラインで取り直しが paused の間も、空のキャッシュを「なし」と確定させない', async () => {
+      setup()
+      const qc = newClient(0)
+      seedEmpty(qc)
+      onlineManager.setOnline(false)
+      try {
+        const { result } = renderHook(() => useCrmCompanyDetails(['s1'], true), { wrapper: wrap(qc) })
+        await waitFor(() => expect(qc.getQueryCache().find({ queryKey: crmQueryKeys.opportunities('s1') })?.state.fetchStatus).toBe('paused'))
+        expect(result.current.get('s1')?.isPending).toBe(true)
+      } finally {
+        await act(async () => {
+          onlineManager.setOnline(true)
+        })
+      }
+    })
   })
 })

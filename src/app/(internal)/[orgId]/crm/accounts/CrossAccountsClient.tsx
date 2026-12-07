@@ -132,7 +132,7 @@ function CompanyRow({
 }
 
 export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
-  const { status, companies, hasError, isLoadingMore, truncated, retry } = useCrmCrossAccounts(orgId)
+  const { status, companies, hasError, isLoadingMore, truncated, mineRecheckFailed, retry } = useCrmCrossAccounts(orgId)
   const [query, setQuery] = useState('')
   const visible = useMemo(() => filterCompanies(companies, query), [companies, query])
 
@@ -206,6 +206,15 @@ export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
 
           {truncated && status === 'ready' && (
             <div className="px-4 py-2 border-b border-gray-100 text-xs text-gray-600">{TRUNCATED_MESSAGE}</div>
+          )}
+
+          {mineRecheckFailed && (
+            <div role="alert" className="flex items-center gap-3 px-4 py-2 border-b border-gray-100 text-xs text-gray-600">
+              <span>最新の権限を確認できませんでした。表示は直前に確認できた内容です。</span>
+              <button type="button" onClick={() => void retry()} className="text-indigo-ink hover:underline">
+                読み直す
+              </button>
+            </div>
           )}
 
           {hasError && status === 'ready' && companies.length > 0 && (

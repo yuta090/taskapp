@@ -197,6 +197,21 @@ describe('CrossAccountsClient', () => {
     expect(screen.getByRole('button', { name: '読み直す' })).toBeInTheDocument()
   })
 
+  it('権限の再確認に失敗したときは、一覧を残したまま案内と読み直すボタンを出し、押すと取り直す（codex 11 回目）', () => {
+    ready({ mineRecheckFailed: true })
+    render(<CrossAccountsClient orgId="org1" />)
+    expect(screen.getAllByTestId('crm-cross-company')).toHaveLength(2)
+    expect(screen.getByText(/最新の権限を確認できませんでした/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '読み直す' }))
+    expect(retry).toHaveBeenCalled()
+  })
+
+  it('権限の再確認に失敗していなければ、その案内は出さない', () => {
+    ready({ mineRecheckFailed: false })
+    render(<CrossAccountsClient orgId="org1" />)
+    expect(screen.queryByText(/最新の権限を確認できませんでした/)).toBeNull()
+  })
+
   it('取引先が 1 つも無ければ 0 件の表示', () => {
     ready({ companies: [] })
     render(<CrossAccountsClient orgId="org1" />)
