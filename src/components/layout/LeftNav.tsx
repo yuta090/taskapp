@@ -40,6 +40,7 @@ import {
   Robot,
   Plug,
   Handshake,
+  Buildings,
 } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useUnreadNotificationCount } from '@/lib/hooks/useUnreadNotificationCount'
@@ -205,6 +206,39 @@ function CrmSubNavItem({
       icon={<Handshake />}
       label="営業"
       active={isActive(`${basePath}/crm`, pathname.includes(`/project/${spaceId}/crm`))}
+      collapsed={collapsed}
+      onNavigate={onNavigate}
+    />
+  )
+}
+
+/**
+ * 「顧客（横断）」の入口（事務所の節）。許可リストの組織で、チェックのある space が 2 つ以上ある人にだけ出す。
+ * 1 つだけなら、その space の「営業」で足りるため出さない。読み込み中は出さない。
+ */
+function CrmCrossNavItem({
+  orgId,
+  pathname,
+  collapsed,
+  isActive,
+  onNavigate,
+}: {
+  orgId: string
+  pathname: string
+  collapsed: boolean
+  isActive: (href: string, defaultActive: boolean) => boolean
+  onNavigate?: (href: string) => void
+}) {
+  const { rows, isPending } = useCrmAccessMine(orgId)
+  if (isPending || rows.length < 2) return null
+  const href = `/${orgId}/crm/accounts`
+  return (
+    <NavItem
+      href={href}
+      icon={<Buildings />}
+      label="顧客（横断）"
+      tooltip="チェックのあるプロジェクトの顧客を、会社ごとにまとめて見る"
+      active={isActive(href, pathname === href)}
       collapsed={collapsed}
       onNavigate={onNavigate}
     />
@@ -1254,6 +1288,15 @@ export const LeftNav = memo(function LeftNav() {
                 collapsed={collapsed}
                 onNavigate={setPendingHref}
               />
+              {isCrmEnabledForOrg(orgId) && (
+                <CrmCrossNavItem
+                  orgId={orgId}
+                  pathname={pathname}
+                  collapsed={collapsed}
+                  isActive={isActive}
+                  onNavigate={setPendingHref}
+                />
+              )}
             </div>
           </div>
         )}

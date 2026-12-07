@@ -35,7 +35,7 @@ function pickServerOwned(row: Partial<CrmAccount> | null | undefined): Partial<C
   return out as Partial<CrmAccount>
 }
 
-async function fetchAccounts(supabase: SupabaseClient, spaceId: string): Promise<CrmAccount[]> {
+export async function fetchAccounts(supabase: SupabaseClient, spaceId: string): Promise<CrmAccount[]> {
   const fetchPage = (from: number, to: number) =>
     // 上限を超える分は取りに行かない（空で返して読み切り扱いにする）
     from >= CRM_ACCOUNTS_MAX_ROWS

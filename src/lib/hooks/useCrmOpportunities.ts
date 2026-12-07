@@ -102,7 +102,7 @@ function withDerived(row: CrmOpportunity, patch: CrmOpportunityUpdate, stages: r
   return next
 }
 
-async function fetchOpportunities(supabase: SupabaseClient, spaceId: string): Promise<CrmOpportunity[]> {
+export async function fetchOpportunities(supabase: SupabaseClient, spaceId: string): Promise<CrmOpportunity[]> {
   const fetchPage = (from: number, to: number) =>
     // 上限を超える分は取りに行かない（空で返して読み切り扱いにする）
     from >= CRM_OPPORTUNITIES_MAX_ROWS

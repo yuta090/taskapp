@@ -99,3 +99,41 @@ describe('LeftNav — 「営業」の入口', () => {
     expect(mockMine).not.toHaveBeenCalled()
   })
 })
+
+describe('LeftNav — 「顧客（横断）」の入口（事務所の節）', () => {
+  const two = [
+    { space_id: 'space1', can_write: false },
+    { space_id: 'space2', can_write: true },
+  ]
+
+  it('許可リストの組織で、チェックのある space が 2 つ以上あれば出る（/<orgId>/crm/accounts）', () => {
+    mockMine.mockReturnValue({ rows: two, isPending: false, isLoadingError: false })
+    renderNav()
+    expect(screen.getByRole('link', { name: /顧客（横断）/ })).toHaveAttribute('href', '/org1/crm/accounts')
+  })
+
+  it('チェックが 1 space だけなら出ない', () => {
+    renderNav()
+    expect(screen.queryByRole('link', { name: /顧客（横断）/ })).toBeNull()
+  })
+
+  it('チェックが無ければ出ない', () => {
+    mockMine.mockReturnValue({ rows: [], isPending: false, isLoadingError: false })
+    renderNav()
+    expect(screen.queryByRole('link', { name: /顧客（横断）/ })).toBeNull()
+  })
+
+  it('読み込み中は出さない', () => {
+    mockMine.mockReturnValue({ rows: [], isPending: true, isLoadingError: false })
+    renderNav()
+    expect(screen.queryByRole('link', { name: /顧客（横断）/ })).toBeNull()
+  })
+
+  it('許可リストにない組織では出ない', () => {
+    mockEnabled.mockReturnValue(false)
+    mockMine.mockReturnValue({ rows: two, isPending: false, isLoadingError: false })
+    renderNav()
+    expect(screen.queryByRole('link', { name: /顧客（横断）/ })).toBeNull()
+    expect(mockMine).not.toHaveBeenCalled()
+  })
+})
