@@ -82,38 +82,55 @@ function writesFor(queryClient: QueryClient): Map<string, RowWrites> {
  * 最後の読み込み（読み直しを含む）が失敗したままか。QueryClient ごと・キーごとに持つ。
  * TanStack Query の isError は楽観更新の setQueryData でも解けるので、キャッシュの出来事から
  * 「読み込みの失敗」と「読み込みの結果がキャッシュに入った（setQueryData でない成功）」だけを拾う。
- * 止めた読み込みの応答は成功として入らないので、遅れて届いても失敗を消さない
+ * 止めた読み込みの応答は成功として入らないので、遅れて届いても失敗を消さない。
+ * 購読は QueryClient ごとに 1 本で、画面を離れている間の読み込みの結果も拾う。キャッシュから消えたキーは捨てる
  */
-const loadFailedByClient = new WeakMap<QueryClient, Map<string, boolean>>()
-
-function loadFailedFor(queryClient: QueryClient): Map<string, boolean> {
-  let m = loadFailedByClient.get(queryClient)
-  if (!m) {
-    m = new Map()
-    loadFailedByClient.set(queryClient, m)
-  }
-  return m
+interface LoadFailedStore {
+  failed: Map<string, boolean>
+  listeners: Set<() => void>
 }
+
+const loadFailedByClient = new WeakMap<QueryClient, LoadFailedStore>()
+
+function loadFailedFor(queryClient: QueryClient): LoadFailedStore {
+  let store = loadFailedByClient.get(queryClient)
+  if (!store) {
+    const created: LoadFailedStore = { failed: new Map(), listeners: new Set() }
+    store = created
+    loadFailedByClient.set(queryClient, created)
+    queryClient.getQueryCache().subscribe((event) => {
+      if (!isSavedViewsKey(event.query.queryKey)) return
+      const hash = event.query.queryHash
+      if (event.type === 'removed') created.failed.delete(hash)
+      else if (event.type === 'updated' && event.action.type === 'error') created.failed.set(hash, true)
+      else if (event.type === 'updated' && event.action.type === 'success' && !event.action.manual) created.failed.set(hash, false)
+      else return
+      for (const listener of created.listeners) listener()
+    })
+  }
+  return store
+}
+
+/** 保存する見方の一覧のキーか（['crm', 'saved-views', ...]） */
+const isSavedViewsKey = (key: readonly unknown[]) => key[0] === 'crm' && key[1] === 'saved-views'
 
 function useLoadFailed(queryClient: QueryClient, queryKey: readonly unknown[]): boolean {
   const hash = hashKey(queryKey)
+  const store = loadFailedFor(queryClient)
   const subscribe = useCallback(
-    (onChange: () => void) =>
-      queryClient.getQueryCache().subscribe((event) => {
-        if (event.type !== 'updated' || event.query.queryHash !== hash) return
-        const action = event.action
-        if (action.type === 'error') loadFailedFor(queryClient).set(hash, true)
-        else if (action.type === 'success' && !action.manual) loadFailedFor(queryClient).set(hash, false)
-        else return
-        onChange()
-      }),
-    [queryClient, hash]
+    (onChange: () => void) => {
+      store.listeners.add(onChange)
+      return () => {
+        store.listeners.delete(onChange)
+      }
+    },
+    [store]
   )
   const getSnapshot = useCallback(() => {
-    const known = loadFailedFor(queryClient).get(hash)
+    const known = store.failed.get(hash)
     if (known !== undefined) return known
     return queryClient.getQueryCache().get(hash)?.state.status === 'error'
-  }, [queryClient, hash])
+  }, [queryClient, store, hash])
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 }
 

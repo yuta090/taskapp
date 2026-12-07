@@ -174,6 +174,49 @@ describe('useCrmSavedViews の読み込みの失敗と書き込みの重なり',
     await waitFor(() => expect(result.current.isLoadingError).toBe(false))
   })
 
+  it('読み直しの途中で画面を離れても、戻ったときに結果（成功・失敗）を正しく出す', async () => {
+    let mode: 'ok' | 'fail' | 'defer' = 'fail'
+    const selects: Array<(r: MockResult) => void> = []
+    const { result, qc, unmount, remount } = setup(null, () => {
+      if (mode === 'fail') return { data: null, error: { message: 'network' } }
+      if (mode === 'defer') return new Promise<MockResult>((r) => selects.push(r))
+      return { data: [], error: null }
+    })
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    mode = 'defer'
+    act(() => {
+      void result.current.refetch()
+    })
+    await waitFor(() => expect(selects).toHaveLength(1))
+    unmount()
+    await act(async () => {
+      selects[0]({ data: [], error: null })
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    expect(remount().result.current.isLoadingError).toBe(false)
+
+    // 離れている間の失敗も拾う
+    mode = 'fail'
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.savedViews(SPACE, ME) }).catch(() => undefined)
+    })
+    expect(remount().result.current.isLoadingError).toBe(true)
+  })
+
+  it('キャッシュから消えたキーの失敗は持ち越さない', async () => {
+    let fail = true
+    const { result, qc, unmount, remount } = setup(null, () =>
+      fail ? { data: null, error: { message: 'network' } } : new Promise<MockResult>(() => {})
+    )
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    unmount()
+    qc.removeQueries({ queryKey: crmQueryKeys.savedViews(SPACE, ME) })
+    fail = false
+    const again = remount()
+    expect(again.result.current.isLoadingError).toBe(false)
+    expect(again.result.current.isLoading).toBe(true)
+  })
+
   it('止めた読み直しの応答が遅れて届いても、その後の失敗を消さない', async () => {
     let mode: 'defer' | 'fail' = 'defer'
     const updates: Array<(r: MockResult) => void> = []
