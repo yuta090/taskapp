@@ -56,7 +56,7 @@ export function useCrmAccessMine(orgId: string | null, { enabled = true }: MineO
   if (supabaseRef.current == null) supabaseRef.current = createClient()
   const supabase = supabaseRef.current as unknown as SupabaseClient
 
-  const { data, isPending, isLoadingError } = useQuery<CrmMyAccessRow[]>({
+  const { data, isPending, isLoadingError, fetchStatus } = useQuery<CrmMyAccessRow[]>({
     queryKey: crmQueryKeys.accessMine(orgId ?? ''),
     queryFn: async () => {
       const { user } = await getCachedUser(supabase)
@@ -76,6 +76,8 @@ export function useCrmAccessMine(orgId: string | null, { enabled = true }: MineO
     rows: data ?? EMPTY_MINE,
     /** 一度も取れていない間だけ true（キャッシュがあれば false） */
     isPending: !!orgId && enabled && isPending && !data,
+    /** オフラインなどで取得が止まっている（再開を待っている）間だけ true */
+    isPaused: fetchStatus === 'paused',
     isLoadingError,
   }
 }

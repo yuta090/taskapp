@@ -27,12 +27,12 @@ export function useMyCrmTodos(orgId: string | null, userId: string | null) {
   const supabase = supabaseRef.current as unknown as SupabaseClient
 
   const enabledForOrg = isCrmEnabledForOrg(orgId)
-  const { rows: mine, isPending: accessPending } = useCrmAccessMine(orgId, { enabled: enabledForOrg })
+  const { rows: mine, isPending: accessPending, isPaused: accessPaused } = useCrmAccessMine(orgId, { enabled: enabledForOrg })
   const spaceIds = useMemo(() => (mine.length === 0 ? EMPTY_IDS : mine.map((r) => r.space_id).sort()), [mine])
 
   const enabled = enabledForOrg && !!orgId && !!userId && spaceIds.length > 0
-  const { data, isPending: todosPending } = useQuery<MyCrmTodo[]>({
-    queryKey: crmQueryKeys.myOpenTodos(orgId ?? '', userId ?? ''),
+  const { data, isPending: todosPending, fetchStatus: todosFetchStatus } = useQuery<MyCrmTodo[]>({
+    queryKey: crmQueryKeys.myOpenTodos(orgId ?? '', userId ?? '', spaceIds),
     queryFn: () => fetchMyOpenCrmTodos(supabase, { orgId: orgId!, userId: userId!, spaceIds }),
     enabled,
     // マイタスクの一覧（myTasks）と同じ取り直し方。開くたびに裏で取り直し、読み込み直後は IndexedDB から戻した古い行を信じない
@@ -47,8 +47,13 @@ export function useMyCrmTodos(orgId: string | null, userId: string | null) {
     /**
      * 初回（キャッシュが無いとき）に、欄が出るかどうかがまだ分からない。マイタスクはこの間だけ一覧も待たせる
      * （タスクを先に描くと、あとから欄が上に入って一覧が下へずれ、押そうとした行がずれるため）。
-     * 許可リストに無い組織・ユーザー未確定のときは false（待たせない）。読み込みに失敗したら false（欄を出さずに一覧を出す）
+     * 許可リストに無い組織・ユーザー未確定のときは false（待たせない）。読み込みに失敗したら false（欄を出さずに一覧を出す）。
+     * オフラインなどで取得が止まっている（paused）間も false（キャッシュのあるタスクまで読み込み表示にしない）
      */
-    pending: enabledForOrg && !!orgId && !!userId && (accessPending || (spaceIds.length > 0 && todosPending)),
+    pending:
+      enabledForOrg &&
+      !!orgId &&
+      !!userId &&
+      ((accessPending && !accessPaused) || (spaceIds.length > 0 && todosPending && todosFetchStatus !== 'paused')),
   }
 }

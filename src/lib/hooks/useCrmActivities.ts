@@ -306,6 +306,9 @@ export function useCrmActivities({
       Promise.all([
         queryClient.invalidateQueries({ queryKey, refetchType: neverLoaded.all ? 'active' : 'none' }),
         queryClient.invalidateQueries({ queryKey: openKey, refetchType: neverLoaded.open ? 'active' : 'none' }),
+        // マイタスクの「営業の ToDo」の欄（組織・本人ごとのキー）。自分の担当・未完了だけなので軽い。
+        // マイタスクを開いたまま（別タブなど）でも、書いた結果で取り直す
+        queryClient.invalidateQueries({ queryKey: crmQueryKeys.myOpenTodosAll }),
       ]),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [queryClient, spaceId]

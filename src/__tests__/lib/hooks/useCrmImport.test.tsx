@@ -57,7 +57,7 @@ describe('useCrmImport', () => {
       await hook.result.current.run({ sobject: 'Task', rows: [{ subject: 'x' }], match: null, commit: true })
     })
     const keys = invalidate.mock.calls.map((c) => (c[0] as { queryKey: unknown }).queryKey)
-    expect(keys).toEqual([crmQueryKeys.activities(SPACE), crmQueryKeys.openActivities(SPACE)])
+    expect(keys).toEqual([crmQueryKeys.activities(SPACE), crmQueryKeys.openActivities(SPACE), crmQueryKeys.myOpenTodosAll])
   })
 
   it('確定でも取り込めなかった（失敗の行がある）なら、一覧は古くしない', async () => {
@@ -77,7 +77,7 @@ describe('useCrmImport', () => {
       hook.result.current.run({ sobject: 'Task', rows: [{ subject: 'x' }], match: null, commit: true })
     ).rejects.toThrow()
     const keys = invalidate.mock.calls.map((c) => (c[0] as { queryKey: unknown }).queryKey)
-    expect(keys).toEqual([crmQueryKeys.activities(SPACE), crmQueryKeys.openActivities(SPACE)])
+    expect(keys).toEqual([crmQueryKeys.activities(SPACE), crmQueryKeys.openActivities(SPACE), crmQueryKeys.myOpenTodosAll])
   })
 
   it('RPC が例外を投げた（通信が切れた）確定でも一覧を古くし、元の例外をそのまま投げる', async () => {
@@ -89,7 +89,7 @@ describe('useCrmImport', () => {
       hook.result.current.run({ sobject: 'Task', rows: [{ subject: 'x' }], match: null, commit: true })
     ).rejects.toBe(boom)
     const keys = invalidate.mock.calls.map((c) => (c[0] as { queryKey: unknown }).queryKey)
-    expect(keys).toEqual([crmQueryKeys.activities(SPACE), crmQueryKeys.openActivities(SPACE)])
+    expect(keys).toEqual([crmQueryKeys.activities(SPACE), crmQueryKeys.openActivities(SPACE), crmQueryKeys.myOpenTodosAll])
   })
 
   it('RPC が例外を投げた予行は、一覧を古くしない', async () => {

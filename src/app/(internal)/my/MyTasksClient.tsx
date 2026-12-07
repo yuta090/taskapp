@@ -1052,7 +1052,7 @@ export default function MyTasksClient() {
   )
 
   // 中身の読み込み中: タスクに加えて、初回だけ営業の ToDo も待つ（あとから欄が上に入って一覧がずれないように）
-  const contentLoading = loading || crmTodosPending
+  const contentLoading = loading || (crmTodosPending && shouldShowCrmTodos(view))
 
   // 期限別・ステータス別は見出しにプロジェクトが出ないので、行にプロジェクト名を添える
   const showProjectName = view.groupBy === 'due' || view.groupBy === 'status'

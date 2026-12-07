@@ -91,9 +91,18 @@ describe('crmTodoHref', () => {
 
 describe('crmQueryKeys.myOpenTodos', () => {
   it('組織と本人ごとのキーで、space ごとの活動のキーと重ならない', () => {
-    const key = crmQueryKeys.myOpenTodos('o1', 'u1')
+    const key = crmQueryKeys.myOpenTodos('o1', 'u1', ['s1'])
     expect(key.slice(0, 5)).toEqual(['crm', 'activities', 'mine', 'o1', 'u1'])
     expect(key).not.toEqual(crmQueryKeys.activities('mine'))
+  })
+
+  it('チェックのある space が増えたら別のキーになる（増えた space の ToDo を読み直す）', () => {
+    expect(crmQueryKeys.myOpenTodos('o1', 'u1', ['s1'])).not.toEqual(crmQueryKeys.myOpenTodos('o1', 'u1', ['s1', 's2']))
+  })
+
+  it('myOpenTodosAll は全員・全組織の myOpenTodos の前方一致の先頭（ToDo を書いたあとにまとめて古くする）', () => {
+    const all = crmQueryKeys.myOpenTodosAll
+    expect(crmQueryKeys.myOpenTodos('o1', 'u1', ['s1']).slice(0, all.length)).toEqual([...all])
   })
 })
 

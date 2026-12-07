@@ -86,10 +86,13 @@ export const crmQueryKeys = {
   /**
    * 自分が担当の未完了の ToDo（組織内のチェックのある space をまとめて。マイタスクの「営業の ToDo」の欄）。
    * 3 つ目が 'mine' なので、space ごとの activities（3 つ目が spaceId）とは重ならない。
-   * 同じ端末で別の人が入ったときに前の人の行を出さないよう、本人の id も入れる
+   * 同じ端末で別の人が入ったときに前の人の行を出さないよう、本人の id も入れる。
+   * 読む space（ソート済み）も末尾に入れる。チェックのある space が増えたら、増えた分も読み直すため
    */
-  myOpenTodos: (orgId: string, userId: string) =>
-    ['crm', 'activities', 'mine', orgId, userId, MY_OPEN_TODOS_KEY_VERSION] as const,
+  myOpenTodos: (orgId: string, userId: string, spaceIds: readonly string[]) =>
+    ['crm', 'activities', 'mine', orgId, userId, MY_OPEN_TODOS_KEY_VERSION, spaceIds.join(',')] as const,
+  /** myOpenTodos すべての先頭（ToDo を作る・完了・担当替えしたあとに、マイタスクの欄をまとめて古くする） */
+  myOpenTodosAll: ['crm', 'activities', 'mine'] as const,
   /** space の ToDo の状況（全件。数は 5 前後なのでページ分けしない） */
   taskStatuses: (spaceId: string) => ['crm', 'task-statuses', spaceId, TASK_STATUSES_KEY_VERSION] as const,
   /** space のカスタム項目の定義（全種類・全件。数は種類ごとに 100 個まで） */
@@ -141,7 +144,8 @@ export function crmImportInvalidateKeys(spaceId: string, sobject: SfObjectName):
     case 'Lead':
       return [crmQueryKeys.leadsAll(spaceId)]
     case 'Task':
-      return [crmQueryKeys.activities(spaceId), crmQueryKeys.openActivities(spaceId)]
+      // マイタスクの「営業の ToDo」の欄も（取り込んだ ToDo の担当が自分なら欄に出る）
+      return [crmQueryKeys.activities(spaceId), crmQueryKeys.openActivities(spaceId), crmQueryKeys.myOpenTodosAll]
   }
 }
 

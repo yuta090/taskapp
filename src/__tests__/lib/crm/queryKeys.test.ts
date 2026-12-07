@@ -16,7 +16,12 @@ describe('crmImportInvalidateKeys（取り込み後に古くする一覧）', ()
     expect(crmImportInvalidateKeys(S, 'Lead')).toEqual([crmQueryKeys.leadsAll(S)])
   })
   it('ToDo → 活動の全件と、未完了だけの一覧', () => {
-    expect(crmImportInvalidateKeys(S, 'Task')).toEqual([crmQueryKeys.activities(S), crmQueryKeys.openActivities(S)])
+    // マイタスクの「営業の ToDo」の欄も古くする（取り込んだ ToDo の担当が自分なら欄に出る）
+    expect(crmImportInvalidateKeys(S, 'Task')).toEqual([
+      crmQueryKeys.activities(S),
+      crmQueryKeys.openActivities(S),
+      crmQueryKeys.myOpenTodosAll,
+    ])
   })
 })
 
