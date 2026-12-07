@@ -151,7 +151,8 @@ $$;
 -- 1) 準備（postgres として）
 --   チェック: wr=編集 / ro=見るだけ / mfa=編集 / sed=編集（すべて S1）
 --   取引先: A1（S1）/ A3（S2）。プロジェクトの space（O1）: J1〜J5。S3 は別の組織（O2）。
---   J2 だけ wr が vendor（社内メンバーでない）。他は誰も役割を持たない（社内メンバーは editor 扱い＝結べる）。
+--   結ぶ先は所属行（space_memberships）が要る。wr は J1・J3・J4・J5 に editor で所属、J2 だけ vendor（社内メンバーでない）。
+--   sed は J2 に所属行が無い（組織メンバーだが所属していない。app_is_space_internal だけなら editor 扱いで通ってしまう）。
 --   結び: L1=A1×J1（S1）/ L2=A3×J1（S2・別 space）
 -- =============================================================================
 select test.check('setup_access_rows', test.pg(format(
@@ -167,6 +168,8 @@ select test.check('setup_accounts', test.pg(format(
 select test.check('setup_project_spaces', test.pg(format(
   'insert into public.spaces (id, org_id, type, name) values (%L,%L,''project'',''納品1''),(%L,%L,''project'',''納品2''),(%L,%L,''project'',''納品3''),(%L,%L,''project'',''納品4''),(%L,%L,''project'',''納品5'')',
   :'J1', :'O1', :'J2', :'O1', :'J3', :'O1', :'J4', :'O1', :'J5', :'O1')), 'rows:5');
+insert into public.space_memberships (space_id, user_id, role) values
+  (:'J1', :'wr', 'editor'), (:'J3', :'wr', 'editor'), (:'J4', :'wr', 'editor'), (:'J5', :'wr', 'editor');
 -- wr は J2 では vendor（組織は member のまま。DB の不変条件に反する食い違いなのでトリガーを止めて入れる）
 set session_replication_role = replica;
 insert into public.space_memberships (space_id, user_id, role) values (:'J2', :'wr', 'vendor');
@@ -246,14 +249,20 @@ select test.check('no_policy_recursion', test.as('authenticated', :'wr',
 
 -- =============================================================================
 -- 3) 結ぶ人の確認（トリガー crm_account_projects_guard）
---   結ぶ先のプロジェクトの社内メンバーでなければ 42501。wr は J2 では vendor。service role・postgres（auth.uid() が空）は通す
+--   結ぶ先のプロジェクトに所属している社内メンバーでなければ 42501。wr は J2 では vendor、sed は J2 に所属行が無い。
+--   service role・postgres（auth.uid() が空）は通す
 -- =============================================================================
 \set ins_ap 'insert into public.crm_account_projects (space_id, org_id, account_id, project_space_id) values (%L, %L, %L, %L)'
 select test.check('trg_wr_to_non_internal_project', test.as('authenticated', :'wr', format(:'ins_ap', :'S1', :'O1', :'A1', :'J2')), 'error:42501');
 select test.check('trg_nothing_inserted', test.pg(format(
   'select count(*) from public.crm_account_projects where project_space_id = %L', :'J2')), '0');
--- 同じ space でも人によって違う（sed は J2 に役割が無い社内メンバー＝結べる）
-select test.check('trg_sed_to_project_ok', test.as('authenticated', :'sed', format(:'ins_ap', :'S1', :'O1', :'A1', :'J2')), 'rows:1');
+-- 組織メンバーでも、プロジェクトに所属行が無ければ結べない（sed は J2 に所属行が無い）。所属行（社内の editor）を足すと結べる
+select test.check('trg_sed_not_member_of_project', test.as('authenticated', :'sed', format(:'ins_ap', :'S1', :'O1', :'A1', :'J2')), 'error:42501');
+select test.check('trg_sed_nothing_inserted', test.pg(format(
+  'select count(*) from public.crm_account_projects where project_space_id = %L', :'J2')), '0');
+select test.check('trg_sed_join_j2', test.pg(format(
+  'insert into public.space_memberships (space_id, user_id, role) values (%L, %L, ''editor'')', :'J2', :'sed')), 'rows:1');
+select test.check('trg_sed_internal_member_project_ok', test.as('authenticated', :'sed', format(:'ins_ap', :'S1', :'O1', :'A1', :'J2')), 'rows:1');
 select test.check('trg_wr_to_internal_project', test.as('authenticated', :'wr', format(:'ins_ap', :'S1', :'O1', :'A1', :'J3')), 'rows:1');
 select test.check('trg_service_role_to_non_internal', test.as('service_role', null, format(:'ins_ap', :'S1', :'O1', :'A1', :'J5')), 'rows:1');
 select test.check('trg_postgres_to_non_member_project', test.pg(format(:'ins_ap', :'S2', :'O1', :'A3', :'J2')), 'rows:1');

@@ -17,6 +17,9 @@ export interface UserSpace {
   sortOrder: number
 }
 
+// 取得中・失敗中に毎レンダー新しい [] を返すと、呼び出し側の useMemo / useEffect の依存が毎回変わるため共有定数にする
+const EMPTY_SPACES: UserSpace[] = []
+
 interface UseUserSpacesOptions {
   includeArchived?: boolean
 }
@@ -104,7 +107,7 @@ export function useUserSpaces(options?: UseUserSpacesOptions) {
   }, [queryClient])
 
   return {
-    spaces: data ?? [],
+    spaces: data ?? EMPTY_SPACES,
     loading: userLoading || isLoading,
     // 「まだ取れていない」「失敗した」を区別したい呼び出し側(useCanEditSpace(s))向け。
     // 既存の loading の意味（画面のスケルトン表示用）はそのまま変えない。

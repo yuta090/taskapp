@@ -105,10 +105,13 @@ describe('取引先とプロジェクトの結びつきのキー', () => {
     expect(a.slice(0, all.length)).toEqual([...all])
     expect(a[0]).toBe('crm')
   })
-  it('組織ごとのキーは、取引先ごとのキーの先頭（3 つ目が spaceId）と重ならず、組織ごとに別', () => {
+  it('LeftNav 用のキーは、取引先ごとのキーと重ならず、組織・プロジェクトごとに別。組織のキーの先頭にぶら下がる', () => {
     const org = crmQueryKeys.accountProjectsByOrg('org-1')
+    const byProject = crmQueryKeys.accountProjectsByProject('org-1', 'proj-1')
     expect(org[1]).not.toBe(crmQueryKeys.accountProjectsAll('org-1')[1])
     expect(crmQueryKeys.accountProjectsByOrg('org-2')).not.toEqual(org)
-    expect(org).toContain(ACCOUNT_PROJECTS_KEY_VERSION)
+    expect(crmQueryKeys.accountProjectsByProject('org-1', 'proj-2')).not.toEqual(byProject)
+    expect(byProject.slice(0, org.length)).toEqual([...org])
+    expect(byProject).toContain(ACCOUNT_PROJECTS_KEY_VERSION)
   })
 })

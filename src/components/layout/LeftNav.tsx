@@ -57,7 +57,7 @@ import { resetInternalOnboarding } from '@/components/onboarding/InternalOnboard
 import { resetSetupChecklist } from '@/components/onboarding/SetupChecklist'
 import { useHydrated } from '@/lib/hooks/useHydrated'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
-import { useCrmAccountProjectsByOrg } from '@/lib/hooks/useCrmAccountProjects'
+import { useCrmAccountProjectsByProject } from '@/lib/hooks/useCrmAccountProjects'
 import { accountPagePath } from '@/lib/crm/accountProjects'
 import { useCrmCrossSpaces } from '@/lib/hooks/useCrmCrossSpaces'
 import { isCrmEnabledForOrg } from '@/lib/crm/access'
@@ -217,7 +217,7 @@ function CrmSubNavItem({
 
 /**
  * プロジェクトの下に出す「取引先: 〇〇」（営業で、このプロジェクトに結んだ取引先）。行を押すと、営業の取引先の一覧でその取引先の Inspector が開く。
- * 結びつきは組織ごとに 1 回だけ読む（プロジェクトごとに取りに行かない）。営業の画面を読めない人は RLS で 0 件になり、何も出ない。
+ * 結びつきは、展開しているプロジェクト（この部品が出ているもの）の分だけ読む。営業のチェックが 1 つも無い人は取りに行かない。
  * 読み込み中・結びつきが無いときは何も出さない。許可リストの組織でだけ使う。
  */
 function CrmAccountLinkNavItems({
@@ -233,8 +233,9 @@ function CrmAccountLinkNavItems({
   isActive: (href: string, defaultActive: boolean) => boolean
   onNavigate?: (href: string) => void
 }) {
-  const { rows } = useCrmAccountProjectsByOrg(orgId)
-  const mine = rows.filter((r) => r.projectSpaceId === projectSpaceId)
+  const { rows: access } = useCrmAccessMine(orgId)
+  const { rows } = useCrmAccountProjectsByProject(orgId, projectSpaceId, { enabled: access.length > 0 })
+  const mine = useMemo(() => rows.filter((r) => r.projectSpaceId === projectSpaceId), [rows, projectSpaceId])
   if (mine.length === 0) return null
   return (
     <>

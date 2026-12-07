@@ -15,7 +15,7 @@ vi.mock('@/lib/supabase/cached-auth', () => ({
   getCachedUser: async () => ({ user: { id: 'user-me' }, error: null }),
 }))
 
-import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
+import { useCrmAccounts, useCrmAccountById } from '@/lib/hooks/useCrmAccounts'
 import { resetRowUpdateQueuesForTest } from '@/lib/crm/rowUpdateQueue'
 
 // 前のテストで返事の来ない保存が、同じ行の待ち列を塞がないよう空にする
@@ -472,6 +472,118 @@ describe('useCrmAccounts — 取引先を消したとき、その責任者も手
     const expected = [expect.objectContaining({ id: 't-free', who_contact_id: null })]
     expect(qc.getQueryData(crmQueryKeys.activities(SPACE))).toEqual(expected)
     expect(qc.getQueryData<{ rows: unknown[] }>(crmQueryKeys.openActivities(SPACE))?.rows).toEqual(expected)
+  })
+})
+
+describe('useCrmAccounts — LeftNav に出す結びつき（取引先名・取引先とプロジェクトの結び）への反映', () => {
+  const byProjectKey = crmQueryKeys.accountProjectsByProject(ORG, 'proj-1')
+  const byAccountKey = crmQueryKeys.accountProjects(SPACE, 'a')
+
+  function setupRows(updated?: CrmAccount) {
+    return setup((call) => {
+      if (hasOp(call, 'delete')) return { data: null, error: null }
+      if (hasOp(call, 'update')) return { data: updated ?? account({ id: 'a' }), error: null }
+      return { data: [account({ id: 'a' }), account({ id: 'b' })], error: null }
+    })
+  }
+
+  it('取引先の名前の変更が確定したら、LeftNav 用の結びつき（組織内のプロジェクトごと）を古くする', async () => {
+    setupRows(account({ id: 'a', name: '新しい名前' }))
+    const qc = newClient()
+    qc.setQueryData(byProjectKey, [{ id: 'l1', spaceId: SPACE, accountId: 'a', projectSpaceId: 'proj-1', accountName: '旧名' }])
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(2))
+    expect(qc.getQueryState(byProjectKey)?.isInvalidated).toBe(false)
+
+    await act(async () => { await result.current.updateAccount('a', { name: '新しい名前' }) })
+
+    expect(qc.getQueryState(byProjectKey)?.isInvalidated).toBe(true)
+  })
+
+  it('名前以外の変更では、LeftNav 用の結びつきを取り直さない', async () => {
+    setupRows(account({ id: 'a', owner_id: 'x' }))
+    const qc = newClient()
+    qc.setQueryData(byProjectKey, [])
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(2))
+
+    await act(async () => { await result.current.updateAccount('a', { owner_id: 'x' }) })
+
+    expect(qc.getQueryState(byProjectKey)?.isInvalidated).toBe(false)
+  })
+
+  it('取引先の削除が確定したら、その取引先の結びつきのキャッシュを捨て、LeftNav 用の結びつきを古くする（ほかの取引先は残す）', async () => {
+    setupRows()
+    const qc = newClient()
+    qc.setQueryData(byProjectKey, [{ id: 'l1', spaceId: SPACE, accountId: 'a', projectSpaceId: 'proj-1', accountName: '取引先' }])
+    qc.setQueryData(byAccountKey, [{ id: 'l1' }])
+    qc.setQueryData(crmQueryKeys.accountProjects(SPACE, 'b'), [{ id: 'l2' }])
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(2))
+
+    await act(async () => { await result.current.deleteAccount('a') })
+
+    expect(qc.getQueryData(byAccountKey)).toBeUndefined()
+    expect(qc.getQueryData(crmQueryKeys.accountProjects(SPACE, 'b'))).toEqual([{ id: 'l2' }])
+    expect(qc.getQueryState(byProjectKey)?.isInvalidated).toBe(true)
+  })
+
+  it('削除が失敗したら、結びつきのキャッシュはそのまま', async () => {
+    setup((call) => (hasOp(call, 'delete') ? { data: null, error: new Error('forbidden') } : { data: [account({ id: 'a' })], error: null }))
+    const qc = newClient()
+    qc.setQueryData(byProjectKey, [])
+    qc.setQueryData(byAccountKey, [{ id: 'l1' }])
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(1))
+    await act(async () => { await expect(result.current.deleteAccount('a')).rejects.toThrow('forbidden') })
+    expect(qc.getQueryData(byAccountKey)).toEqual([{ id: 'l1' }])
+    expect(qc.getQueryState(byProjectKey)?.isInvalidated).toBe(false)
+  })
+})
+
+describe('useCrmAccountById — 一覧（上限 5,000 件）に無い取引先を 1 件だけ読む', () => {
+  function setupOne(row: CrmAccount | null, error: unknown = null) {
+    const mock = makeSupabaseMock(() => ({ data: row, error }))
+    mocks.client = mock.client
+    return mock
+  }
+
+  it('営業の space と取引先の id で 1 行だけ読む', async () => {
+    const mock = setupOne(account({ id: 'far', name: '一覧の外の取引先' }))
+    const { result } = renderHook(() => useCrmAccountById(SPACE, 'far'), { wrapper: wrap(newClient()) })
+    await waitFor(() => expect(result.current.account?.name).toBe('一覧の外の取引先'))
+    const call = mock.calls[0]
+    expect(call.table).toBe('crm_accounts')
+    expect(call.ops.filter((o) => o.op === 'eq').map((o) => o.args)).toEqual([
+      ['space_id', SPACE],
+      ['id', 'far'],
+    ])
+    expect(hasOp(call, 'range')).toBe(false)
+  })
+
+  it('取引先の id が空の間は読まない', async () => {
+    const mock = setupOne(account({ id: 'x' }))
+    const { result } = renderHook(() => useCrmAccountById(SPACE, ''), { wrapper: wrap(newClient()) })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(mock.calls).toHaveLength(0)
+    expect(result.current.account).toBeNull()
+  })
+
+  it('見つからなければ null（権限が無い・消えた）', async () => {
+    const mock = setupOne(null)
+    const { result } = renderHook(() => useCrmAccountById(SPACE, 'gone'), { wrapper: wrap(newClient()) })
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    expect(result.current.account).toBeNull()
+  })
+
+  it('一覧の全件キャッシュには入れない（サーバー検索と同じ、保存しない枝に置く）', async () => {
+    setupOne(account({ id: 'far' }))
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccountById(SPACE, 'far'), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.account).not.toBeNull())
+    expect(qc.getQueryData(crmQueryKeys.accounts(SPACE))).toBeUndefined()
+    expect(crmQueryKeys.search('account-by-id', SPACE, 'far')[1]).toBe('search')
   })
 })
 

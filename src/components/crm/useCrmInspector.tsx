@@ -14,7 +14,7 @@ import type { CustomFieldsSectionData } from '@/components/crm/CustomFieldsSecti
 import type { AccountProjectsSectionData } from '@/components/crm/AccountProjectsSection'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
-import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
+import { useCrmAccounts, useCrmAccountById } from '@/lib/hooks/useCrmAccounts'
 import { useCrmActivities } from '@/lib/hooks/useCrmActivities'
 import { useCrmTaskStatuses } from '@/lib/hooks/useCrmTaskStatuses'
 import { useCrmContacts } from '@/lib/hooks/useCrmContacts'
@@ -114,7 +114,12 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
   const needContacts =
     shownKinds.has('account') || shownKinds.has('contact') || shownKinds.has('activity') || shownKinds.has('opportunity')
   const needOpportunities = shownKinds.has('account') || shownKinds.has('opportunity') || shownKinds.has('activity')
-  const { accounts, updateAccount, archiveAccount, deleteAccount } = useCrmAccounts({ spaceId, orgId, meId })
+  const { accounts, isPending: accountsPending, updateAccount, archiveAccount, deleteAccount } = useCrmAccounts({ spaceId, orgId, meId })
+  // LeftNav の「取引先: 〇〇」から開く取引先は、全件の一覧（上限 5,000 件）に入りきらないことがある。
+  // 一覧が読めたあとも無い取引先だけ、営業の space と id で 1 件読む（読み取り専用で出す）
+  const missingAccountId =
+    current?.kind === 'account' && !accountsPending && !accounts.some((a) => a.id === current.id) ? current.id : ''
+  const { account: outsideListAccount } = useCrmAccountById(spaceId, missingAccountId)
   const { contacts, createContact, updateContact, deleteContact } = useCrmContacts({ spaceId, orgId, meId, enabled: needContacts })
   // 商談の責任者は、今開いている商談 1 件の分だけ読む（商談を開くまで・ほかのパネルの間は読まない）
   const openOpportunityId = current?.kind === 'opportunity' ? current.id : ''
@@ -138,6 +143,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
   const projectsAccountId = current?.kind === 'account' ? current.id : openOpportunityAccountId
   const {
     links: projectLinks,
+    pendingIds: projectPendingIds,
     isPending: projectLinksPending,
     linkProject,
     unlinkProject,
@@ -281,6 +287,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
           id: l.id,
           name: projectNameOf(userSpaces, l.project_space_id),
           href: known ? `/${orgId}/project/${l.project_space_id}` : null,
+          pending: projectPendingIds.has(l.id),
         }
       }),
       isPending: projectLinksPending,
@@ -293,19 +300,22 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     })
 
     if (current.kind === 'account') {
-      const account = accounts.find((a) => a.id === current.id)
+      const listed = accounts.find((a) => a.id === current.id)
+      const account = listed ?? outsideListAccount
       if (!account) {
         setInspector(null)
         return
       }
+      // 一覧の外から 1 件だけ読んだ取引先は、手元の一覧に無いので編集・削除は出さない
+      const readOnly = !listed
       const id = account.id
       setInspector(
         <AccountInspector
           key={`account:${id}`}
           account={account}
           owners={owners}
-          canEdit={canWrite}
-          canDelete={canWrite && canManage}
+          canEdit={canWrite && !readOnly}
+          canDelete={canWrite && canManage && !readOnly}
           contacts={contacts.filter((c) => c.account_id === id)}
           onOpenContact={(contactId) => go({ kind: 'contact', id: contactId })}
           opportunities={opportunities.filter((o) => o.account_id === id)}
@@ -434,9 +444,10 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
             create: {
               initialName: opportunity.name,
               disabledReason: opportunity.account_id ? null : '取引先を決めると、プロジェクトを作れます',
-              onCreate: async (name) => {
-                const result = await createProjectAndLink(name)
-                return result.ok ? null : result.message
+              onCreate: async (name, resume) => {
+                const result = await createProjectAndLink(name, resume)
+                if (result.ok) return null
+                return result.createdProject ? { message: result.message, created: result.createdProject } : result.message
               },
             },
           })}
@@ -621,8 +632,10 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     currentKey,
     backTarget,
     accounts,
+    outsideListAccount,
     contacts,
     projectLinks,
+    projectPendingIds,
     projectLinksPending,
     userSpaces,
     linkProject,

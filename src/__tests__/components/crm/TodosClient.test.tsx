@@ -46,7 +46,11 @@ vi.mock('@/lib/hooks/useCrmActivities', () => ({
   CRM_OPEN_ACTIVITIES_MAX_ROWS: 10000,
 }))
 vi.mock('@/lib/hooks/useCrmTaskStatuses', () => ({ useCrmTaskStatuses: (...a: unknown[]) => mockStatuses(...a) }))
-vi.mock('@/lib/hooks/useCrmAccounts', () => ({ useCrmAccounts: (...a: unknown[]) => mockAccounts(...a) }))
+vi.mock('@/lib/hooks/useCrmAccounts', () => ({
+  useCrmAccounts: (...a: unknown[]) => mockAccounts(...a),
+  // 一覧の外の取引先を 1 件だけ読むフック（この画面のテストでは使わない）
+  useCrmAccountById: () => ({ account: null, isPending: false }),
+}))
 vi.mock('@/lib/hooks/useCrmContacts', () => ({ useCrmContacts: (...a: unknown[]) => mockContacts(...a) }))
 vi.mock('@/lib/hooks/useCrmOpportunities', () => ({ useCrmOpportunities: (...a: unknown[]) => mockOpps(...a) }))
 // 商談の責任者（商談の Inspector だけが使う。この画面の対象ではないので空で足りる）
@@ -66,6 +70,7 @@ vi.mock('@/lib/hooks/useCrmOpportunityContactRoles', () => ({
 vi.mock('@/lib/hooks/useCrmAccountProjects', () => ({
   useCrmAccountProjects: () => ({
     links: [],
+    pendingIds: new Set<string>(),
     isPending: false,
     isLoadingError: false,
     error: null,

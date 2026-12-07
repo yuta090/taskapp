@@ -87,6 +87,15 @@ describe('AccountProjectsSection — 結ぶ・外す（取引先の Inspector）
     expect(h.onUnlink).toHaveBeenCalledWith('l1')
   })
 
+  it('DB に入るのを待っている行（pending）は、外すボタンを押せない', () => {
+    const h = setup({ items: [{ ...items[0], pending: true }, items[1]] })
+    const pendingButton = screen.getByRole('button', { name: '開発 Aを外す' })
+    expect(pendingButton).toBeDisabled()
+    fireEvent.click(pendingButton)
+    expect(h.onUnlink).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: '（見られないプロジェクト）を外す' })).toBeEnabled()
+  })
+
   it('onLink / onUnlink を渡さない節（商談の Inspector）には「＋」も外すも出ない', () => {
     setup({ onLink: undefined, onUnlink: undefined })
     expect(screen.queryByRole('button', { name: 'プロジェクトを結ぶ' })).toBeNull()
@@ -95,7 +104,11 @@ describe('AccountProjectsSection — 結ぶ・外す（取引先の Inspector）
 })
 
 describe('AccountProjectsSection — プロジェクトを作る（商談の Inspector）', () => {
-  function setupCreate(onCreate: (name: string) => Promise<string | null>, disabledReason: string | null = null) {
+  type CreateResult = Awaited<ReturnType<NonNullable<AccountProjectsSectionData['create']>['onCreate']>>
+  function setupCreate(
+    onCreate: (name: string, resume?: { id: string; name: string }) => Promise<CreateResult>,
+    disabledReason: string | null = null
+  ) {
     setup({ onLink: undefined, onUnlink: undefined, create: { initialName: '新規導入の商談', disabledReason, onCreate } })
   }
 
@@ -145,6 +158,46 @@ describe('AccountProjectsSection — プロジェクトを作る（商談の Ins
     expect(onCreate).toHaveBeenCalledTimes(1)
     expect(screen.getByRole('button', { name: '作っています…' })).toBeDisabled()
     await act(async () => { finish(null) })
+  })
+
+  it('作れたが結べなかったときは、名前を変えられなくして「結び直す」を出す。押すと作らず、作ったプロジェクトへ結ぶだけにする', async () => {
+    const created = { id: 'p9', name: '導入 A' }
+    const onCreate = vi
+      .fn<(name: string, resume?: { id: string; name: string }) => Promise<CreateResult>>()
+      .mockResolvedValueOnce({ message: '結べませんでした', created })
+      .mockResolvedValueOnce(null)
+    setupCreate(onCreate)
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'プロジェクト名' }), { target: { value: '導入 A' } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '作る' })) })
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('結べませんでした')
+    expect(screen.getByRole('textbox', { name: 'プロジェクト名' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: '作る' })).toBeNull()
+
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '結び直す' })) })
+    expect(onCreate).toHaveBeenLastCalledWith('導入 A', created)
+    expect(onCreate).toHaveBeenCalledTimes(2)
+    await waitFor(() => expect(screen.queryByRole('textbox', { name: 'プロジェクト名' })).toBeNull())
+  })
+
+  it('結び直しも失敗したら、「結び直す」のまま文を出す。やめて開き直すと、新しく作る形に戻る', async () => {
+    const created = { id: 'p9', name: '導入 A' }
+    const onCreate = vi.fn(async (_name: string, resume?: { id: string; name: string }): Promise<CreateResult> =>
+      resume ? 'まだ結べません' : { message: '結べませんでした', created }
+    )
+    setupCreate(onCreate)
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '作る' })) })
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: '結び直す' })) })
+    expect(await screen.findByRole('alert')).toHaveTextContent('まだ結べません')
+    expect(screen.getByRole('button', { name: '結び直す' })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'やめる' }))
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    expect(screen.getByRole('textbox', { name: 'プロジェクト名' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: '作る' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '結び直す' })).toBeNull()
   })
 
   it('取引先が空のときは押せず、理由を出す', () => {

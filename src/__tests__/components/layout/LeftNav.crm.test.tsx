@@ -28,7 +28,7 @@ vi.mock('@/lib/hooks/useCrmAccess', () => ({
   },
 }))
 vi.mock('@/lib/hooks/useCrmAccountProjects', () => ({
-  useCrmAccountProjectsByOrg: (...a: unknown[]) => mockProjectLinks(...a),
+  useCrmAccountProjectsByProject: (...a: unknown[]) => mockProjectLinks(...a),
 }))
 vi.mock('@/lib/hooks/useCrmCrossSpaces', () => ({
   useCrmCrossSpaces: (...a: unknown[]) => mockCrossSpaces(...a),
@@ -232,8 +232,21 @@ describe('LeftNav — プロジェクトの下の「取引先: 〇〇」', () =>
     expect(mockProjectLinks).not.toHaveBeenCalled()
   })
 
-  it('組織ごとに読む（org の id を渡す）', () => {
+  it('展開しているプロジェクトだけを読む（組織の id とプロジェクトの id を渡す）', () => {
     renderNav()
-    expect(mockProjectLinks).toHaveBeenCalledWith('org1')
+    expect(mockProjectLinks).toHaveBeenCalledWith('org1', 'space1', { enabled: true })
+  })
+
+  it('営業のチェックが 1 つも無い人は、結びつきを取りに行かない（enabled=false）', () => {
+    mockMine.mockReturnValue({ rows: [], isPending: false, isLoadingError: false })
+    renderNav()
+    expect(mockProjectLinks.mock.calls.length).toBeGreaterThan(0)
+    expect(mockProjectLinks.mock.calls.every((c) => c[2]?.enabled === false)).toBe(true)
+  })
+
+  it('営業のチェックの読み込み中も、結びつきを取りに行かない（enabled=false）', () => {
+    mockMine.mockReturnValue({ rows: [], isPending: true, isLoadingError: false })
+    renderNav()
+    expect(mockProjectLinks.mock.calls.every((c) => c[2]?.enabled === false)).toBe(true)
   })
 })

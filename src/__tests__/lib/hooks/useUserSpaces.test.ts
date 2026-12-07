@@ -89,6 +89,24 @@ describe('useUserSpaces', () => {
     await waitFor(() => expect(result.current.isPending).toBe(false))
   })
 
+  // useCrmInspector のように spaces を effect の依存に入れる呼び出し側が、取得中・失敗中に毎回新しい [] を受け取って
+  // 再描画ループ（effect → setInspector → 再描画 → 新しい []）にならないよう、空のときの配列は同じ参照を返す
+  it('取得中・失敗中の spaces は、再描画しても同じ空配列の参照を返す', async () => {
+    mockEqUser.mockReturnValue({
+      then: (_resolve: unknown, reject: (e: Error) => unknown) => reject(new Error('boom')),
+    })
+    const { Wrapper } = createWrapper()
+    const { result, rerender } = renderHook(() => useUserSpaces(), { wrapper: Wrapper })
+
+    const whilePending = result.current.spaces
+    expect(whilePending).toEqual([])
+    rerender()
+    expect(result.current.spaces).toBe(whilePending)
+
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    expect(result.current.spaces).toBe(whilePending)
+  })
+
   it('一度も取れないまま失敗すると isLoadingError が true になる', async () => {
     mockEqUser.mockReturnValue({
       then: (

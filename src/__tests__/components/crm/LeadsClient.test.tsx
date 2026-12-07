@@ -36,7 +36,11 @@ vi.mock('@/lib/hooks/useCrmAccess', () => ({
     return { canRead: !!r, canWrite: !!r?.can_write }
   },
 }))
-vi.mock('@/lib/hooks/useCrmAccounts', () => ({ useCrmAccounts: (...a: unknown[]) => mockAccounts(...a) }))
+vi.mock('@/lib/hooks/useCrmAccounts', () => ({
+  useCrmAccounts: (...a: unknown[]) => mockAccounts(...a),
+  // 一覧の外の取引先を 1 件だけ読むフック（この画面のテストでは使わない）
+  useCrmAccountById: () => ({ account: null, isPending: false }),
+}))
 vi.mock('@/lib/hooks/useCrmLeads', () => ({
   useCrmLeads: (...a: unknown[]) => mockLeads(...a),
   CRM_LEADS_MAX_ROWS: 5000,
@@ -98,6 +102,7 @@ vi.mock('@/lib/hooks/useCrmOpportunityContactRoles', () => ({
 vi.mock('@/lib/hooks/useCrmAccountProjects', () => ({
   useCrmAccountProjects: () => ({
     links: [],
+    pendingIds: new Set<string>(),
     isPending: false,
     isLoadingError: false,
     error: null,

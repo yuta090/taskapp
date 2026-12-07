@@ -12,7 +12,7 @@ vi.mock('@/lib/supabase/client', () => ({
   createClient: () => mocks.client,
 }))
 
-import { useCrmAccountProjects, useCrmAccountProjectsByOrg } from '@/lib/hooks/useCrmAccountProjects'
+import { useCrmAccountProjects, useCrmAccountProjectsByProject } from '@/lib/hooks/useCrmAccountProjects'
 
 const SPACE = 'space-sales'
 const ORG = 'org-1'
@@ -94,7 +94,7 @@ describe('useCrmAccountProjects — 結ぶ（楽観的）', () => {
     const d = deferred()
     const mock = setup([link({ id: 'a' })], () => d.promise)
     const qc = newClient()
-    const byOrg = crmQueryKeys.accountProjectsByOrg(ORG)
+    const byOrg = crmQueryKeys.accountProjectsByProject(ORG, 'proj-x')
     qc.setQueryData(byOrg, [])
     const { result } = render(qc)
     await waitFor(() => expect(result.current.links).toHaveLength(1))
@@ -160,6 +160,63 @@ describe('useCrmAccountProjects — 外す（楽観的）', () => {
     await act(async () => { await result.current.unlinkProject('b').catch((e) => { thrown = e }) })
     expect(thrown).toBeTruthy()
     await waitFor(() => expect(result.current.links.map((r) => r.id)).toEqual(['a', 'b', 'c']))
+  })
+})
+
+describe('useCrmAccountProjects — 追加の反映中は外せない・0 行の削除は取り直す', () => {
+  it('追加が DB に入るまで、その行は外せない（pendingIds に入り、delete も送らない）。入ったら外せる', async () => {
+    const d = deferred()
+    const mock = setup([link({ id: 'a' })], (call) => (hasOp(call, 'insert') ? d.promise : { data: [{ id: 'x' }], error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.links).toHaveLength(1))
+
+    let p: Promise<unknown> = Promise.resolve()
+    act(() => { p = result.current.linkProject('proj-new') })
+    await waitFor(() => expect(result.current.links).toHaveLength(2))
+    const added = result.current.links[1]
+    expect(result.current.pendingIds.has(added.id)).toBe(true)
+    expect(result.current.pendingIds.has('a')).toBe(false)
+
+    await act(async () => { await expect(result.current.unlinkProject(added.id)).rejects.toThrow() })
+    expect(writes(mock).filter((c) => hasOp(c, 'delete'))).toHaveLength(0)
+    expect(result.current.links.map((r) => r.id)).toEqual(['a', added.id])
+
+    await act(async () => { d.resolve({ data: added, error: null }); await p })
+    await waitFor(() => expect(result.current.pendingIds.has(added.id)).toBe(false))
+    await act(async () => { await result.current.unlinkProject(added.id) })
+    expect(writes(mock).filter((c) => hasOp(c, 'delete'))).toHaveLength(1)
+  })
+
+  it('追加が失敗しても pendingIds から外れる', async () => {
+    setup([], () => ({ data: null, error: { message: 'ng' } }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    await act(async () => { await result.current.linkProject('proj-new').catch(() => {}) })
+    expect(result.current.pendingIds.size).toBe(0)
+  })
+
+  it('delete が 0 行（権限が変わった・先に消えた）なら、一覧を取り直して DB に合わせる', async () => {
+    const dbRows = [link({ id: 'a' }), link({ id: 'b' })]
+    const mock = makeSupabaseMock((call) => (isRead(call) ? { data: dbRows, error: null } : { data: [], error: null }))
+    mocks.client = mock.client
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.links).toHaveLength(2))
+    const readsBefore = mock.calls.filter(isRead).length
+
+    await act(async () => { await result.current.unlinkProject('a') })
+    // 取り直しの結果（DB には a が残っている）で、画面の行が戻る
+    await waitFor(() => expect(mock.calls.filter(isRead).length).toBeGreaterThan(readsBefore))
+    await waitFor(() => expect(result.current.links.map((r) => r.id)).toEqual(['a', 'b']))
+  })
+
+  it('delete が 1 行消したときは取り直さない', async () => {
+    const mock = setup([link({ id: 'a' }), link({ id: 'b' })], () => ({ data: [{ id: 'a' }], error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.links).toHaveLength(2))
+    const readsBefore = mock.calls.filter(isRead).length
+    await act(async () => { await result.current.unlinkProject('a') })
+    await waitFor(() => expect(result.current.links.map((r) => r.id)).toEqual(['b']))
+    expect(mock.calls.filter(isRead).length).toBe(readsBefore)
   })
 })
 
@@ -282,7 +339,73 @@ describe('useCrmAccountProjects — プロジェクトを作って結ぶ', () =>
   })
 })
 
-describe('useCrmAccountProjectsByOrg — 組織の結びつき（LeftNav 用）', () => {
+describe('useCrmAccountProjects — 作る操作は取引先ごと・作成済みのプロジェクトへは結ぶだけ', () => {
+  it('作っている最中に別の取引先で作ると、前の取引先の結果は返さず、別に作る', async () => {
+    const releases: Array<(v: unknown) => void> = []
+    const fetchMock = vi.fn(() => new Promise((r) => { releases.push(r) }))
+    vi.stubGlobal('fetch', fetchMock)
+    const mock = setup([])
+    const { result, rerender } = renderHook(
+      ({ accountId }) => useCrmAccountProjects({ spaceId: SPACE, orgId: ORG, accountId, meId: 'user-me' }),
+      { wrapper: wrap(newClient()), initialProps: { accountId: 'acc-1' } }
+    )
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+
+    let first: Promise<unknown> = Promise.resolve()
+    act(() => { first = result.current.createProjectAndLink('開発A') })
+    rerender({ accountId: 'acc-2' })
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    let second: Promise<unknown> = Promise.resolve()
+    act(() => { second = result.current.createProjectAndLink('開発B') })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      releases[0]({ ok: true, status: 200, json: async () => ({ space: { id: 'proj-a', name: '開発A' } }) })
+      releases[1]({ ok: true, status: 200, json: async () => ({ space: { id: 'proj-b', name: '開発B' } }) })
+      await Promise.all([first, second])
+    })
+    await expect(first).resolves.toEqual({ ok: true, project: { id: 'proj-a', name: '開発A' } })
+    await expect(second).resolves.toEqual({ ok: true, project: { id: 'proj-b', name: '開発B' } })
+    const inserts = writes(mock).map((c) => opArgs(c, 'insert')?.[0])
+    expect(inserts).toEqual([
+      expect.objectContaining({ account_id: 'acc-1', project_space_id: 'proj-a' }),
+      expect.objectContaining({ account_id: 'acc-2', project_space_id: 'proj-b' }),
+    ])
+  })
+
+  it('作れたが結べなかったときは、作ったプロジェクトを結果に含める。そのプロジェクトへ結ぶだけの再試行は API を呼ばない', async () => {
+    const fetchMock = stubCreateApi(200, { space: { id: 'proj-new', name: '開発' } })
+    let failInsert = true
+    const mock = setup([], (call) => (hasOp(call, 'insert') && failInsert ? { data: null, error: { code: '42501', message: 'rls' } } : { data: null, error: null }))
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+
+    let first: Awaited<ReturnType<typeof result.current.createProjectAndLink>> = { ok: true, project: { id: '', name: '' } }
+    await act(async () => { first = await result.current.createProjectAndLink('開発') })
+    expect(first).toMatchObject({ ok: false, createdProject: { id: 'proj-new', name: '開発' } })
+
+    failInsert = false
+    let retry: unknown
+    await act(async () => { retry = await result.current.createProjectAndLink('開発', { id: 'proj-new', name: '開発' }) })
+    expect(retry).toEqual({ ok: true, project: { id: 'proj-new', name: '開発' } })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(2)
+  })
+
+  it('作成済みのプロジェクトがすでに結ばれていたら、結び直さずに成功を返す', async () => {
+    const fetchMock = stubCreateApi(200, { space: { id: 'x', name: 'x' } })
+    const mock = setup([link({ id: 'a', project_space_id: 'proj-new' })])
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.links).toHaveLength(1))
+    let out: unknown
+    await act(async () => { out = await result.current.createProjectAndLink('開発', { id: 'proj-new', name: '開発' }) })
+    expect(out).toEqual({ ok: true, project: { id: 'proj-new', name: '開発' } })
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(writes(mock)).toHaveLength(0)
+  })
+})
+
+describe('useCrmAccountProjectsByProject — 展開中のプロジェクトの結びつき（LeftNav 用）', () => {
   const row = (id: string, projectId: string, name: string | null) => ({
     id,
     space_id: SPACE,
@@ -291,14 +414,15 @@ describe('useCrmAccountProjectsByOrg — 組織の結びつき（LeftNav 用）'
     crm_accounts: name === null ? null : { name },
   })
 
-  it('組織の id で 1 回読む。取引先の名前は外部キー名を指定して埋め込む', async () => {
+  it('組織とプロジェクトの id で絞って 1 回読む（組織全体は読まない）。取引先の名前は外部キー名を指定して埋め込む', async () => {
     const mock = makeSupabaseMock(() => ({ data: [row('1', 'p1', '株式会社A')], error: null }))
     mocks.client = mock.client
-    const { result } = renderHook(() => useCrmAccountProjectsByOrg(ORG), { wrapper: wrap(newClient()) })
+    const { result } = renderHook(() => useCrmAccountProjectsByProject(ORG, 'p1'), { wrapper: wrap(newClient()) })
     await waitFor(() => expect(result.current.rows).toHaveLength(1))
     expect(mock.calls).toHaveLength(1)
     expect(mock.calls[0].table).toBe('crm_account_projects')
-    expect(opArgs(mock.calls[0], 'eq')).toEqual(['org_id', ORG])
+    expect(mock.calls[0].ops.filter((o) => o.op === 'eq').map((o) => o.args)).toEqual([['org_id', ORG], ['project_space_id', 'p1']])
+    expect(opArgs(mock.calls[0], 'range')).toEqual([0, 999])
     expect(String(opArgs(mock.calls[0], 'select')?.[0])).toContain('crm_accounts!crm_account_projects_account_fkey(name)')
     expect(result.current.rows[0]).toEqual({
       id: '1', spaceId: SPACE, accountId: 'acc-1', projectSpaceId: 'p1', accountName: '株式会社A',
@@ -307,7 +431,7 @@ describe('useCrmAccountProjectsByOrg — 組織の結びつき（LeftNav 用）'
 
   it('取引先の名前が取れない行は、名前を空にして残す（行ごと消さない）', async () => {
     mocks.client = makeSupabaseMock(() => ({ data: [row('1', 'p1', null)], error: null })).client
-    const { result } = renderHook(() => useCrmAccountProjectsByOrg(ORG), { wrapper: wrap(newClient()) })
+    const { result } = renderHook(() => useCrmAccountProjectsByProject(ORG, 'p1'), { wrapper: wrap(newClient()) })
     await waitFor(() => expect(result.current.rows).toHaveLength(1))
     expect(result.current.rows[0].accountName).toBe('')
   })
@@ -315,16 +439,36 @@ describe('useCrmAccountProjectsByOrg — 組織の結びつき（LeftNav 用）'
   it('enabled が false・組織が無い間は取りに行かない。キャッシュがあれば読み込み中にしない', () => {
     const mock = makeSupabaseMock(() => ({ data: [], error: null }))
     mocks.client = mock.client
-    renderHook(() => useCrmAccountProjectsByOrg(ORG, { enabled: false }), { wrapper: wrap(newClient()) })
-    renderHook(() => useCrmAccountProjectsByOrg(null), { wrapper: wrap(newClient()) })
+    renderHook(() => useCrmAccountProjectsByProject(ORG, 'p1', { enabled: false }), { wrapper: wrap(newClient()) })
+    renderHook(() => useCrmAccountProjectsByProject(null, 'p1'), { wrapper: wrap(newClient()) })
     expect(mock.calls).toHaveLength(0)
 
     const qc = newClient()
-    qc.setQueryData(crmQueryKeys.accountProjectsByOrg(ORG), [
+    qc.setQueryData(crmQueryKeys.accountProjectsByProject(ORG, 'p1'), [
       { id: 'c', spaceId: SPACE, accountId: 'a', projectSpaceId: 'p', accountName: 'X' },
     ])
-    const { result } = renderHook(() => useCrmAccountProjectsByOrg(ORG), { wrapper: wrap(qc) })
+    const { result } = renderHook(() => useCrmAccountProjectsByProject(ORG, 'p1'), { wrapper: wrap(qc) })
     expect(result.current.isPending).toBe(false)
     expect(result.current.rows).toHaveLength(1)
+  })
+
+  it('プロジェクトが無い間は取りに行かない', () => {
+    const mock = makeSupabaseMock(() => ({ data: [], error: null }))
+    mocks.client = mock.client
+    renderHook(() => useCrmAccountProjectsByProject(ORG, null), { wrapper: wrap(newClient()) })
+    expect(mock.calls).toHaveLength(0)
+  })
+
+  it('1000 件ちょうどなら次のページも読み、1000 件ずつ range で全件を集める', async () => {
+    const page = (from: number, n: number) => Array.from({ length: n }, (_, i) => row(`r${from + i}`, 'p1', `取引先${from + i}`))
+    const mock = makeSupabaseMock((call) => {
+      const [from] = opArgs(call, 'range') as [number, number]
+      return { data: from === 0 ? page(0, 1000) : page(1000, 3), error: null }
+    })
+    mocks.client = mock.client
+    const { result } = renderHook(() => useCrmAccountProjectsByProject(ORG, 'p1'), { wrapper: wrap(newClient()) })
+    await waitFor(() => expect(result.current.rows).toHaveLength(1003))
+    expect(mock.calls.map((c) => opArgs(c, 'range'))).toEqual([[0, 999], [1000, 1999]])
+    expect(result.current.rows[1002].id).toBe('r1002')
   })
 })

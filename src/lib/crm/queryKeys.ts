@@ -96,10 +96,16 @@ export const crmQueryKeys = {
   accountProjects: (spaceId: string, accountId: string) =>
     ['crm', 'account-projects', spaceId, accountId, ACCOUNT_PROJECTS_KEY_VERSION] as const,
   /**
-   * 組織内の結びつきすべて（LeftNav が、プロジェクトの下に「取引先: 〇〇」を出すために 1 回だけ読む）。
-   * 読める行だけ返る（営業の画面を読めない人には RLS で 0 件）。取引先ごとのキー（3 つ目が spaceId）とは重ならない
+   * LeftNav が読む結びつきのキーの先頭（組織ごと。取引先の改名・削除のあと、プロジェクトごとのキーをまとめて古くする）。
+   * 取引先ごとのキー（2 つ目が 'account-projects'）とは重ならない
    */
-  accountProjectsByOrg: (orgId: string) => ['crm', 'account-projects-by-org', orgId, ACCOUNT_PROJECTS_KEY_VERSION] as const,
+  accountProjectsByOrg: (orgId: string) => ['crm', 'account-projects-by-org', orgId] as const,
+  /**
+   * LeftNav が、展開中のプロジェクト 1 件の下に「取引先: 〇〇」を出すために読む結びつき（組織・プロジェクトごと）。
+   * 読める行だけ返る（営業の画面を読めない人には RLS で 0 件）。IDB には載せない（QueryProvider）
+   */
+  accountProjectsByProject: (orgId: string, projectSpaceId: string) =>
+    ['crm', 'account-projects-by-org', orgId, projectSpaceId, ACCOUNT_PROJECTS_KEY_VERSION] as const,
   /** space の商談のフェーズ（全件・無効なものも含む。数は 10 前後なのでページ分けしない） */
   opportunityStages: (spaceId: string) => ['crm', 'opportunity-stages', spaceId, OPPORTUNITY_STAGES_KEY_VERSION] as const,
   /** space の活動（ToDo・全件）。商談・取引先・責任者の Inspector の「活動」の節もここから絞る（画面ごとに取り直さない） */

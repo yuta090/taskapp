@@ -36,7 +36,11 @@ vi.mock('@/lib/hooks/useCrmAccess', () => ({
     return { canRead: !!r, canWrite: !!r?.can_write }
   },
 }))
-vi.mock('@/lib/hooks/useCrmAccounts', () => ({ useCrmAccounts: (...a: unknown[]) => mockAccounts(...a) }))
+vi.mock('@/lib/hooks/useCrmAccounts', () => ({
+  useCrmAccounts: (...a: unknown[]) => mockAccounts(...a),
+  // 一覧の外の取引先を 1 件だけ読むフック（この画面のテストでは使わない）
+  useCrmAccountById: () => ({ account: null, isPending: false }),
+}))
 // 上限を超えた space のサーバー検索（通信はしない。呼ばれ方と、返す結果をテストが決める）
 const searchCalls: Array<{ kind: string; query: string; enabled: boolean; accountIds?: readonly string[] }> = []
 const searchState: { data: unknown[] | undefined; hasMore: boolean } = { data: undefined, hasMore: false }
@@ -115,6 +119,7 @@ vi.mock('@/lib/hooks/useCrmOpportunityContactRoles', () => ({
 vi.mock('@/lib/hooks/useCrmAccountProjects', () => ({
   useCrmAccountProjects: () => ({
     links: [],
+    pendingIds: new Set<string>(),
     isPending: false,
     isLoadingError: false,
     error: null,

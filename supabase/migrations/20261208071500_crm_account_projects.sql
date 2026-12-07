@@ -105,9 +105,11 @@ grant select, insert, update, delete on table public.crm_account_projects to ser
 
 -- =============================================================================
 -- 節 3: 結ぶ人の確認（before insert）
---   ログイン中の利用者は、結ぶ先のプロジェクトの社内メンバーであること（app_is_space_internal）。
---   社内メンバーでないプロジェクトへは結べない（42501）。auth.uid() が空（service role・migration）は通す。
---   invoker: app_is_space_internal は authenticated に実行権がある（20260911143112_space_role_boundary.sql）。
+--   ログイン中の利用者は、結ぶ先のプロジェクトに所属していて（app_is_space_member。space_memberships の行がある）、
+--   かつ社内メンバーであること（app_is_space_internal）。app_is_space_internal だけだと、所属行の無い組織メンバーも
+--   editor 扱いで通ってしまうため、所属も確かめる。どちらかを満たさないプロジェクトへは結べない（42501）。
+--   auth.uid() が空（service role・migration）は通す。
+--   invoker: 2 つとも authenticated に実行権がある（20260911143112_space_role_boundary.sql・20260912063951_definer_anon_execute.sql）。
 --   この関数自体は誰にも実行権を付けない（crm_touch と同じ。トリガーとして呼ばれるだけ）。
 -- =============================================================================
 
@@ -119,8 +121,11 @@ create or replace function public.crm_account_projects_guard()
 as $$
 begin
   if auth.uid() is not null
-     and not coalesce(public.app_is_space_internal(new.project_space_id, new.org_id), false) then
-    raise exception 'crm_account_projects: the project space is not one you can join as an internal member'
+     and not (
+       coalesce(public.app_is_space_member(new.project_space_id), false)
+       and coalesce(public.app_is_space_internal(new.project_space_id, new.org_id), false)
+     ) then
+    raise exception 'crm_account_projects: the project space is not one you belong to as an internal member'
       using errcode = '42501';
   end if;
   return new;
@@ -128,7 +133,7 @@ end;
 $$;
 
 comment on function public.crm_account_projects_guard() is
-  'トリガー（crm_account_projects・before insert）: ログイン中の利用者が、結ぶ先のプロジェクトの社内メンバーでなければ 42501 で断る（auth.uid() が空の service role・migration は通す）';
+  'トリガー（crm_account_projects・before insert）: ログイン中の利用者が、結ぶ先のプロジェクトに所属している（app_is_space_member）社内メンバー（app_is_space_internal）でなければ 42501 で断る（auth.uid() が空の service role・migration は通す）';
 
 revoke all on function public.crm_account_projects_guard() from public, anon, authenticated, service_role;
 

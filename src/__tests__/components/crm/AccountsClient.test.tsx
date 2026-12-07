@@ -37,6 +37,8 @@ vi.mock('@/lib/hooks/useCrmAccess', () => ({
 }))
 vi.mock('@/lib/hooks/useCrmAccounts', () => ({
   useCrmAccounts: (...a: unknown[]) => mockAccounts(...a),
+  // 一覧の外の取引先を 1 件だけ読むフック（この画面のテストでは、一覧にある取引先だけ開くので、見つからない結果で足りる）
+  useCrmAccountById: () => ({ account: null, isPending: false }),
   CRM_ACCOUNTS_MAX_ROWS: 5000,
 }))
 // 上限を超えた space のサーバー検索（通信はしない。呼ばれ方と、返す結果をテストが決める）
@@ -113,6 +115,7 @@ vi.mock('@/lib/hooks/useCrmOpportunityContactRoles', () => ({
 vi.mock('@/lib/hooks/useCrmAccountProjects', () => ({
   useCrmAccountProjects: () => ({
     links: [],
+    pendingIds: new Set<string>(),
     isPending: false,
     isLoadingError: false,
     error: null,

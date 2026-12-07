@@ -12,6 +12,8 @@ export interface AccountProjectItem {
   name: string
   /** プロジェクトを開く URL。見られないプロジェクト（自分の space の一覧に無い）は null でリンクにしない */
   href: string | null
+  /** 楽観的に足した行で、DB に入るのをまだ待っている。この間は外せない（入る前に消すと、あとから入って消えたはずの行が戻る） */
+  pending?: boolean
 }
 
 /** Inspector の `projectsSection` に渡す、プロジェクトの節の中身（渡さなければ節を出さない） */
@@ -28,14 +30,19 @@ export interface AccountProjectsSectionData {
   onUnlink?: (id: string) => Promise<void> | void
   /**
    * 「プロジェクトを作る」（商談の Inspector）。渡さなければ出さない。
-   * onCreate は作って結ぶまでを行い、失敗したときだけ画面に出す文を返す（成功は null）
+   * onCreate は作って結ぶまでを行い、失敗したときだけ画面に出す文を返す（成功は null）。
+   * 作れたが結べなかったときは、文と作ったプロジェクト（created）を返す。画面は「結び直す」に変わり、
+   * 押すと resume に created を渡して呼ぶ（作らず、そのプロジェクトへ結ぶだけにする）
    */
   create?: {
     /** 名前の初期値（商談の名前） */
     initialName: string
     /** 空でなければ押せない。その理由を出す（取引先が空のとき） */
     disabledReason: string | null
-    onCreate: (name: string) => Promise<string | null>
+    onCreate: (
+      name: string,
+      resume?: { id: string; name: string }
+    ) => Promise<string | null | { message: string; created: { id: string; name: string } }>
   }
 }
 
@@ -64,6 +71,8 @@ export function AccountProjectsSection({
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // 作れたが結べなかったプロジェクト。あるあいだは名前を変えられず、「結び直す」で結ぶだけにする
+  const [resume, setResume] = useState<{ id: string; name: string } | null>(null)
   // state の更新は次の描画まで反映されないので、連打で 2 回目が通らないよう ref でも止める
   const busyRef = useRef(false)
 
@@ -74,23 +83,32 @@ export function AccountProjectsSection({
   const openCreate = () => {
     setName(create?.initialName ?? '')
     setError(null)
+    setResume(null)
     setCreating(true)
   }
   const closeCreate = () => {
     setCreating(false)
     setError(null)
+    setResume(null)
   }
 
   const submitCreate = async () => {
     const trimmed = name.trim()
-    if (!create || trimmed === '' || busyRef.current) return
+    if (!create || (!resume && trimmed === '') || busyRef.current) return
     busyRef.current = true
     setBusy(true)
     setError(null)
     try {
-      const message = await create.onCreate(trimmed)
-      if (message == null) setCreating(false)
-      else setError(message)
+      const result = resume ? await create.onCreate(resume.name, resume) : await create.onCreate(trimmed)
+      if (result == null) {
+        setCreating(false)
+        setResume(null)
+      } else if (typeof result === 'string') {
+        setError(result)
+      } else {
+        setError(result.message)
+        setResume(result.created)
+      }
     } finally {
       busyRef.current = false
       setBusy(false)
@@ -164,8 +182,9 @@ export function AccountProjectsSection({
                 <button
                   type="button"
                   aria-label={`${item.name}を外す`}
+                  disabled={item.pending}
                   onClick={() => void onUnlink?.(item.id)}
-                  className="ml-auto p-1 rounded text-gray-400 hover:text-gray-700 hover:bg-gray-100 transition-colors flex-shrink-0"
+                  className="ml-auto p-1 rounded text-gray-400 hover:text-gray-700 hover:bg-gray-100 transition-colors flex-shrink-0 disabled:opacity-50 disabled:hover:bg-transparent disabled:cursor-default"
                 >
                   <XIcon />
                 </button>
@@ -202,7 +221,8 @@ export function AccountProjectsSection({
                 type="text"
                 aria-label="プロジェクト名"
                 autoFocus
-                value={name}
+                value={resume ? resume.name : name}
+                disabled={resume != null}
                 onChange={(e) => setName(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Escape' && !busy) {
@@ -215,10 +235,10 @@ export function AccountProjectsSection({
               <div className="flex items-center gap-2">
                 <button
                   type="submit"
-                  disabled={busy || name.trim() === ''}
+                  disabled={busy || (!resume && name.trim() === '')}
                   className="h-7 rounded-md px-2.5 text-xs font-medium bg-indigo-600 text-white hover:bg-indigo-500 transition-colors disabled:opacity-50 disabled:cursor-default"
                 >
-                  {busy ? '作っています…' : '作る'}
+                  {busy ? (resume ? '結んでいます…' : '作っています…') : resume ? '結び直す' : '作る'}
                 </button>
                 <button
                   type="button"
