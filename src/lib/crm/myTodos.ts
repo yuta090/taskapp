@@ -35,24 +35,36 @@ export const MY_CRM_TODOS_MAX_ROWS = 2000
  */
 export async function fetchMyOpenCrmTodos(
   supabase: SupabaseClient,
-  { orgId, userId, spaceIds }: { orgId: string; userId: string; spaceIds: readonly string[] }
+  {
+    orgId,
+    userId,
+    spaceIds,
+    signal,
+  }: {
+    orgId: string
+    userId: string
+    spaceIds: readonly string[]
+    /** react-query の signal。画面を離れたら取得を止める（遅れて届いた古い行で、保存後の「古い」印を消さないため） */
+    signal?: AbortSignal
+  }
 ): Promise<MyCrmTodo[]> {
   if (spaceIds.length === 0) return []
-  const fetchPage = (from: number, to: number) =>
-    from >= MY_CRM_TODOS_MAX_ROWS
-      ? Promise.resolve({ data: [] as MyCrmTodo[], error: null })
-      : supabase
-          .from('crm_activities')
-          .select(COLUMNS)
-          .eq('org_id', orgId)
-          .eq('owner_id', userId)
-          .eq('sobject', 'Task')
-          .eq('is_closed', false)
-          .in('space_id', [...spaceIds])
-          .order('activity_date', { ascending: true, nullsFirst: false })
-          .order('id', { ascending: true })
-          .range(from, to)
-          .then((res) => ({ data: (res.data ?? null) as MyCrmTodo[] | null, error: res.error }))
+  const fetchPage = (from: number, to: number) => {
+    if (from >= MY_CRM_TODOS_MAX_ROWS) return Promise.resolve({ data: [] as MyCrmTodo[], error: null })
+    const query = supabase
+      .from('crm_activities')
+      .select(COLUMNS)
+      .eq('org_id', orgId)
+      .eq('owner_id', userId)
+      .eq('sobject', 'Task')
+      .eq('is_closed', false)
+      .in('space_id', [...spaceIds])
+      .order('activity_date', { ascending: true, nullsFirst: false })
+      .order('id', { ascending: true })
+    return (signal ? query.abortSignal(signal) : query)
+      .range(from, to)
+      .then((res) => ({ data: (res.data ?? null) as MyCrmTodo[] | null, error: res.error }))
+  }
 
   const first = await fetchPage(0, TASKS_PAGE_SIZE - 1)
   if (first.error) throw first.error

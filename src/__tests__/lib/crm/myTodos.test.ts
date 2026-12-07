@@ -111,7 +111,7 @@ function fakeSupabase(pages: MyCrmTodo[][]) {
   const calls: Array<[string, ...unknown[]]> = []
   let page = 0
   const builder: Record<string, unknown> = {}
-  for (const name of ['select', 'eq', 'in', 'order']) {
+  for (const name of ['select', 'eq', 'in', 'order', 'abortSignal']) {
     builder[name] = (...args: unknown[]) => {
       calls.push([name, ...args])
       return builder
@@ -145,6 +145,13 @@ describe('fetchMyOpenCrmTodos', () => {
     // 本文・カスタム項目など重い列は読まない
     const select = calls.find((c) => c[0] === 'select')
     expect(String(select?.[1])).not.toContain('*')
+  })
+
+  it('画面を離れたら取得を止められるよう、渡された signal を通信に付ける', async () => {
+    const { client, calls } = fakeSupabase([[row({ id: 'a1' })]])
+    const controller = new AbortController()
+    await fetchMyOpenCrmTodos(client as never, { orgId: 'o1', userId: 'u1', spaceIds: ['s1'], signal: controller.signal })
+    expect(calls).toContainEqual(['abortSignal', controller.signal])
   })
 
   it('チェックのある space が 0 なら通信しない', async () => {
