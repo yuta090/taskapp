@@ -16,6 +16,9 @@ import type {
   CrmOpportunityStage,
   CrmOpportunityUpdate,
 } from '@/types/database'
+import { CRM_ROW_MISSING_MESSAGE, CrmUpdateSkipped, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
+import { claimWrite, failWrite, pickFields, succeedWrite } from '@/lib/crm/pendingWrites'
+import { resetRowUpdateQueuesForTest, sendRowUpdate } from '@/lib/crm/rowUpdateQueue'
 
 /**
  * 商談を読む上限。10,000 件までを手元に持ち、見方・検索・絞り込みは手元の全件に対して行う。
@@ -65,54 +68,9 @@ function mergeStageDerived(
   return next
 }
 
-/**
- * 同じ商談への更新を、操作した順に 1 件ずつ送るための待ち列（商談の id ごと）。
- * 並べて送ると DB で処理の順が入れ替わることがある。たとえばフェーズ変更の保存中に直した確度が先に保存され、
- * あとから処理されたフェーズ変更のトリガーが確度をフェーズの既定へ戻す。
- * 一覧と右パネルなど、複数の画面がこのフックを使っても同じ列に並ぶよう、モジュールで 1 つだけ持つ。
- */
-const updateQueues = new Map<string, Promise<unknown>>()
-
-/**
- * 待ち列に残っている更新の数。0 でないあいだは、再読み込み・タブを閉じる前にブラウザの確認を出す。
- * 送る前の更新はメモリにしか無く、ページを離れると消える（画面には保存済みに見えていても DB に届かない）
- */
-let pendingUpdates = 0
-
-function handleBeforeUnload(e: BeforeUnloadEvent) {
-  e.preventDefault()
-  e.returnValue = ''
-}
-
-function trackPending(delta: 1 | -1) {
-  if (typeof window === 'undefined') return
-  const before = pendingUpdates
-  pendingUpdates = Math.max(0, pendingUpdates + delta)
-  if (before === 0 && pendingUpdates > 0) window.addEventListener('beforeunload', handleBeforeUnload)
-  if (before > 0 && pendingUpdates === 0) window.removeEventListener('beforeunload', handleBeforeUnload)
-}
-
-/** テスト用: 前のテストで返事の来ない更新が列を塞がないよう空にする */
+/** テスト用: 前のテストで返事の来ない更新が列を塞がないよう空にする（待ち列は CRM の表で共通） */
 export function resetOpportunityUpdateQueuesForTest(): void {
-  updateQueues.clear()
-  if (pendingUpdates > 0 && typeof window !== 'undefined') window.removeEventListener('beforeunload', handleBeforeUnload)
-  pendingUpdates = 0
-}
-
-function enqueueUpdate<T>(id: string, send: () => PromiseLike<T>): Promise<T> {
-  const prev = updateQueues.get(id) ?? Promise.resolve()
-  trackPending(1)
-  // 前の更新が失敗しても、続く更新は送る
-  const run = prev.then(send, send)
-  const tail = run.then(
-    () => trackPending(-1),
-    () => trackPending(-1)
-  )
-  updateQueues.set(id, tail)
-  void tail.then(() => {
-    if (updateQueues.get(id) === tail) updateQueues.delete(id)
-  })
-  return run
+  resetRowUpdateQueuesForTest()
 }
 
 /** 空欄を null にして保存する、任意の文字の項目（商談名 name は別に扱う） */
@@ -186,7 +144,7 @@ export interface UseCrmOpportunitiesResult {
   /** 上限（10,000 件）まで読んで、まだ続きがありうる */
   truncated: boolean
   createOpportunity: (input: CreateOpportunityInput) => Promise<CrmOpportunity>
-  updateOpportunity: (id: string, patch: CrmOpportunityUpdate) => Promise<void>
+  updateOpportunity: (id: string, patch: CrmOpportunityUpdate, options?: CrmUpdateOptions) => Promise<void>
   deleteOpportunity: (id: string) => Promise<void>
 }
 
@@ -326,7 +284,7 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
   )
 
   const updateOpportunity = useCallback(
-    async (id: string, rawPatch: CrmOpportunityUpdate): Promise<void> => {
+    async (id: string, rawPatch: CrmOpportunityUpdate, { requireRow = false, shouldSend }: CrmUpdateOptions = {}): Promise<void> => {
       const patch = normalizeText(rawPatch)
       if (typeof patch.name === 'string') {
         patch.name = patch.name.trim()
@@ -335,39 +293,71 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
       const keys = Object.keys(patch) as Array<keyof CrmOpportunityUpdate>
       const neverLoaded = await cancelInFlightList()
       const current = queryClient.getQueryData<CrmOpportunity[]>(queryKey)?.find((r) => r.id === id)
-      if (!current) return
-      // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）。
-      // フェーズから作り直した完了・受注・確度・予想区分も、一緒に戻す
-      const previous: Partial<CrmOpportunity> = {}
-      for (const key of keys) (previous as Record<string, unknown>)[key] = current[key as keyof CrmOpportunity]
-      if ('stage_name' in patch) {
-        previous.is_closed = current.is_closed
-        previous.is_won = current.is_won
-        previous.probability = current.probability
-        previous.forecast_category = current.forecast_category
+      if (!current) {
+        // まとめて変更からは、一覧に無い行を「変えられた」と数えないよう失敗にする
+        if (requireRow) {
+          void markListStale(neverLoaded)
+          throw new Error(CRM_ROW_MISSING_MESSAGE)
+        }
+        return
       }
-
+      if (shouldSend && !shouldSend()) {
+        void markListStale(neverLoaded)
+        throw new CrmUpdateSkipped()
+      }
       const stages = stagesNow()
-      const now = localTimestamp()
       // 通信の前に手元へ入れた行（返事の取り込みで、通信中に直した値を消さないための比べ元）
       const appliedRef: { row: CrmOpportunity | null } = { row: null }
-      // 直した行は先頭へ（読み込みの並び＝updated_at の新しい順に合わせる）
-      patchList((rows) => {
-        const target = rows.find((r) => r.id === id)
-        if (!target) return rows
-        const next = { ...withDerived(target, patch, stages), updated_at: now }
-        appliedRef.row = next
-        return [next, ...rows.filter((r) => r.id !== id)]
+      let writeToken: number | null = null
+      // 手元へ入れる。失敗したときに戻す直す前の値は、入れる直前の行から取る（この項目だけ戻す。
+      // フェーズから作り直した完了・受注・確度・予想区分も一緒に戻す）。同じ行への保存が重なったときの
+      // 戻す値は送った順で決める（値の見比べでは、同じ値を入れた後の保存を消してしまう）
+      const applyOptimistic = () => {
+        const now = localTimestamp()
+        // 直した行は先頭へ（読み込みの並び＝updated_at の新しい順に合わせる）
+        patchList((rows) => {
+          const target = rows.find((r) => r.id === id)
+          if (!target) return rows
+          const previous: Partial<CrmOpportunity> = {}
+          for (const key of keys) (previous as Record<string, unknown>)[key] = target[key as keyof CrmOpportunity]
+          if ('stage_name' in patch) {
+            previous.is_closed = target.is_closed
+            previous.is_won = target.is_won
+            previous.probability = target.probability
+            previous.forecast_category = target.forecast_category
+          }
+          const next = { ...withDerived(target, patch, stages), updated_at: now }
+          appliedRef.row = next
+          writeToken = claimWrite('crm_opportunities', id, previous)
+          return [next, ...rows.filter((r) => r.id !== id)]
+        })
+      }
+      const revert = () => {
+        if (writeToken === null) return
+        const back = failWrite<CrmOpportunity>('crm_opportunities', id, writeToken)
+        patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...back } : r)))
+      }
+
+      // 同じ商談の前の保存の返事を待ってから送る（並べて送ると、フェーズ変更のトリガーが後から確度を戻すなど
+      // DB で順が入れ替わる）。まとめて変更は送る直前に確かめてから手元へ入れる
+      const { data: updated, error: err } = await sendRowUpdate({
+        key: `crm_opportunities:${id}`,
+        shouldSend,
+        apply: applyOptimistic,
+        revert,
+        send: () => supabase.from('crm_opportunities').update(patch).eq('id', id).select('*').single(),
       })
 
-      const { data: updated, error: err } = await enqueueUpdate(id, () =>
-        supabase.from('crm_opportunities').update(patch).eq('id', id).select('*').single()
-      )
-
       if (err) {
-        patchList((rows) => rows.map((r) => (r.id === id ? ({ ...r, ...previous } as CrmOpportunity) : r)))
+        revert()
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
       }
+      // 成功を入れる前に、通信中の一覧の取得を止める。DB に入る前に始まった読み直しが返事より後に届くと、
+      // 古い値で一覧を戻してしまう（「古い」印は残るので、次に画面へ戻ったときに読み直す）
+      await cancelInFlightList()
+      // この保存で書いた項目は、返ってきた値（DB に入った値）を取り込む。通信中の読み直しで古い値に
+      // 上書きされていても直す（あとの返事待ちの保存が触っている項目は、その楽観更新を残す）
+      const confirmed = writeToken !== null ? pickFields(updated as CrmOpportunity, succeedWrite('crm_opportunities', id, writeToken)) : {}
 
       // 更新時刻などに加え、フェーズから DB が決めた値（確度・予想区分・完了・受注）も取り込む。
       // 確度・予想区分はフェーズを直したときだけ（ほかの更新の返事で、別の更新の確度を戻さない）
@@ -378,7 +368,7 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
       patchList((rows) =>
         rows.map((r) => {
           if (r.id !== id) return r
-          const merged = { ...r, ...serverOwned } as CrmOpportunity
+          const merged = { ...r, ...confirmed, ...serverOwned } as CrmOpportunity
           return applied ? mergeStageDerived(merged, server, applied, derivedOpts) : merged
         })
       )

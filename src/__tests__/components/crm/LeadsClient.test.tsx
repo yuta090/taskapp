@@ -99,6 +99,10 @@ vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({
 }))
 vi.mock('@/lib/hooks/useSpaceMembers', () => ({ useSpaceMembers: (...a: unknown[]) => mockMembers(...a) }))
 vi.mock('@/components/layout/AppShell', () => ({ useInspector: () => ({ setInspector }) }))
+const mockSavedViews = vi.hoisted(() => ({ views: [] as unknown[] }))
+vi.mock('@/lib/hooks/useCrmSavedViews', () => ({
+  useCrmSavedViews: () => ({ views: mockSavedViews.views, createView: vi.fn(), updateViewFilters: vi.fn(), deleteView: vi.fn() }),
+}))
 vi.mock('next/navigation', () => ({ useSearchParams: () => searchParamsRef.current }))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 // jsdom には高さが無く、仮想化すると 1 行も描かれない。ここでは全行を描く
@@ -233,6 +237,8 @@ const rowIds = (all: CrmLead[]) => all.filter((l) => screen.queryByTestId(`crm-l
 
 beforeEach(() => {
   vi.clearAllMocks()
+  // 並べ方はブラウザの URL を正本に読むので、前のテストで書いた ?sort= を消す
+  window.history.replaceState(null, '', '/')
   searchCalls.length = 0
   searchState.data = undefined
   searchState.hasMore = false
@@ -290,6 +296,19 @@ describe('LeadsClient — 一覧', () => {
     expect(rowIds(OPEN)).toEqual(['l1', 'l2', 'l3'])
   })
 
+  it('状況の絞り込みも見方に入る（選ぶとその見方の名前がボタンに出る・当てると戻る）', () => {
+    mockSavedViews.views = [{ id: 'v1', name: '未対応だけ', sobject: 'Lead', filters: { status: 'new' } }]
+    setup()
+    expect(screen.queryByRole('button', { name: /未対応だけ/ })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '未対応' }))
+    expect(screen.getByRole('button', { name: /未対応だけ（見方）/ })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'すべて' }))
+    fireEvent.click(screen.getByRole('button', { name: /見方/ }))
+    fireEvent.click(screen.getByRole('button', { name: '未対応だけ' }))
+    expect(screen.getByRole('button', { name: '未対応' })).toHaveAttribute('aria-pressed', 'true')
+    mockSavedViews.views = []
+  })
+
   it('担当の絞り込み: 自分・全員・担当者', () => {
     setup()
     fireEvent.click(screen.getByRole('button', { name: '自分' }))
@@ -316,6 +335,62 @@ describe('LeadsClient — 一覧', () => {
     fireEvent.click(screen.getByRole('button', { name: '自分' }))
     fireEvent.click(screen.getByRole('button', { name: '未対応' }))
     expect(screen.getByText('条件に合うリードはありません')).toBeInTheDocument()
+  })
+})
+
+// 画面に出ている行の並び（DOM の順）
+const domRowIds = () =>
+  screen.queryAllByTestId(/^crm-lead-row-/).map((el) => (el.getAttribute('data-testid') ?? '').replace('crm-lead-row-', ''))
+
+describe('LeadsClient — 見出しで並べ替え', () => {
+  it('並べ替えなしのときは、読み込んだ順のまま', () => {
+    setup()
+    expect(domRowIds()).toEqual(['l1', 'l2', 'l3'])
+  })
+
+  it('状況の見出しを押すと選択肢の並び順（未対応 → 対応中）で並び、もう一度押すと逆になる。URL にも残る', () => {
+    setup({ leads: [L2, L1, L3] })
+    fireEvent.click(screen.getByTestId('crm-sort-status'))
+    expect(domRowIds()).toEqual(['l1', 'l3', 'l2'])
+    expect(window.location.search).toContain('sort=status')
+    fireEvent.click(screen.getByTestId('crm-sort-status'))
+    expect(domRowIds()).toEqual(['l2', 'l1', 'l3'])
+    expect(window.location.search).toContain('sort=-status')
+  })
+
+  it('作成日の見出しは新しい順が先（既定は降順）。もう一度押すと古い順', () => {
+    setup()
+    fireEvent.click(screen.getByTestId('crm-sort-created'))
+    expect(domRowIds()).toEqual(['l3', 'l1', 'l2'])
+    fireEvent.click(screen.getByTestId('crm-sort-created'))
+    expect(domRowIds()).toEqual(['l2', 'l1', 'l3'])
+  })
+
+  it('担当は担当者名で並べ、担当なしは末尾', () => {
+    // 山田(l1)・田中(l2)・なし(l3)。漢字の並びは照合順に任せ、向きを逆にしても「なし」が末尾のままなことを確かめる
+    setup({ leads: [L3, L2, L1] })
+    fireEvent.click(screen.getByTestId('crm-sort-owner'))
+    const asc = domRowIds()
+    expect(asc[2]).toBe('l3')
+    fireEvent.click(screen.getByTestId('crm-sort-owner'))
+    const desc = domRowIds()
+    expect(desc[2]).toBe('l3')
+    expect(desc.slice(0, 2)).toEqual([...asc.slice(0, 2)].reverse())
+  })
+
+  it('?sort= の URL から開くと、その順で出る', () => {
+    window.history.replaceState(null, '', '/?sort=-created')
+    setup()
+    expect(domRowIds()).toEqual(['l3', 'l1', 'l2'])
+    expect(screen.getByTestId('crm-sort-created').getAttribute('aria-label')).toContain('降順で並べています')
+    // 表の親が無い role="row" は読み上げを誤らせるので付けない
+    expect(document.querySelector('[role="row"], [role="columnheader"]')).toBeNull()
+  })
+
+  it('知らない列名の ?sort= は無視して、読み込んだ順', () => {
+    window.history.replaceState(null, '', '/?sort=bogus')
+    setup()
+    expect(domRowIds()).toEqual(['l1', 'l2', 'l3'])
   })
 })
 
@@ -638,5 +713,82 @@ describe('LeadsClient — CSV で書き出す', () => {
   it('見るだけの人でも押せる', () => {
     setup({ canWrite: false })
     expect(screen.getByRole('button', { name: 'CSV で書き出す' })).toBeEnabled()
+  })
+})
+
+describe('LeadsClient — まとめて変更（選択モード）', () => {
+  it('サーバー検索で見つけた行（手元の一覧に無い行）は選べない。手元にある行は選べる', () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      searchState.data = [lead({ id: 'old1', name: '鈴木 旧', company: '古い会社' }), L1]
+      setup({ truncated: true })
+      fireEvent.change(screen.getByRole('searchbox', { name: 'リードを絞り込む' }), { target: { value: '鈴木' } })
+      act(() => {
+        vi.advanceTimersByTime(600)
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+      fireEvent.click(screen.getByTestId('crm-lead-row-old1'))
+      fireEvent.click(screen.getByTestId('crm-lead-row-l1'))
+      const foundRow = screen.getByRole('checkbox', { name: '鈴木 旧' })
+      expect(foundRow).toHaveAttribute('aria-checked', 'false')
+      expect(foundRow).toHaveAttribute('aria-disabled', 'true')
+      expect(foundRow).toHaveAttribute('title', '検索で見つけた行はまとめて変えられません')
+      expect(screen.getByRole('checkbox', { name: '鈴木 一郎' })).toHaveAttribute('aria-checked', 'true')
+      expect(screen.getByText('1 件選択')).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('編集できない人には「まとめて変更」ボタンが出ない', () => {
+    setup({ canWrite: false })
+    expect(screen.queryByRole('button', { name: 'まとめて変更' })).toBeNull()
+  })
+
+  it('ボタンを押して行を押すと、行が選ばれた状態になる。Inspector は開かない', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    fireEvent.click(screen.getByTestId('crm-lead-row-l1'))
+    expect(screen.getByRole('checkbox', { name: '鈴木 一郎' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('checkbox', { name: '佐藤 花子' })).toHaveAttribute('aria-checked', 'false')
+    expect(lastInspector()).toBeNull()
+    // もう一度押すと外れる
+    fireEvent.click(screen.getByTestId('crm-lead-row-l1'))
+    expect(screen.getByRole('checkbox', { name: '鈴木 一郎' })).toHaveAttribute('aria-checked', 'false')
+  })
+
+  it('2 行選んで担当をまとめて変えると、updateLead を 2 行それぞれに呼ぶ', async () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    fireEvent.click(screen.getByTestId('crm-lead-row-l1'))
+    fireEvent.click(screen.getByTestId('crm-lead-row-l2'))
+    expect(screen.getByText('2 件選択')).toBeInTheDocument()
+    fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: ME } })
+    await waitFor(() => expect(updateLead).toHaveBeenCalledTimes(2))
+    expect(updateLead).toHaveBeenCalledWith('l1', { owner_id: ME }, expect.objectContaining({ requireRow: true }))
+    expect(updateLead).toHaveBeenCalledWith('l2', { owner_id: ME }, expect.objectContaining({ requireRow: true }))
+  })
+
+  it('「選択をやめる」でバーが消え、行は元の押すと Inspector が開く形に戻る', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    expect(screen.getByRole('region', { name: 'まとめて変更' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '選択をやめる' }))
+    expect(screen.queryByRole('region', { name: 'まとめて変更' })).toBeNull()
+    expect(screen.queryByRole('checkbox', { name: '鈴木 一郎' })).toBeNull()
+    fireEvent.click(screen.getByTestId('crm-lead-row-l1'))
+    expect(lastInspector()).not.toBeNull()
+  })
+
+  it('「取引開始済みも」を付けた見方では「選択」を出さず、付けたら選択を終える', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    fireEvent.click(screen.getByTestId('crm-lead-row-l1'))
+    fireEvent.click(screen.getByRole('checkbox', { name: '取引開始済みも' }))
+    expect(screen.queryByRole('region', { name: 'まとめて変更' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'まとめて変更' })).toBeNull()
+    expect(screen.queryByRole('checkbox', { name: '鈴木 一郎' })).toBeNull()
+    fireEvent.click(screen.getByRole('checkbox', { name: '取引開始済みも' }))
+    expect(screen.getByRole('button', { name: 'まとめて変更' })).toBeInTheDocument()
   })
 })

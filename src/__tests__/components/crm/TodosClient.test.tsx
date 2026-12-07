@@ -98,6 +98,10 @@ vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({
 }))
 vi.mock('@/lib/hooks/useSpaceMembers', () => ({ useSpaceMembers: (...a: unknown[]) => mockMembers(...a) }))
 vi.mock('@/components/layout/AppShell', () => ({ useInspector: () => ({ setInspector }) }))
+const mockSavedViews = vi.hoisted(() => ({ views: [] as unknown[] }))
+vi.mock('@/lib/hooks/useCrmSavedViews', () => ({
+  useCrmSavedViews: () => ({ views: mockSavedViews.views, createView: vi.fn(), updateViewFilters: vi.fn(), deleteView: vi.fn() }),
+}))
 vi.mock('next/navigation', () => ({ useSearchParams: () => searchParamsRef.current }))
 vi.mock('sonner', () => ({ toast: Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn() }) }))
 // jsdom には高さが無く、仮想化すると 1 行も描かれない。ここでは全行を描く
@@ -556,5 +560,61 @@ describe('TodosClient — CSV で書き出す', () => {
   it('見るだけの人でも押せる', () => {
     setup({ canWrite: false })
     expect(screen.getByRole('button', { name: 'CSV で書き出す' })).toBeEnabled()
+  })
+})
+
+function lastInspector(): React.ReactNode {
+  const calls = setInspector.mock.calls
+  return calls[calls.length - 1]?.[0] ?? null
+}
+
+describe('TodosClient — まとめて変更（選択モード）', () => {
+  it('編集できない人には「まとめて変更」ボタンが出ない', () => {
+    setup({ canWrite: false })
+    expect(screen.queryByRole('button', { name: 'まとめて変更' })).toBeNull()
+  })
+
+  it('ボタンを押して行を押すと、行が選ばれた状態になる。Inspector は開かない', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    fireEvent.click(screen.getByTestId('crm-todo-row-over'))
+    expect(screen.getByRole('checkbox', { name: '期限切れの件' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('checkbox', { name: '今日の件' })).toHaveAttribute('aria-checked', 'false')
+    expect(lastInspector()).toBeNull()
+    // もう一度押すと外れる
+    fireEvent.click(screen.getByTestId('crm-todo-row-over'))
+    expect(screen.getByRole('checkbox', { name: '期限切れの件' })).toHaveAttribute('aria-checked', 'false')
+  })
+
+  it('2 行選んで担当をまとめて変えると、updateActivity を 2 行それぞれに呼ぶ', async () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    fireEvent.click(screen.getByTestId('crm-todo-row-over'))
+    fireEvent.click(screen.getByTestId('crm-todo-row-today'))
+    expect(screen.getByText('2 件選択')).toBeInTheDocument()
+    fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: ME } })
+    await waitFor(() => expect(updateActivity).toHaveBeenCalledTimes(2))
+    expect(updateActivity).toHaveBeenCalledWith('over', { owner_id: ME }, expect.objectContaining({ requireRow: true }))
+    expect(updateActivity).toHaveBeenCalledWith('today', { owner_id: ME }, expect.objectContaining({ requireRow: true }))
+  })
+
+  it('「選択をやめる」でバーが消え、行は元の押すと Inspector が開く形に戻る', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    expect(screen.getByRole('region', { name: 'まとめて変更' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '選択をやめる' }))
+    expect(screen.queryByRole('region', { name: 'まとめて変更' })).toBeNull()
+    expect(screen.queryByRole('checkbox', { name: '期限切れの件' })).toBeNull()
+    fireEvent.click(screen.getByTestId('crm-todo-row-over'))
+    expect(lastInspector()).not.toBeNull()
+  })
+
+  it('選択モード中は、行の完了の四角を隠す（四角は 1 つだけ）', () => {
+    setup()
+    expect(screen.getByRole('button', { name: '「今日の件」を完了にする' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    expect(screen.queryByRole('button', { name: '「今日の件」を完了にする' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '選択をやめる' }))
+    expect(screen.getByRole('button', { name: '「今日の件」を完了にする' })).toBeInTheDocument()
   })
 })

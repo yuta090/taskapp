@@ -3,10 +3,14 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { CircleDashed, MagnifyingGlass } from '@phosphor-icons/react'
+import { Check, CircleDashed, MagnifyingGlass } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useCrmInspector } from '@/components/crm/useCrmInspector'
 import { replaceQuery } from '@/components/crm/replaceQuery'
+import { SortHeaderCell } from '@/components/crm/SortHeaderCell'
+import { useCrmListSort } from '@/components/crm/useCrmListSort'
+import { CrmSavedViewsMenu } from '@/components/crm/CrmSavedViewsMenu'
+import { pickViewFilters } from '@/lib/crm/savedViews'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmLeads, CRM_LEADS_MAX_ROWS } from '@/lib/hooks/useCrmLeads'
@@ -16,11 +20,14 @@ import { useCrmServerSearch } from '@/lib/hooks/useCrmServerSearch'
 import { useDebouncedValue } from '@/lib/hooks/useDebouncedValue'
 import { ServerSearchStatus } from '@/components/crm/ServerSearchStatus'
 import { CsvExportButton } from '@/components/crm/CsvExportButton'
+import { CrmBulkBar, CrmSelectModeButton } from '@/components/crm/CrmBulkBar'
+import { useCrmSelection } from '@/components/crm/useCrmSelection'
 import { CRM_SEARCH_DEBOUNCE_MS, isServerSearchQuery, overlayLocalRows } from '@/lib/crm/serverSearch'
 import type { OwnerFilter } from '@/lib/crm/accountSearch'
 import { isLeadUntouched, LEAD_UNTOUCHED_LABEL } from '@/lib/crm/followUp'
 import { filterLeads, filterLeadsByQuery, LEAD_STATUS_VIEWS, type LeadStatusView } from '@/lib/crm/leadSearch'
 import { formatMonthDayJst } from '@/lib/crm/time'
+import { formatSort, sortRows, timeSortKey } from '@/lib/crm/listSort'
 import type { CrmLead } from '@/types/database'
 
 interface LeadsClientProps {
@@ -30,11 +37,14 @@ interface LeadsClientProps {
 
 const ROW_HEIGHT = 44
 const SKELETON_ROWS = 8
+const NOT_SELECTABLE_TITLE = '検索で見つけた行はまとめて変えられません'
 // 列の幅（ヘッダーと行で同じにする）。列は 氏名 → 会社名 → 電話 → 状況 → 担当 → 作成日 → 注意。
 // 右に Inspector（400px）が開くと本体が狭くなるので、広い画面（2xl）だけ全列を出し、
 // md〜は 氏名・会社名・状況・注意、スマホは 氏名・状況 に絞る
 const GRID =
   'grid grid-cols-[minmax(0,1fr)_88px] md:grid-cols-[minmax(0,1.2fr)_minmax(0,1.2fr)_88px_104px] 2xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1.2fr)_120px_88px_72px_56px_104px] items-center gap-3 px-4'
+// 見出しを押して並べられる列（URL の ?sort=name / ?sort=-created）
+const SORT_KEYS = ['name', 'company', 'phone', 'status', 'owner', 'created'] as const
 const MD_ONLY = 'hidden md:block 2xl:block'
 const WIDE_ONLY = 'hidden 2xl:block'
 
@@ -48,7 +58,11 @@ function LeadRowView({
   ownerName,
   untouched,
   selected,
+  selectMode,
+  checked,
+  selectable,
   onSelect,
+  onToggle,
   top,
 }: {
   lead: CrmLead
@@ -56,28 +70,49 @@ function LeadRowView({
   ownerName: string
   untouched: boolean
   selected: boolean
+  selectMode: boolean
+  checked: boolean
+  selectable: boolean
   onSelect: (id: string) => void
+  onToggle: (id: string) => void
   top: number
 }) {
+  const activate = () => (selectMode ? (selectable ? onToggle(lead.id) : undefined) : onSelect(lead.id))
   return (
     <div
-      role="button"
+      {...(selectMode
+        ? {
+            role: 'checkbox',
+            'aria-checked': checked,
+            'aria-label': lead.name,
+            ...(selectable ? {} : { 'aria-disabled': true, title: NOT_SELECTABLE_TITLE }),
+          }
+        : { role: 'button', 'aria-pressed': selected })}
       tabIndex={0}
-      aria-pressed={selected}
       data-testid={`crm-lead-row-${lead.id}`}
-      onClick={() => onSelect(lead.id)}
+      onClick={activate}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault()
-          onSelect(lead.id)
+          activate()
         }
       }}
       style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: ROW_HEIGHT, transform: `translateY(${top}px)` }}
       className={`${GRID} border-b border-gray-100 cursor-pointer text-sm text-gray-900 transition-colors ${
-        selected ? 'bg-gray-100' : 'hover:bg-gray-50'
+        selectMode && checked ? 'bg-indigo-50' : selected && !selectMode ? 'bg-gray-100' : 'hover:bg-gray-50'
       }`}
     >
-      <span className="truncate font-medium">{lead.name}</span>
+      <span className="flex min-w-0 items-center gap-2 font-medium">
+        {selectMode && (
+          <span
+            aria-hidden
+            className={`flex h-4 w-4 flex-shrink-0 items-center justify-center rounded border ${selectable ? '' : 'opacity-40'} ${checked ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-gray-300 bg-surface'}`}
+          >
+            {checked && <Check weight="bold" className="text-2xs" />}
+          </span>
+        )}
+        <span className="truncate">{lead.name}</span>
+      </span>
       <span className={`text-gray-500 truncate ${MD_ONLY}`}>{lead.company}</span>
       <span className={`text-gray-500 truncate ${WIDE_ONLY}`}>{lead.phone ?? lead.mobile_phone ?? ''}</span>
       <span className="text-gray-500 truncate">{statusLabel}</span>
@@ -110,18 +145,19 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
   // 検索欄は、読み込みの上限を超えた space にだけ出す（上限内は今までどおり、検索欄なし）
   const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState<string | null>(searchParams.get('lead'))
+  const { sort, onSort } = useCrmListSort(SORT_KEYS)
 
   // リードの読み込みは自分のチェックの確認を待たない（権限が無ければ RLS が 0 件を返す）。同じ階層で並べて始める
   const { meId } = useCrmPermissions(orgId, spaceId)
   const { rows: mineRows } = useCrmAccessMine(orgId)
   const { canWrite } = selectMyAccess(mineRows, spaceId)
-  const { leads, convertedLeads, isPending, isLoadingError, truncated, createLead } = useCrmLeads({
+  const { leads, convertedLeads, isPending, isLoadingError, truncated, createLead, updateLead } = useCrmLeads({
     spaceId,
     orgId,
     meId,
     includeConverted,
   })
-  const { defaultStatus, statusLabels } = useCrmLeadStatuses({ spaceId })
+  const { statuses, defaultStatus, statusLabels } = useCrmLeadStatuses({ spaceId })
   const { ownerNameById, owners } = useCrmOwners({ spaceId, orgId, meId })
   const defaultStatusName = defaultStatus?.api_name ?? null
 
@@ -139,6 +175,19 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
     setIncludeConverted(next)
     replaceQuery('converted', next ? '1' : null)
   }, [])
+
+  // 一覧が今表示に使っている条件（見方の保存・今の見方の判定に使う）
+  const viewFilters = useMemo(() => pickViewFilters('Lead', { owner: ownerFilter, status: statusView, converted: includeConverted ? '1' : null, sort: formatSort(sort) }), [ownerFilter, statusView, includeConverted, sort])
+
+  // 保存した見方を当てる（並べ方は CrmSavedViewsMenu が URL に書く）
+  const applyView = useCallback(
+    (patch: Record<string, string | null>) => {
+      changeOwnerFilter(patch.owner ?? 'all')
+      setStatusView(LEAD_STATUS_VIEWS.find((v) => v.id === patch.status)?.id ?? 'all')
+      changeIncludeConverted(patch.converted === '1')
+    },
+    [changeOwnerFilter, changeIncludeConverted]
+  )
 
   const select = useCallback((id: string | null) => {
     setSelectedId(id)
@@ -174,7 +223,7 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
   const searching = useServerSearch && (!searchSettled || !searchRows || search.isFetching)
 
   // サーバーの結果にも、担当・状況などの絞り込みを手元で同じようにかける
-  const visible = useMemo(
+  const filtered = useMemo(
     () =>
       filterLeads(activeQuery === '' ? sourceRows : filterLeadsByQuery(sourceRows, activeQuery), {
         ownerFilter,
@@ -185,6 +234,33 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
       }),
     [sourceRows, activeQuery, ownerFilter, meId, statusView, includeConverted, defaultStatusName]
   )
+  // 見出しで選んだ列で並べる（状況は選択肢の並び順。ラベルの五十音ではない）
+  const visible = useMemo(() => {
+    const statusOrder = new Map(statuses.map((s, i) => [s.api_name, i]))
+    return sortRows(filtered, sort, (l) => {
+      switch (sort?.key) {
+        case 'name':
+          return l.name
+        case 'company':
+          return l.company
+        case 'phone':
+          return l.phone ?? l.mobile_phone
+        case 'status':
+          return statusOrder.get(l.status)
+        case 'owner':
+          return l.owner_id ? ownerNameById.get(l.owner_id) : null
+        case 'created':
+          return timeSortKey(l.created_at)
+        default:
+          return null
+      }
+    })
+  }, [filtered, sort, statuses, ownerNameById])
+  // まとめて変えられるのは、手元の一覧にある行だけ（サーバー検索で見つけた行は更新関数が書けない）
+  const localIds = useMemo(() => new Set(leads.map((r) => r.id)), [leads])
+  const selectableIds = useMemo(() => visible.filter((r) => localIds.has(r.id)).map((r) => r.id), [visible, localIds])
+  const selection = useCrmSelection(selectableIds, { enabled: canWrite && !includeConverted })
+
   // 書き出すのは未変換のリードだけ（取引開始済みは取り込むと、ふつうのリードに戻ってしまうため）
   const exportRows = useMemo(() => visible.filter((l) => !l.is_converted), [visible])
 
@@ -192,7 +268,8 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
   useCrmInspector({
     orgId,
     spaceId,
-    selection: selectedId ? { kind: 'lead', id: selectedId } : null,
+    // 選択モードの間は詳細を閉じる（まとめて変更と詳細での変更が、同じ行で重ならないように）
+    selection: selectedId && !selection.selectMode ? { kind: 'lead', id: selectedId } : null,
     onClose: () => select(null),
     includeConvertedLeads: includeConverted,
   })
@@ -246,6 +323,7 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
     <div className="flex-1 min-h-0 flex flex-col bg-surface">
       {/* 絞り込み */}
       <div className="flex flex-wrap items-center gap-2 px-4 py-2 border-b border-gray-100">
+        <CrmSavedViewsMenu spaceId={spaceId} orgId={orgId} meId={meId} sobject="Lead" current={viewFilters} onApply={applyView} />
         <span className="text-xs text-gray-500">担当</span>
         <button type="button" aria-pressed={ownerFilter === 'me'} onClick={() => changeOwnerFilter('me')} className={toggleClass(ownerFilter === 'me')}>
           自分
@@ -303,6 +381,9 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
       <div className="flex items-center gap-4 px-4 py-1.5 border-b border-gray-100 text-xs text-gray-500">
         <span className="tabular-nums">{visible.length} 件</span>
         <div className="ml-auto flex items-center gap-2">
+          {canWrite && !includeConverted && (
+            <CrmSelectModeButton active={selection.selectMode} onClick={selection.toggleMode} />
+          )}
           {includeConverted && <span className="text-[11px] text-gray-400">取引開始済みのリードは書き出しません</span>}
           <CsvExportButton spaceId={spaceId} sobject="Lead" rows={exportRows} />
         </div>
@@ -350,12 +431,12 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
         data-testid="crm-leads-header"
         className={`${GRID} h-8 border-b border-gray-200 bg-gray-50 text-2xs font-medium text-gray-500`}
       >
-        <span>氏名</span>
-        <span className={MD_ONLY}>会社名</span>
-        <span className={WIDE_ONLY}>電話</span>
-        <span>状況</span>
-        <span className={WIDE_ONLY}>担当</span>
-        <span className={WIDE_ONLY}>作成日</span>
+        <SortHeaderCell label="氏名" sortKey="name" defaultDir="asc" sort={sort} onSort={onSort} />
+        <SortHeaderCell label="会社名" sortKey="company" defaultDir="asc" sort={sort} onSort={onSort} className={MD_ONLY} />
+        <SortHeaderCell label="電話" sortKey="phone" defaultDir="asc" sort={sort} onSort={onSort} className={WIDE_ONLY} />
+        <SortHeaderCell label="状況" sortKey="status" defaultDir="asc" sort={sort} onSort={onSort} />
+        <SortHeaderCell label="担当" sortKey="owner" defaultDir="asc" sort={sort} onSort={onSort} className={WIDE_ONLY} />
+        <SortHeaderCell label="作成日" sortKey="created" defaultDir="desc" sort={sort} onSort={onSort} className={WIDE_ONLY} />
         <span className={MD_ONLY}>注意</span>
       </div>
 
@@ -390,7 +471,11 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
                   ownerName={lead.owner_id ? (ownerNameById.get(lead.owner_id) ?? '') : ''}
                   untouched={isLeadUntouched(lead, defaultStatusName, now)}
                   selected={lead.id === selectedId}
+                  selectMode={selection.selectMode}
+                  checked={selection.isChecked(lead.id)}
+                  selectable={localIds.has(lead.id)}
                   onSelect={select}
+                  onToggle={selection.toggle}
                   top={vItem.start}
                 />
               )
@@ -403,6 +488,19 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
           </p>
         )}
       </div>
+      {selection.selectMode && (
+        <CrmBulkBar
+          selectedIds={selection.selectedIds}
+          visibleCount={selectableIds.length}
+          allChecked={selection.allChecked}
+          onToggleAll={selection.toggleAll}
+          onExit={selection.exit}
+          onDeselect={selection.deselect}
+          onBusyChange={selection.setLocked}
+          owners={owners}
+          updateOwner={(id, ownerId, options) => updateLead(id, { owner_id: ownerId }, options)}
+        />
+      )}
     </div>
   )
 }

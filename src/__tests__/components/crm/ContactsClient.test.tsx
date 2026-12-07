@@ -147,6 +147,10 @@ vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({
 }))
 vi.mock('@/lib/hooks/useSpaceMembers', () => ({ useSpaceMembers: (...a: unknown[]) => mockMembers(...a) }))
 vi.mock('@/components/layout/AppShell', () => ({ useInspector: () => ({ setInspector }) }))
+const mockSavedViews = vi.hoisted(() => ({ views: [] as unknown[] }))
+vi.mock('@/lib/hooks/useCrmSavedViews', () => ({
+  useCrmSavedViews: () => ({ views: mockSavedViews.views, createView: vi.fn(), updateViewFilters: vi.fn(), deleteView: vi.fn() }),
+}))
 vi.mock('next/navigation', () => ({ useSearchParams: () => searchParamsRef.current }))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 // jsdom には高さが無く、仮想化すると 1 行も描かれない。ここでは全行を描く
@@ -668,5 +672,70 @@ describe('ContactsClient — CSV で書き出す', () => {
   it('見るだけの人でも押せる', () => {
     setup({ canWrite: false })
     expect(screen.getByRole('button', { name: 'CSV で書き出す' })).toBeEnabled()
+  })
+})
+
+describe('ContactsClient — まとめて変更（選択モード）', () => {
+  it('サーバー検索で見つけた行（手元の一覧に無い行）は選べない。手元にある行は選べる', () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      searchState.data = [con({ id: 'old1', name: '田中 旧', last_name: '田中', first_name: '旧', owner_id: ME }), CONTACTS[0]]
+      setup({ truncated: true })
+      fireEvent.change(screen.getByRole('searchbox', { name: '責任者を絞り込む' }), { target: { value: '田中' } })
+      act(() => {
+        vi.advanceTimersByTime(600)
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+      fireEvent.click(screen.getByTestId('crm-contact-row-old1'))
+      fireEvent.click(screen.getByTestId('crm-contact-row-c1'))
+      const foundRow = screen.getByRole('checkbox', { name: '田中 旧' })
+      expect(foundRow).toHaveAttribute('aria-checked', 'false')
+      expect(foundRow).toHaveAttribute('aria-disabled', 'true')
+      expect(foundRow).toHaveAttribute('title', '検索で見つけた行はまとめて変えられません')
+      expect(screen.getByRole('checkbox', { name: '田中 太郎' })).toHaveAttribute('aria-checked', 'true')
+      expect(screen.getByText('1 件選択')).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('編集できない人には「まとめて変更」ボタンが出ない', () => {
+    setup({ canWrite: false })
+    expect(screen.queryByRole('button', { name: 'まとめて変更' })).toBeNull()
+  })
+
+  it('ボタンを押して行を押すと、行が選ばれた状態になる。Inspector は開かない', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    fireEvent.click(screen.getByTestId('crm-contact-row-c1'))
+    expect(screen.getByRole('checkbox', { name: '田中 太郎' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('checkbox', { name: '佐藤 花子' })).toHaveAttribute('aria-checked', 'false')
+    expect(lastInspector()).toBeNull()
+    // もう一度押すと外れる
+    fireEvent.click(screen.getByTestId('crm-contact-row-c1'))
+    expect(screen.getByRole('checkbox', { name: '田中 太郎' })).toHaveAttribute('aria-checked', 'false')
+  })
+
+  it('2 行選んで担当をまとめて変えると、updateContact を 2 行それぞれに呼ぶ', async () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    fireEvent.click(screen.getByTestId('crm-contact-row-c1'))
+    fireEvent.click(screen.getByTestId('crm-contact-row-c2'))
+    expect(screen.getByText('2 件選択')).toBeInTheDocument()
+    fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: ME } })
+    await waitFor(() => expect(updateContact).toHaveBeenCalledTimes(2))
+    expect(updateContact).toHaveBeenCalledWith('c1', { owner_id: ME }, expect.objectContaining({ requireRow: true }))
+    expect(updateContact).toHaveBeenCalledWith('c2', { owner_id: ME }, expect.objectContaining({ requireRow: true }))
+  })
+
+  it('「選択をやめる」でバーが消え、行は元の押すと Inspector が開く形に戻る', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    expect(screen.getByRole('region', { name: 'まとめて変更' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '選択をやめる' }))
+    expect(screen.queryByRole('region', { name: 'まとめて変更' })).toBeNull()
+    expect(screen.queryByRole('checkbox', { name: '田中 太郎' })).toBeNull()
+    fireEvent.click(screen.getByTestId('crm-contact-row-c1'))
+    expect(lastInspector()).not.toBeNull()
   })
 })

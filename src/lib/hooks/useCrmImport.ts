@@ -4,7 +4,7 @@ import { useCallback, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
-import { crmImportInvalidateKeys } from '@/lib/crm/queryKeys'
+import { crmImportInvalidateKeys, crmQueryKeys } from '@/lib/crm/queryKeys'
 import { describeImportFailure, parseImportResult, type ImportResult } from '@/lib/crm/sf/importResult'
 import type { ImportMatch, SfObjectName } from '@/lib/crm/sf/schema'
 
@@ -34,7 +34,13 @@ export function useCrmImport(spaceId: string) {
     async ({ sobject, rows, match, commit }: RunImportInput): Promise<ImportResult> => {
       const invalidateList = () => {
         for (const queryKey of crmImportInvalidateKeys(spaceId, sobject)) {
-          void queryClient.invalidateQueries({ queryKey })
+          // マイタスクの欄は、通信中の取得を止めてから古くする（確定の前に始まった取得が遅れて届くと「古い」印が消えるため。
+          // 一覧の画面は取り込みの画面とは別なので、ここで止めても困らない）
+          if (queryKey === crmQueryKeys.myOpenTodosAll) {
+            void queryClient.cancelQueries({ queryKey }).then(() => queryClient.invalidateQueries({ queryKey }))
+          } else {
+            void queryClient.invalidateQueries({ queryKey })
+          }
         }
       }
       let response

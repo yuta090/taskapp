@@ -114,6 +114,10 @@ vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({
 }))
 vi.mock('@/lib/hooks/useSpaceMembers', () => ({ useSpaceMembers: (...a: unknown[]) => mockMembers(...a) }))
 vi.mock('@/components/layout/AppShell', () => ({ useInspector: () => ({ setInspector }) }))
+const mockSavedViews = vi.hoisted(() => ({ views: [] as unknown[] }))
+vi.mock('@/lib/hooks/useCrmSavedViews', () => ({
+  useCrmSavedViews: () => ({ views: mockSavedViews.views, createView: vi.fn(), updateViewFilters: vi.fn(), deleteView: vi.fn() }),
+}))
 vi.mock('next/navigation', () => ({ useSearchParams: () => searchParamsRef.current }))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 // jsdom には高さが無く、仮想化すると 1 行も描かれない。ここでは全行を描く
@@ -229,6 +233,7 @@ function setup(
     canWrite?: boolean
     canManage?: boolean
     opps?: CrmOpportunity[]
+    stages?: CrmOpportunityStage[]
     accounts?: CrmAccount[]
     pending?: boolean
     truncated?: boolean
@@ -313,7 +318,8 @@ function setup(
     isLoadingError: false,
     error: null,
   })
-  mockStages.mockReturnValue({ stages: STAGES, activeStages: STAGES, isPending: false, isLoadingError: false, error: null })
+  const stagesList = opts.stages ?? STAGES
+  mockStages.mockReturnValue({ stages: stagesList, activeStages: stagesList, isPending: false, isLoadingError: false, error: null })
   mockSpaceAccess.mockReturnValue({
     rows: [
       { space_id: 's1', org_id: 'o1', user_id: ME, can_write: true },
@@ -340,6 +346,8 @@ const idsShown = () => OPPS.filter((o) => screen.queryByTestId(`crm-opportunity-
 
 beforeEach(() => {
   vi.clearAllMocks()
+  // 並べ方はブラウザの URL を正本に読むので、前のテストで書いた ?sort= を消す
+  window.history.replaceState(null, '', '/')
   searchCalls.length = 0
   searchState.data = undefined
   searchState.hasMore = false
@@ -455,6 +463,83 @@ describe('OpportunitiesClient — 一覧', () => {
   it('上限で打ち切ったときは、そう伝える', () => {
     setup({ truncated: true })
     expect(screen.getByText(/10,000 件までを表示しています/)).toBeInTheDocument()
+  })
+})
+
+// 画面に出ている行の並び（DOM の順）
+const domRowIds = () =>
+  screen.queryAllByTestId(/^crm-opportunity-row-/).map((el) => (el.getAttribute('data-testid') ?? '').replace('crm-opportunity-row-', ''))
+
+describe('OpportunitiesClient — 見出しで並べ替え', () => {
+  it('並べ替えなしのときは、読み込んだ順のまま', () => {
+    setup()
+    expect(domRowIds()).toEqual(['p1', 'p2'])
+  })
+
+  it('金額の見出しを押すと大きい順（既定は降順）で並び、もう一度押すと小さい順。金額なしは末尾。URL にも残る', () => {
+    setup({
+      opps: [
+        opp({ id: 'n', name: '金額なし', amount: null }),
+        opp({ id: 's', name: '小', amount: 500000 }),
+        opp({ id: 'b', name: '大', amount: 3000000 }),
+      ],
+    })
+    fireEvent.click(screen.getByTestId('crm-sort-amount'))
+    expect(domRowIds()).toEqual(['b', 's', 'n'])
+    expect(window.location.search).toContain('sort=-amount')
+    fireEvent.click(screen.getByTestId('crm-sort-amount'))
+    expect(domRowIds()).toEqual(['s', 'b', 'n'])
+    expect(window.location.search).toContain('sort=amount')
+  })
+
+  it('並び順（sort_order）が同じフェーズどうしも、設定画面と同じ順（取得した並び）で分かれる', () => {
+    // 設定画面は sort_order, api_name の順。procedure < quote なので、同じ 10 なら 契約手続き → 見積提出
+    const tied = [
+      { ...STAGES[1], sort_order: 10 },
+      { ...STAGES[0], sort_order: 10 },
+    ]
+    setup({ opps: [OPPS[0], OPPS[1]], stages: tied })
+    fireEvent.click(screen.getByTestId('crm-sort-stage'))
+    expect(domRowIds()).toEqual(['p2', 'p1'])
+  })
+
+  it('フェーズの見出しは選択肢の並び順（見積提出 → 契約手続き）で並び、もう一度押すと逆になる', () => {
+    setup({ opps: [OPPS[1], OPPS[0]] })
+    fireEvent.click(screen.getByTestId('crm-sort-stage'))
+    expect(domRowIds()).toEqual(['p1', 'p2'])
+    fireEvent.click(screen.getByTestId('crm-sort-stage'))
+    expect(domRowIds()).toEqual(['p2', 'p1'])
+  })
+
+  it('見出しのボタンに、並べている向きを伝える aria-label が付く', () => {
+    setup()
+    expect(screen.getByRole('button', { name: '金額で並べ替え' })).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('crm-sort-amount'))
+    expect(screen.getByRole('button', { name: '金額（降順で並べています）' })).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('crm-sort-amount'))
+    expect(screen.getByRole('button', { name: '金額（昇順で並べています）' })).toBeInTheDocument()
+    expect(screen.getByTestId('crm-opportunities-header')).not.toHaveAttribute('role')
+  })
+
+  it('並べ替えても件数と合計は変わらない', () => {
+    setup()
+    fireEvent.click(screen.getByTestId('crm-sort-amount'))
+    expect(screen.getByText('2 件 / 合計 ¥3,500,000')).toBeInTheDocument()
+  })
+
+  it('?sort= の URL から開くと、その順で出る', () => {
+    window.history.replaceState(null, '', '/?sort=amount')
+    setup()
+    expect(domRowIds()).toEqual(['p2', 'p1'])
+    expect(screen.getByTestId('crm-sort-amount').getAttribute('aria-label')).toContain('昇順で並べています')
+    // 表の親が無い role="row" は読み上げを誤らせるので付けない
+    expect(document.querySelector('[role="row"], [role="columnheader"]')).toBeNull()
+  })
+
+  it('知らない列名の ?sort= は無視して、読み込んだ順', () => {
+    window.history.replaceState(null, '', '/?sort=bogus')
+    setup()
+    expect(domRowIds()).toEqual(['p1', 'p2'])
   })
 })
 
@@ -670,6 +755,28 @@ describe('OpportunitiesClient — 抜け漏れ（要対応）', () => {
     setupFollowUp()
     fireEvent.click(screen.getByRole('button', { name: '要対応のみ' }))
     expect(tile('期限切れの ToDo あり')).toHaveTextContent('1件')
+  })
+
+  it('保存した見方を選ぶと、状況・要対応・並べ方を当て、見方に無い担当は既定（全員）に戻す', () => {
+    mockSavedViews.views = [
+      { id: 'v1', name: '要対応の受注', sobject: 'Opportunity', filters: { view: 'won', attention: 'only', sort: '-amount' } },
+    ]
+    searchParamsRef.current = new URLSearchParams('owner=me')
+    window.history.replaceState(null, '', '/?owner=me')
+    setupFollowUp()
+    fireEvent.click(screen.getByRole('button', { name: /見方/ }))
+    fireEvent.click(screen.getByRole('button', { name: '要対応の受注' }))
+    expect(screen.getByRole('button', { name: /^受注 \d/ })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: '要対応のみ' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: '全員' })).toHaveAttribute('aria-pressed', 'true')
+    const q = new URLSearchParams(window.location.search)
+    expect(q.get('view')).toBe('won')
+    expect(q.get('attention')).toBe('only')
+    expect(q.get('sort')).toBe('-amount')
+    expect(q.get('owner')).toBeNull()
+    // 当てたあとは、一覧の条件と同じ見方としてボタンに名前が出る
+    expect(screen.getByRole('button', { name: /要対応の受注（見方）/ })).toBeTruthy()
+    mockSavedViews.views = []
   })
 
   it('URL の ?attention=only で開いた絞り込みから始める', () => {
@@ -967,5 +1074,86 @@ describe('OpportunitiesClient — CSV で書き出す', () => {
   it('見るだけの人でも押せる', () => {
     setup({ canWrite: false })
     expect(screen.getByRole('button', { name: 'CSV で書き出す' })).toBeEnabled()
+  })
+})
+
+describe('OpportunitiesClient — まとめて変更（選択モード）', () => {
+  it('サーバー検索で見つけた行（手元の一覧に無い行）は選べない。手元にある行は選べる', () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      searchState.data = [opp({ id: 'old1', name: '古い基幹の案件', stage_name: 'quote' }), OPPS[0]]
+      setup({ truncated: true })
+      fireEvent.change(screen.getByRole('searchbox', { name: '商談を絞り込む' }), { target: { value: '基幹' } })
+      act(() => {
+        vi.advanceTimersByTime(600)
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+      fireEvent.click(screen.getByTestId('crm-opportunity-row-old1'))
+      fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+      const foundRow = screen.getByRole('checkbox', { name: '古い基幹の案件' })
+      expect(foundRow).toHaveAttribute('aria-checked', 'false')
+      expect(foundRow).toHaveAttribute('aria-disabled', 'true')
+      expect(foundRow).toHaveAttribute('title', '検索で見つけた行はまとめて変えられません')
+      expect(screen.getByRole('checkbox', { name: '基幹刷新' })).toHaveAttribute('aria-checked', 'true')
+      expect(screen.getByText('1 件選択')).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('編集できない人には「まとめて変更」ボタンが出ない', () => {
+    setup({ canWrite: false })
+    expect(screen.queryByRole('button', { name: 'まとめて変更' })).toBeNull()
+  })
+
+  it('ボタンを押して行を押すと、行が選ばれた状態になる。Inspector は開かない', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+    expect(screen.getByRole('checkbox', { name: '基幹刷新' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('checkbox', { name: '保守契約' })).toHaveAttribute('aria-checked', 'false')
+    expect(lastInspector()).toBeNull()
+    // もう一度押すと外れる
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+    expect(screen.getByRole('checkbox', { name: '基幹刷新' })).toHaveAttribute('aria-checked', 'false')
+  })
+
+  it('2 行選んで担当をまとめて変えると、updateOpportunity を 2 行それぞれに呼ぶ', async () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p2'))
+    expect(screen.getByText('2 件選択')).toBeInTheDocument()
+    fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: ME } })
+    await waitFor(() => expect(updateOpportunity).toHaveBeenCalledTimes(2))
+    expect(updateOpportunity).toHaveBeenCalledWith('p1', { owner_id: ME }, expect.objectContaining({ requireRow: true }))
+    expect(updateOpportunity).toHaveBeenCalledWith('p2', { owner_id: ME }, expect.objectContaining({ requireRow: true }))
+  })
+
+  it('「選択をやめる」でバーが消え、行は元の押すと Inspector が開く形に戻る', () => {
+    setup()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    expect(screen.getByRole('region', { name: 'まとめて変更' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '選択をやめる' }))
+    expect(screen.queryByRole('region', { name: 'まとめて変更' })).toBeNull()
+    expect(screen.queryByRole('checkbox', { name: '基幹刷新' })).toBeNull()
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+    expect(lastInspector()).not.toBeNull()
+  })
+
+  it('フェーズをまとめて変えると、updateOpportunity を { stage_name } で 2 行に呼ぶ。無効なフェーズは候補に出ない', async () => {
+    setup({
+      stages: [...STAGES, stage({ api_name: 'old', label: '昔のフェーズ', sort_order: 5, is_active: false })],
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p1'))
+    fireEvent.click(screen.getByTestId('crm-opportunity-row-p2'))
+    const select = screen.getByRole('combobox', { name: 'フェーズをまとめて変える' })
+    const labels = within(select).getAllByRole('option').map((o) => o.textContent)
+    expect(labels).toEqual(['フェーズを変える', '見積提出', '契約手続き', '受注', '失注'])
+    fireEvent.change(select, { target: { value: 'procedure' } })
+    await waitFor(() => expect(updateOpportunity).toHaveBeenCalledTimes(2))
+    expect(updateOpportunity).toHaveBeenCalledWith('p1', { stage_name: 'procedure' }, expect.objectContaining({ requireRow: true }))
+    expect(updateOpportunity).toHaveBeenCalledWith('p2', { stage_name: 'procedure' }, expect.objectContaining({ requireRow: true }))
   })
 })

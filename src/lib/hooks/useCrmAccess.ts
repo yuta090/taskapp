@@ -44,6 +44,11 @@ export function selectMyAccess(
 interface MineOptions {
   /** 許可リストに入っていない組織では取りに行かない */
   enabled?: boolean
+  /**
+   * 開いたとき・タブに戻ったときに必ず取り直す（マイタスクの「営業の ToDo」の欄。チェックを付けてもらった space の分を
+   * すぐ出すため）。営業の画面・LeftNav は既定の取り直し方のまま
+   */
+  refreshOnOpen?: boolean
 }
 
 /**
@@ -51,12 +56,12 @@ interface MineOptions {
  * LeftNav の「営業」の入口と、営業の画面の「権限がありません」の出し分けに使う。
  * 取引先の読み込みはこれを待たない（権限が無ければ RLS が 0 件を返す）。
  */
-export function useCrmAccessMine(orgId: string | null, { enabled = true }: MineOptions = {}) {
+export function useCrmAccessMine(orgId: string | null, { enabled = true, refreshOnOpen = false }: MineOptions = {}) {
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null)
   if (supabaseRef.current == null) supabaseRef.current = createClient()
   const supabase = supabaseRef.current as unknown as SupabaseClient
 
-  const { data, isPending, isLoadingError } = useQuery<CrmMyAccessRow[]>({
+  const { data, isPending, isLoadingError, fetchStatus } = useQuery<CrmMyAccessRow[]>({
     queryKey: crmQueryKeys.accessMine(orgId ?? ''),
     queryFn: async () => {
       const { user } = await getCachedUser(supabase)
@@ -70,12 +75,15 @@ export function useCrmAccessMine(orgId: string | null, { enabled = true }: MineO
       return (rows ?? []) as CrmMyAccessRow[]
     },
     enabled: !!orgId && enabled,
+    ...(refreshOnOpen ? { refetchOnMount: 'always' as const, refetchOnWindowFocus: 'always' as const } : {}),
   })
 
   return {
     rows: data ?? EMPTY_MINE,
     /** 一度も取れていない間だけ true（キャッシュがあれば false） */
     isPending: !!orgId && enabled && isPending && !data,
+    /** オフラインなどで取得が止まっている（再開を待っている）間だけ true */
+    isPaused: fetchStatus === 'paused',
     isLoadingError,
   }
 }

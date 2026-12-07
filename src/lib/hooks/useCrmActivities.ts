@@ -18,6 +18,9 @@ import type {
   CrmOpportunity,
   CrmTaskStatus,
 } from '@/types/database'
+import { CRM_ROW_MISSING_MESSAGE, CrmUpdateSkipped, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
+import { claimWrite, failWrite, pickFields, succeedWrite } from '@/lib/crm/pendingWrites'
+import { sendRowUpdate } from '@/lib/crm/rowUpdateQueue'
 
 /**
  * 活動を読む上限。10,000 件までを手元に持ち、見方・絞り込みは手元の全件に対して行う。
@@ -175,7 +178,7 @@ export interface UseCrmActivitiesResult {
   openTruncated: boolean
   createTodo: (input: CreateTodoInput) => Promise<CrmActivity>
   createEvent: (input: CreateEventInput) => Promise<CrmActivity>
-  updateActivity: (id: string, patch: CrmActivityUpdate) => Promise<void>
+  updateActivity: (id: string, patch: CrmActivityUpdate, options?: CrmUpdateOptions) => Promise<void>
   deleteActivity: (id: string) => Promise<void>
 }
 
@@ -277,8 +280,10 @@ export function useCrmActivities({
     (id: string, mapper: (r: CrmActivity) => CrmActivity): CrmActivity | undefined => {
       const base = findRow(id)
       if (!base) return undefined
+      // mapper は 1 回だけ呼ぶ（呼んだ側は mapper の中で保存を登録するので、2 回呼ぶと 1 回の保存を二重に覚える）。
+      // base は全件の一覧の行そのもの（全件に無いときは未完了の一覧の行で、全件の map は何も替えない）
       const next = mapper(base)
-      queryClient.setQueryData<CrmActivity[]>(queryKey, (old) => (old ? old.map((r) => (r.id === id ? mapper(r) : r)) : old))
+      queryClient.setQueryData<CrmActivity[]>(queryKey, (old) => (old ? old.map((r) => (r.id === id ? next : r)) : old))
       patchOpen(id, next)
       return next
     },
@@ -306,6 +311,11 @@ export function useCrmActivities({
       Promise.all([
         queryClient.invalidateQueries({ queryKey, refetchType: neverLoaded.all ? 'active' : 'none' }),
         queryClient.invalidateQueries({ queryKey: openKey, refetchType: neverLoaded.open ? 'active' : 'none' }),
+        // マイタスクの「営業の ToDo」の欄（組織・本人ごとのキー）。自分の担当・未完了だけなので軽い。
+        // 先に通信中の取得を止める（書く前に始まった取得が遅れて届くと、「古い」印が消えて古い行が残るため）
+        queryClient
+          .cancelQueries({ queryKey: crmQueryKeys.myOpenTodosAll })
+          .then(() => queryClient.invalidateQueries({ queryKey: crmQueryKeys.myOpenTodosAll })),
       ]),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [queryClient, spaceId]
@@ -410,7 +420,7 @@ export function useCrmActivities({
   const createEvent = useCallback((input: CreateEventInput) => createActivity('Event', input), [createActivity])
 
   const updateActivity = useCallback(
-    async (id: string, rawPatch: CrmActivityUpdate): Promise<void> => {
+    async (id: string, rawPatch: CrmActivityUpdate, { requireRow = false, shouldSend }: CrmUpdateOptions = {}): Promise<void> => {
       const patch = normalizeText(rawPatch)
       if (typeof patch.subject === 'string') {
         patch.subject = patch.subject.trim()
@@ -419,45 +429,80 @@ export function useCrmActivities({
       const keys = Object.keys(patch) as Array<keyof CrmActivityUpdate>
       const neverLoaded = await cancelInFlightList()
       const current = findRow(id)
-      if (!current) return
+      if (!current) {
+        // まとめて変更からは、一覧に無い行を「変えられた」と数えないよう失敗にする
+        if (requireRow) {
+          void markListStale(neverLoaded)
+          throw new Error(CRM_ROW_MISSING_MESSAGE)
+        }
+        return
+      }
+      if (shouldSend && !shouldSend()) {
+        void markListStale(neverLoaded)
+        throw new CrmUpdateSkipped()
+      }
       // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）。
       // 状況から作り直した完了・完了した時刻と、関連先から作り直した取引先も、一緒に戻す
-      const previous: Partial<CrmActivity> = {}
-      for (const key of keys) (previous as Record<string, unknown>)[key] = current[key as keyof CrmActivity]
-      if ('status' in patch) {
-        previous.is_closed = current.is_closed
-        previous.completed_at = current.completed_at
-      }
       const relationChanged = RELATION_KEYS.some((k) => k in patch)
-      if (relationChanged) previous.account_id = current.account_id
+      const previousOf = (base: CrmActivity) => {
+        const previous: Partial<CrmActivity> = {}
+        for (const key of keys) (previous as Record<string, unknown>)[key] = base[key as keyof CrmActivity]
+        if ('status' in patch) {
+          previous.is_closed = base.is_closed
+          previous.completed_at = base.completed_at
+        }
+        if (relationChanged) previous.account_id = base.account_id
+        return previous
+      }
 
       const statuses = statusesNow()
       const now = localTimestamp()
       // 並び（作った新しい順）は変えない。直した行をその場で差し替える（未完了の一覧は、完了にすると外れ、戻すと入る）
-      replaceRow(id, (r) => {
-        const next = withDerivedActivity(r, patch, statuses, now)
-        if (relationChanged) {
-          const account = accountOf(next)
-          // 責任者を外しただけで他に関連先が無いときは、いまの取引先を残す（DB と同じ）
-          next.account_id = account ?? (r.who_contact_id && !next.who_contact_id && !next.what_account_id && !next.what_opportunity_id ? r.account_id : null)
-        }
-        return { ...next, updated_at: now }
-      })
-
-      const { data: updated, error: err } = await supabase
-        .from('crm_activities')
-        .update(patch)
-        .eq('id', id)
-        .select('*')
-        .single()
-
-      if (err) {
-        replaceRow(id, (r) => ({ ...r, ...previous }) as CrmActivity)
-        throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
+      // 手元へ入れた行（入れられたときだけ、失敗で戻す値を覚える）
+      const appliedRef: { row: CrmActivity | null } = { row: null }
+      let writeToken: number | null = null
+      const applyOptimistic = () => {
+        replaceRow(id, (r) => {
+          const next = withDerivedActivity(r, patch, statuses, now)
+          if (relationChanged) {
+            const account = accountOf(next)
+            // 責任者を外しただけで他に関連先が無いときは、いまの取引先を残す（DB と同じ）
+            next.account_id = account ?? (r.who_contact_id && !next.who_contact_id && !next.what_account_id && !next.what_opportunity_id ? r.account_id : null)
+          }
+          const row = { ...next, updated_at: now }
+          appliedRef.row = row
+          writeToken = claimWrite('crm_activities', id, previousOf(r))
+          return row
+        })
+      }
+      const revert = () => {
+        if (writeToken === null) return
+        const back = failWrite<CrmActivity>('crm_activities', id, writeToken)
+        replaceRow(id, (r) => ({ ...r, ...back }))
       }
 
+      // 同じ行の前の保存の返事を待ってから送る。まとめて変更は送る直前に確かめてから手元へ入れる
+      const { data: updated, error: err } = await sendRowUpdate({
+        key: `crm_activities:${id}`,
+        shouldSend,
+        apply: applyOptimistic,
+        revert,
+        send: () => supabase.from('crm_activities').update(patch).eq('id', id).select('*').single(),
+      })
+
+      if (err) {
+        revert()
+        throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
+      }
+      // 成功を入れる前に、通信中の一覧の取得を止める。DB に入る前に始まった読み直しが返事より後に届くと、
+      // 古い値で一覧を戻してしまう（「古い」印は残るので、次に画面へ戻ったときに読み直す）
+      await cancelInFlightList()
+      // この保存で書いた項目は、返ってきた値（DB に入った値）を取り込む。通信中の読み直しで古い値に
+      // 上書きされていても直す（あとの返事待ちの保存が触っている項目は、その楽観更新を残す）
+      const confirmed = writeToken !== null ? pickFields(updated as CrmActivity, succeedWrite('crm_activities', id, writeToken)) : {}
+
       const serverOwned = pickServerOwned(updated as CrmActivity)
-      replaceRow(id, (r) => ({ ...r, ...serverOwned }))
+      replaceRow(id, (r) => ({ ...r, ...confirmed, ...serverOwned }))
       void markListStale(neverLoaded)
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps

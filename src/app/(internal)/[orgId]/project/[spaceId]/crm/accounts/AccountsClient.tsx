@@ -3,10 +3,14 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { MagnifyingGlass } from '@phosphor-icons/react'
+import { Check, MagnifyingGlass } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useCrmInspector } from '@/components/crm/useCrmInspector'
 import { replaceQuery } from '@/components/crm/replaceQuery'
+import { SortHeaderCell } from '@/components/crm/SortHeaderCell'
+import { useCrmListSort } from '@/components/crm/useCrmListSort'
+import { CrmSavedViewsMenu } from '@/components/crm/CrmSavedViewsMenu'
+import { pickViewFilters } from '@/lib/crm/savedViews'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccounts, CRM_ACCOUNTS_MAX_ROWS } from '@/lib/hooks/useCrmAccounts'
@@ -15,9 +19,12 @@ import { useCrmServerSearch } from '@/lib/hooks/useCrmServerSearch'
 import { useDebouncedValue } from '@/lib/hooks/useDebouncedValue'
 import { ServerSearchStatus } from '@/components/crm/ServerSearchStatus'
 import { CsvExportButton } from '@/components/crm/CsvExportButton'
+import { CrmBulkBar, CrmSelectModeButton } from '@/components/crm/CrmBulkBar'
+import { useCrmSelection } from '@/components/crm/useCrmSelection'
 import { CRM_SEARCH_DEBOUNCE_MS, isServerSearchQuery, overlayLocalRows } from '@/lib/crm/serverSearch'
 import { filterAccounts, findSimilarAccounts, type OwnerFilter } from '@/lib/crm/accountSearch'
 import { formatMonthDayJst } from '@/lib/crm/time'
+import { formatSort, sortRows, timeSortKey } from '@/lib/crm/listSort'
 import type { CrmAccount } from '@/types/database'
 
 interface AccountsClientProps {
@@ -27,6 +34,9 @@ interface AccountsClientProps {
 
 const ROW_HEIGHT = 44
 const SKELETON_ROWS = 8
+const NOT_SELECTABLE_TITLE = '検索で見つけた行はまとめて変えられません'
+// 見出しを押して並べられる列（URL の ?sort=name / ?sort=-updated）
+const SORT_KEYS = ['name', 'number', 'phone', 'owner', 'updated'] as const
 // 列の幅（ヘッダーと行で同じにする）。モバイルでは番号・電話・更新を隠す
 const GRID = 'grid grid-cols-[minmax(0,1fr)_72px] md:grid-cols-[minmax(0,1fr)_72px_132px_96px_56px] items-center gap-3 px-4'
 
@@ -38,36 +48,61 @@ function AccountRowView({
   account,
   ownerName,
   selected,
+  selectMode,
+  checked,
+  selectable,
   onSelect,
+  onToggle,
   top,
 }: {
   account: CrmAccount
   ownerName: string
   selected: boolean
+  selectMode: boolean
+  checked: boolean
+  selectable: boolean
   onSelect: (id: string) => void
+  onToggle: (id: string) => void
   top: number
 }) {
+  const activate = () => (selectMode ? (selectable ? onToggle(account.id) : undefined) : onSelect(account.id))
   return (
     <div
-      role="button"
+      {...(selectMode
+        ? {
+            role: 'checkbox',
+            'aria-checked': checked,
+            'aria-label': account.name,
+            ...(selectable ? {} : { 'aria-disabled': true, title: NOT_SELECTABLE_TITLE }),
+          }
+        : { role: 'button', 'aria-pressed': selected })}
       tabIndex={0}
-      aria-pressed={selected}
       data-testid={`crm-account-row-${account.id}`}
-      onClick={() => onSelect(account.id)}
+      onClick={activate}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault()
-          onSelect(account.id)
+          activate()
         }
       }}
       style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: ROW_HEIGHT, transform: `translateY(${top}px)` }}
       className={`${GRID} border-b border-gray-100 cursor-pointer text-sm transition-colors ${
-        selected ? 'bg-gray-100' : 'hover:bg-gray-50'
+        selectMode && checked ? 'bg-indigo-50' : selected && !selectMode ? 'bg-gray-100' : 'hover:bg-gray-50'
       } ${account.archived_at ? 'text-gray-400' : 'text-gray-900'}`}
     >
-      <span className="truncate font-medium">
-        {account.name}
-        {account.archived_at && <span className="ml-2 text-[11px] font-normal text-gray-400">アーカイブ済み</span>}
+      <span className="flex min-w-0 items-center gap-2 font-medium">
+        {selectMode && (
+          <span
+            aria-hidden
+            className={`flex h-4 w-4 flex-shrink-0 items-center justify-center rounded border ${selectable ? '' : 'opacity-40'} ${checked ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-gray-300 bg-surface'}`}
+          >
+            {checked && <Check weight="bold" className="text-2xs" />}
+          </span>
+        )}
+        <span className="truncate">
+          {account.name}
+          {account.archived_at && <span className="ml-2 text-[11px] font-normal text-gray-400">アーカイブ済み</span>}
+        </span>
       </span>
       <span className="text-gray-500 truncate hidden md:block">{account.account_number ?? ''}</span>
       <span className="text-gray-500 truncate hidden md:block">{account.phone ?? ''}</span>
@@ -84,7 +119,7 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
   const { meId } = useCrmPermissions(orgId, spaceId)
   const { rows: mineRows } = useCrmAccessMine(orgId)
   const { canWrite } = selectMyAccess(mineRows, spaceId)
-  const { accounts, isPending, isLoadingError, truncated, createAccount } = useCrmAccounts({ spaceId, orgId, meId })
+  const { accounts, isPending, isLoadingError, truncated, createAccount, updateAccount } = useCrmAccounts({ spaceId, orgId, meId })
   // 担当にできる人 = 営業のチェックがある人（名前は space のメンバー一覧から）
   const { owners, ownerNameById } = useCrmOwners({ spaceId, orgId, meId })
 
@@ -94,6 +129,7 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
   const [query, setQuery] = useState('')
   const [showArchived, setShowArchived] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(searchParams.get('account'))
+  const { sort, onSort } = useCrmListSort(SORT_KEYS)
 
   const [draftName, setDraftName] = useState('')
 
@@ -101,6 +137,18 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
     setOwnerFilter(next)
     replaceQuery('owner', next === 'all' ? null : next)
   }, [])
+
+  // 一覧が今表示に使っている条件（見方の保存・今の見方の判定に使う）
+  const viewFilters = useMemo(() => pickViewFilters('Account', { owner: ownerFilter, archived: showArchived ? '1' : null, sort: formatSort(sort) }), [ownerFilter, showArchived, sort])
+
+  // 保存した見方を当てる（並べ方は CrmSavedViewsMenu が URL に書く）
+  const applyView = useCallback(
+    (patch: Record<string, string | null>) => {
+      changeOwnerFilter(patch.owner ?? 'all')
+      setShowArchived(patch.archived === '1')
+    },
+    [changeOwnerFilter]
+  )
 
   const select = useCallback((id: string | null) => {
     setSelectedId(id)
@@ -121,10 +169,36 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
   const searching = useServerSearch && (!searchSettled || !searchRows || search.isFetching)
 
   // サーバーの結果にも、担当などの絞り込みを手元で同じようにかける
-  const visible = useMemo(
+  const filtered = useMemo(
     () => filterAccounts(sourceRows, { ownerFilter, meId, query, showArchived }),
     [sourceRows, ownerFilter, meId, query, showArchived]
   )
+  // 見出しで選んだ列で並べる
+  const visible = useMemo(
+    () =>
+      sortRows(filtered, sort, (a) => {
+        switch (sort?.key) {
+          case 'name':
+            return a.name
+          case 'number':
+            return a.account_number
+          case 'phone':
+            return a.phone
+          case 'owner':
+            return a.owner_id ? ownerNameById.get(a.owner_id) : null
+          case 'updated':
+            return timeSortKey(a.updated_at)
+          default:
+            return null
+        }
+      }),
+    [filtered, sort, ownerNameById]
+  )
+
+  // まとめて変えられるのは、手元の一覧にある行だけ（サーバー検索で見つけた行は更新関数が書けない）
+  const localIds = useMemo(() => new Set(accounts.map((a) => a.id)), [accounts])
+  const selectableIds = useMemo(() => visible.filter((r) => localIds.has(r.id)).map((r) => r.id), [visible, localIds])
+  const selection = useCrmSelection(selectableIds, { enabled: canWrite })
 
   const similar = useMemo(
     () => (draftName.trim() === '' ? [] : findSimilarAccounts(accounts, { name: draftName })),
@@ -135,7 +209,8 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
   useCrmInspector({
     orgId,
     spaceId,
-    selection: selectedId ? { kind: 'account', id: selectedId } : null,
+    // 選択モードの間は詳細を閉じる（まとめて変更と詳細での変更が、同じ行で重ならないように）
+    selection: selectedId && !selection.selectMode ? { kind: 'account', id: selectedId } : null,
     onClose: () => select(null),
   })
 
@@ -173,6 +248,7 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
     <div className="flex-1 min-h-0 flex flex-col bg-surface">
       {/* 絞り込み */}
       <div className="flex flex-wrap items-center gap-2 px-4 py-2 border-b border-gray-100">
+        <CrmSavedViewsMenu spaceId={spaceId} orgId={orgId} meId={meId} sobject="Account" current={viewFilters} onApply={applyView} />
         <span className="text-xs text-gray-500">担当</span>
         <button type="button" aria-pressed={ownerFilter === 'me'} onClick={() => changeOwnerFilter('me')} className={toggleClass(ownerFilter === 'me')}>
           自分
@@ -209,6 +285,7 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
       <div className="flex items-center gap-4 px-4 py-1.5 border-b border-gray-100 text-xs text-gray-500">
         <span className="tabular-nums">{visible.length} 件</span>
         <div className="ml-auto flex items-center gap-4">
+          {canWrite && <CrmSelectModeButton active={selection.selectMode} onClick={selection.toggleMode} />}
           <CsvExportButton
             spaceId={spaceId}
             sobject="Account"
@@ -274,11 +351,11 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
 
       {/* 一覧のヘッダー */}
       <div className={`${GRID} h-8 border-b border-gray-200 bg-gray-50 text-[11px] font-medium text-gray-500`}>
-        <span>取引先名</span>
-        <span className="hidden md:block">番号</span>
-        <span className="hidden md:block">電話</span>
-        <span>担当</span>
-        <span className="hidden md:block">更新</span>
+        <SortHeaderCell label="取引先名" sortKey="name" defaultDir="asc" sort={sort} onSort={onSort} />
+        <SortHeaderCell label="番号" sortKey="number" defaultDir="asc" sort={sort} onSort={onSort} className="hidden md:block" />
+        <SortHeaderCell label="電話" sortKey="phone" defaultDir="asc" sort={sort} onSort={onSort} className="hidden md:block" />
+        <SortHeaderCell label="担当" sortKey="owner" defaultDir="asc" sort={sort} onSort={onSort} />
+        <SortHeaderCell label="更新" sortKey="updated" defaultDir="desc" sort={sort} onSort={onSort} className="hidden md:block" />
       </div>
 
       {/* 一覧（仮想化。5,000 件でも描くのは見える分だけ） */}
@@ -310,7 +387,11 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
                   account={account}
                   ownerName={account.owner_id ? (ownerNameById.get(account.owner_id) ?? '') : ''}
                   selected={account.id === selectedId}
+                  selectMode={selection.selectMode}
+                  checked={selection.isChecked(account.id)}
+                  selectable={localIds.has(account.id)}
                   onSelect={select}
+                  onToggle={selection.toggle}
                   top={vItem.start}
                 />
               )
@@ -323,6 +404,20 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
           </p>
         )}
       </div>
+
+      {selection.selectMode && (
+        <CrmBulkBar
+          selectedIds={selection.selectedIds}
+          visibleCount={selectableIds.length}
+          allChecked={selection.allChecked}
+          onToggleAll={selection.toggleAll}
+          onExit={selection.exit}
+          onDeselect={selection.deselect}
+          onBusyChange={selection.setLocked}
+          owners={owners}
+          updateOwner={(id, ownerId, options) => updateAccount(id, { owner_id: ownerId }, options)}
+        />
+      )}
     </div>
   )
 }

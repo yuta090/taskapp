@@ -3,11 +3,17 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { Circle, CheckCircle } from '@phosphor-icons/react'
+import { Check, Circle, CheckCircle } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useCrmInspector } from '@/components/crm/useCrmInspector'
 import { CsvExportButton } from '@/components/crm/CsvExportButton'
+import { CrmBulkBar, CrmSelectModeButton } from '@/components/crm/CrmBulkBar'
+import { useCrmSelection } from '@/components/crm/useCrmSelection'
 import { replaceQuery } from '@/components/crm/replaceQuery'
+import { SortHeaderCell } from '@/components/crm/SortHeaderCell'
+import { useCrmListSort } from '@/components/crm/useCrmListSort'
+import { CrmSavedViewsMenu } from '@/components/crm/CrmSavedViewsMenu'
+import { pickViewFilters } from '@/lib/crm/savedViews'
 import { offerNextTodo } from '@/components/crm/offerNextTodo'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
@@ -22,6 +28,7 @@ import type { OwnerFilter } from '@/lib/crm/accountSearch'
 import { TODO_GROUPS, formatDueMonthDay, groupTodosByDue } from '@/lib/crm/activityFields'
 import { todayJstYmd } from '@/lib/crm/followUp'
 import { NEXT_TODO_SUBJECT } from '@/lib/crm/nextTodo'
+import { formatSort, sortRows } from '@/lib/crm/listSort'
 import type { CrmActivity } from '@/types/database'
 
 interface TodosClientProps {
@@ -39,6 +46,8 @@ const DAY_MS = 24 * 60 * 60 * 1000
 // 右に Inspector（400px）が開くと本体が狭くなるので、広い画面（2xl）だけ全列、md〜は 件名・期日・状況・担当、スマホは 件名・期日
 const GRID =
   'grid grid-cols-[minmax(0,1fr)_56px] md:grid-cols-[minmax(0,1fr)_56px_80px_72px] 2xl:grid-cols-[minmax(0,1.4fr)_56px_80px_minmax(0,1fr)_minmax(0,0.8fr)_72px] items-center gap-3 pr-4'
+// 見出しを押して並べられる列（URL の ?sort=due / ?sort=-subject）。並べ替えは期日などのグループの中で効く
+const SORT_KEYS = ['subject', 'due', 'status', 'related', 'who', 'owner'] as const
 const MD_ONLY = 'hidden md:block'
 const WIDE_ONLY = 'hidden 2xl:block'
 const CHECK_COL = 'w-12 flex-shrink-0 flex items-center justify-center'
@@ -67,8 +76,11 @@ function TodoLine({
   overdue,
   selected,
   canWrite,
+  selectMode,
+  checked,
   onSelect,
   onToggle,
+  onToggleChecked,
   top,
 }: {
   activity: CrmActivity
@@ -79,38 +91,57 @@ function TodoLine({
   overdue: boolean
   selected: boolean
   canWrite: boolean
+  selectMode: boolean
+  checked: boolean
   onSelect: (id: string) => void
   onToggle: (activity: CrmActivity) => void
+  onToggleChecked: (id: string) => void
   top: number
 }) {
   const done = activity.is_closed
+  const activate = () => (selectMode ? onToggleChecked(activity.id) : onSelect(activity.id))
   return (
     <div
       style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: ROW_HEIGHT, transform: `translateY(${top}px)` }}
-      className={`flex items-center border-b border-gray-100 transition-colors ${selected ? 'bg-gray-100' : 'hover:bg-gray-50'}`}
+      className={`flex items-center border-b border-gray-100 transition-colors ${
+        selectMode && checked ? 'bg-indigo-50' : selected && !selectMode ? 'bg-gray-100' : 'hover:bg-gray-50'
+      }`}
     >
-      {/* 左の四角: その場で完了（完了の一覧では未完了に戻す）。行の選択とは別 */}
-      <div className={CHECK_COL}>
-        <button
-          type="button"
-          disabled={!canWrite}
-          aria-label={done ? `「${activity.subject}」を未完了に戻す` : `「${activity.subject}」を完了にする`}
-          onClick={() => onToggle(activity)}
-          className="p-1 rounded-full text-gray-400 hover:text-indigo-ink disabled:opacity-40 disabled:hover:text-gray-400 transition-colors"
-        >
-          {done ? <CheckCircle weight="fill" className="text-lg text-green-600" /> : <Circle className="text-lg" />}
-        </button>
-      </div>
+      {/* 左の四角: その場で完了（完了の一覧では未完了に戻す）。行の選択とは別。
+          選択モード中は完了の四角を隠し、選ぶ四角だけにする（行の四角は 1 つだけ） */}
+      {selectMode ? (
+        <div className={CHECK_COL} onClick={() => onToggleChecked(activity.id)}>
+          <span
+            aria-hidden
+            className={`flex h-4 w-4 flex-shrink-0 items-center justify-center rounded border ${checked ? 'border-indigo-600 bg-indigo-600 text-white' : 'border-gray-300 bg-surface'}`}
+          >
+            {checked && <Check weight="bold" className="text-2xs" />}
+          </span>
+        </div>
+      ) : (
+        <div className={CHECK_COL}>
+          <button
+            type="button"
+            disabled={!canWrite}
+            aria-label={done ? `「${activity.subject}」を未完了に戻す` : `「${activity.subject}」を完了にする`}
+            onClick={() => onToggle(activity)}
+            className="p-1 rounded-full text-gray-400 hover:text-indigo-ink disabled:opacity-40 disabled:hover:text-gray-400 transition-colors"
+          >
+            {done ? <CheckCircle weight="fill" className="text-lg text-green-600" /> : <Circle className="text-lg" />}
+          </button>
+        </div>
+      )}
       <div
-        role="button"
+        {...(selectMode
+          ? { role: 'checkbox', 'aria-checked': checked, 'aria-label': activity.subject }
+          : { role: 'button', 'aria-pressed': selected })}
         tabIndex={0}
-        aria-pressed={selected}
         data-testid={`crm-todo-row-${activity.id}`}
-        onClick={() => onSelect(activity.id)}
+        onClick={activate}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault()
-            onSelect(activity.id)
+            activate()
           }
         }}
         className={`${GRID} h-full flex-1 min-w-0 cursor-pointer text-sm text-gray-900`}
@@ -148,7 +179,7 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
     createTodo,
     updateActivity,
   } = useCrmActivities({ spaceId, orgId, meId, withOpen: true })
-  const { statusLabels, defaultStatus, closedStatus } = useCrmTaskStatuses({ spaceId })
+  const { statuses, statusLabels, defaultStatus, closedStatus } = useCrmTaskStatuses({ spaceId })
   // 関連（商談・取引先）と名前（責任者）の表示に使う（キャッシュがあればすぐ出る）
   const { accounts } = useCrmAccounts({ spaceId, orgId, meId })
   const { contacts } = useCrmContacts({ spaceId, orgId, meId })
@@ -167,6 +198,7 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
   const [statusView, setStatusView] = useState<StatusView>(searchParams.get('status') === 'done' ? 'done' : 'open')
   const [selectedId, setSelectedId] = useState<string | null>(searchParams.get('todo'))
   const [draftSubject, setDraftSubject] = useState('')
+  const { sort, onSort } = useCrmListSort(SORT_KEYS)
 
   const changeOwnerFilter = useCallback((next: OwnerFilter) => {
     setOwnerFilter(next)
@@ -176,6 +208,18 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
     setStatusView(next)
     replaceQuery('status', next === 'open' ? null : next)
   }, [])
+  // 一覧が今表示に使っている条件（見方の保存・今の見方の判定に使う）
+  const viewFilters = useMemo(() => pickViewFilters('Task', { owner: ownerFilter, status: statusView, sort: formatSort(sort) }), [ownerFilter, statusView, sort])
+
+  // 保存した見方を当てる（並べ方は CrmSavedViewsMenu が URL に書く）
+  const applyView = useCallback(
+    (patch: Record<string, string | null>) => {
+      changeOwnerFilter(patch.owner ?? 'me')
+      changeStatusView(patch.status === 'done' ? 'done' : 'open')
+    },
+    [changeOwnerFilter, changeStatusView]
+  )
+
   const select = useCallback((id: string | null) => {
     setSelectedId(id)
     replaceQuery('todo', id)
@@ -196,12 +240,50 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
     [source, ownerFilter, meId]
   )
 
+  // 関連（商談があれば商談名、なければ取引先名）
+  const relatedNameOf = useCallback(
+    (a: CrmActivity) =>
+      a.what_opportunity_id
+        ? (opportunityNameById.get(a.what_opportunity_id) ?? '')
+        : a.what_account_id
+          ? (accountNameById.get(a.what_account_id) ?? '')
+          : '',
+    [opportunityNameById, accountNameById]
+  )
+
+  // 見出しで選んだ列で並べる（グループの中で並べる。状況は選択肢の並び順。ラベルの五十音ではない）
+  const sortGroup = useCallback(
+    (rows: CrmActivity[]) => {
+      if (!sort) return rows
+      const statusOrder = new Map(statuses.map((s, i) => [s.api_name, i]))
+      return sortRows(rows, sort, (a) => {
+        switch (sort.key) {
+          case 'subject':
+            return a.subject
+          case 'due':
+            return a.activity_date
+          case 'status':
+            return a.status ? statusOrder.get(a.status) : null
+          case 'related':
+            return relatedNameOf(a)
+          case 'who':
+            return a.who_contact_id ? contactNameById.get(a.who_contact_id) : null
+          case 'owner':
+            return a.owner_id ? ownerNameById.get(a.owner_id) : null
+          default:
+            return null
+        }
+      })
+    },
+    [sort, statuses, relatedNameOf, contactNameById, ownerNameById]
+  )
+
   const items = useMemo<Item[]>(() => {
     const out: Item[] = []
     if (statusView === 'open') {
       const groups = groupTodosByDue(mine, now)
       for (const g of TODO_GROUPS) {
-        const rows = groups[g.id]
+        const rows = sortGroup(groups[g.id])
         out.push({ kind: 'header', id: `h-${g.id}`, label: g.label, count: rows.length })
         if (rows.length === 0) out.push({ kind: 'empty', id: `e-${g.id}` })
         for (const activity of rows) out.push({ kind: 'row', id: activity.id, activity })
@@ -209,23 +291,29 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
       return out
     }
     const since = now.getTime() - DONE_DAYS * DAY_MS
-    const done = mine
-      .filter((a) => a.is_closed && a.completed_at != null && new Date(a.completed_at).getTime() >= since)
-      .sort((a, b) => (a.completed_at! < b.completed_at! ? 1 : a.completed_at! > b.completed_at! ? -1 : 0))
+    const done = sortGroup(
+      mine
+        .filter((a) => a.is_closed && a.completed_at != null && new Date(a.completed_at).getTime() >= since)
+        .sort((a, b) => (a.completed_at! < b.completed_at! ? 1 : a.completed_at! > b.completed_at! ? -1 : 0))
+    )
     out.push({ kind: 'header', id: 'h-done', label: '完了した ToDo', count: done.length })
     if (done.length === 0) out.push({ kind: 'empty', id: 'e-done' })
     for (const activity of done) out.push({ kind: 'row', id: activity.id, activity })
     return out
-  }, [mine, statusView, now])
+  }, [mine, statusView, now, sortGroup])
 
   // 「CSV で書き出す」の対象。いま見ている行の全件（仮想化で画面外の行も含む）
   const exportRows = useMemo(() => items.flatMap((item) => (item.kind === 'row' ? [item.activity] : [])), [items])
+
+  const visibleIds = useMemo(() => exportRows.map((r) => r.id), [exportRows])
+  const selection = useCrmSelection(visibleIds, { enabled: canWrite })
 
   // 右の Inspector（ToDo ⇄ 関連先の行き来もここで持つ）
   useCrmInspector({
     orgId,
     spaceId,
-    selection: selectedId ? { kind: 'activity', id: selectedId } : null,
+    // 選択モードの間は詳細を閉じる（まとめて変更と詳細での変更が、同じ行で重ならないように）
+    selection: selectedId && !selection.selectMode ? { kind: 'activity', id: selectedId } : null,
     onClose: () => select(null),
   })
 
@@ -292,6 +380,7 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
     <div className="flex-1 min-h-0 flex flex-col bg-surface">
       {/* 絞り込み */}
       <div className="flex flex-wrap items-center gap-2 px-4 py-2 border-b border-gray-100">
+        <CrmSavedViewsMenu spaceId={spaceId} orgId={orgId} meId={meId} sobject="Task" current={viewFilters} onApply={applyView} />
         <span className="text-xs text-gray-500">担当</span>
         <button type="button" aria-pressed={ownerFilter === 'me'} onClick={() => changeOwnerFilter('me')} className={toggleClass(ownerFilter === 'me')}>
           自分
@@ -318,7 +407,8 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
             {v.label}
           </button>
         ))}
-        <div className="ml-auto">
+        <div className="ml-auto flex items-center gap-2">
+          {canWrite && <CrmSelectModeButton active={selection.selectMode} onClick={selection.toggleMode} />}
           <CsvExportButton
             spaceId={spaceId}
             sobject="Task"
@@ -359,12 +449,12 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
         data-testid="crm-todos-header"
         className={`${GRID} h-8 pl-12 border-b border-gray-200 bg-gray-50 text-2xs font-medium text-gray-500`}
       >
-        <span>件名</span>
-        <span>期日</span>
-        <span className={MD_ONLY}>状況</span>
-        <span className={WIDE_ONLY}>関連</span>
-        <span className={WIDE_ONLY}>名前</span>
-        <span className={MD_ONLY}>担当</span>
+        <SortHeaderCell label="件名" sortKey="subject" defaultDir="asc" sort={sort} onSort={onSort} />
+        <SortHeaderCell label="期日" sortKey="due" defaultDir="asc" sort={sort} onSort={onSort} />
+        <SortHeaderCell label="状況" sortKey="status" defaultDir="asc" sort={sort} onSort={onSort} className={MD_ONLY} />
+        <SortHeaderCell label="関連" sortKey="related" defaultDir="asc" sort={sort} onSort={onSort} className={WIDE_ONLY} />
+        <SortHeaderCell label="名前" sortKey="who" defaultDir="asc" sort={sort} onSort={onSort} className={WIDE_ONLY} />
+        <SortHeaderCell label="担当" sortKey="owner" defaultDir="asc" sort={sort} onSort={onSort} className={MD_ONLY} />
       </div>
 
       {/* 一覧（仮想化。10,000 件でも描くのは見える分だけ） */}
@@ -411,24 +501,22 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
                 )
               }
               const a = item.activity
-              const relatedName = a.what_opportunity_id
-                ? (opportunityNameById.get(a.what_opportunity_id) ?? '')
-                : a.what_account_id
-                  ? (accountNameById.get(a.what_account_id) ?? '')
-                  : ''
               return (
                 <TodoLine
                   key={item.id}
                   activity={a}
                   statusLabel={a.status ? (statusLabels.get(a.status) ?? a.status) : ''}
-                  relatedName={relatedName}
+                  relatedName={relatedNameOf(a)}
                   whoName={a.who_contact_id ? (contactNameById.get(a.who_contact_id) ?? '') : ''}
                   ownerName={a.owner_id ? (ownerNameById.get(a.owner_id) ?? '') : ''}
                   overdue={!a.is_closed && a.activity_date != null && a.activity_date < today}
                   selected={a.id === selectedId}
                   canWrite={canWrite}
+                  selectMode={selection.selectMode}
+                  checked={selection.isChecked(a.id)}
                   onSelect={select}
                   onToggle={toggleDone}
+                  onToggleChecked={selection.toggle}
                   top={vItem.start}
                 />
               )
@@ -446,6 +534,19 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
           </p>
         )}
       </div>
+      {selection.selectMode && (
+        <CrmBulkBar
+          selectedIds={selection.selectedIds}
+          visibleCount={visibleIds.length}
+          allChecked={selection.allChecked}
+          onToggleAll={selection.toggleAll}
+          onExit={selection.exit}
+          onDeselect={selection.deselect}
+          onBusyChange={selection.setLocked}
+          owners={owners}
+          updateOwner={(id, ownerId, options) => updateActivity(id, { owner_id: ownerId }, options)}
+        />
+      )}
     </div>
   )
 }

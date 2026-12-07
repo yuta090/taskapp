@@ -1,5 +1,5 @@
 import React from 'react'
-import { describe, it, expect, vi } from 'vitest'
+import { beforeEach, describe, it, expect, vi } from 'vitest'
 import { renderHook, waitFor, act } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
@@ -16,6 +16,11 @@ vi.mock('@/lib/supabase/cached-auth', () => ({
 }))
 
 import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
+import { resetRowUpdateQueuesForTest } from '@/lib/crm/rowUpdateQueue'
+
+// 前のテストで返事の来ない保存が、同じ行の待ち列を塞がないよう空にする
+beforeEach(() => resetRowUpdateQueuesForTest())
+import { CrmUpdateSkipped } from '@/lib/crm/bulkUpdate'
 
 const SPACE = 'space-1'
 const ORG = 'org-1'
@@ -256,10 +261,13 @@ describe('useCrmAccounts — 直す・アーカイブ・消す（楽観的）', 
       p1 = result.current.updateAccount('a', { name: '名前を直した' })
       p2 = result.current.updateAccount('a', { phone: '03-1111-2222' })
     })
-    await waitFor(() => expect(resolvers).toHaveLength(2))
-    // 1 つ目の通信が先に返る。返ってきた行は「名前だけ直した」時点の古い電話を持っている
+    // 同じ行の保存は順に送る（2 つ目は 1 つ目の返事を待つ）。手元の表示は 2 つとも先に入る
+    await waitFor(() => expect(resolvers).toHaveLength(1))
+    expect(result.current.accounts[0].phone).toBe('03-1111-2222')
+    // 1 つ目の通信が返る。返ってきた行は「名前だけ直した」時点の古い電話を持っている
     resolvers[0]({ data: account({ id: 'a', name: '名前を直した', phone: null, updated_at: '2031-01-01T00:00:00+09:00' }), error: null })
     await act(async () => { await p1 })
+    await waitFor(() => expect(resolvers).toHaveLength(2))
     await waitFor(() => expect(result.current.accounts[0].updated_at).toBe('2031-01-01T00:00:00+09:00'))
     expect(result.current.accounts[0].phone).toBe('03-1111-2222')
     resolvers[1]({ data: account({ id: 'a', name: '名前を直した', phone: '03-1111-2222', phone_digits: '0311112222' }), error: null })
@@ -269,7 +277,8 @@ describe('useCrmAccounts — 直す・アーカイブ・消す（楽観的）', 
 
   it('アーカイブは archived_at を入れる。戻すと null', async () => {
     const mock = setup((call) => {
-      if (hasOp(call, 'update')) return { data: account({ id: 'a' }), error: null }
+      // DB は書いた値を返す
+      if (hasOp(call, 'update')) return { data: account({ id: 'a', ...(opArgs(call, 'update')![0] as Partial<CrmAccount>) }), error: null }
       return { data: [account({ id: 'a' })], error: null }
     })
     const qc = newClient()
@@ -463,5 +472,203 @@ describe('useCrmAccounts — 取引先を消したとき、その責任者も手
     const expected = [expect.objectContaining({ id: 't-free', who_contact_id: null })]
     expect(qc.getQueryData(crmQueryKeys.activities(SPACE))).toEqual(expected)
     expect(qc.getQueryData<{ rows: unknown[] }>(crmQueryKeys.openActivities(SPACE))?.rows).toEqual(expected)
+  })
+})
+
+describe('useCrmAccounts — まとめて変更から呼ぶとき（requireRow）', () => {
+  it('手元の一覧に無い行は、何も書かずに終わらせず、失敗にする（まとめて変更で成功と数えないように）', async () => {
+    const mock = setup(() => ({ data: [], error: null }))
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(mock.calls.length).toBeGreaterThan(0))
+    await expect(result.current.updateAccount('missing', { name: 'x' }, { requireRow: true })).rejects.toThrow('一覧に無い行は変えられません')
+    expect(mock.calls.some((c) => hasOp(c, 'update'))).toBe(false)
+  })
+})
+
+describe('useCrmAccounts — 同じ行の変更が重なったとき', () => {
+  it('先に送った変更が後から失敗しても、あとの変更（成功済み）を前の値で消さない', async () => {
+    const first = deferred()
+    let updates = 0
+    setup((call) => {
+      if (hasOp(call, 'update')) {
+        updates += 1
+        return updates === 1 ? first.promise : { data: account({ id: 'a', owner_id: 'C' }), error: null }
+      }
+      return { data: [account({ id: 'a', owner_id: 'A' })], error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(1))
+
+    let b: Promise<void> | undefined
+    act(() => {
+      b = result.current.updateAccount('a', { owner_id: 'B' })
+      b.catch(() => {})
+    })
+    await waitFor(() => expect(updates).toBe(1))
+    // あとの変更は前の返事を待ってから送られる（順に送る）
+    let later: Promise<void> | undefined
+    act(() => {
+      later = result.current.updateAccount('a', { owner_id: 'C' })
+    })
+    first.resolve({ data: null, error: new Error('boom') })
+    await act(async () => {
+      await expect(b).rejects.toThrow('boom')
+      await later
+    })
+    expect(updates).toBe(2)
+    await waitFor(() => expect(result.current.accounts[0].owner_id).toBe('C'))
+  })
+})
+
+describe('useCrmAccounts — 同じ行の変更が重なったとき（同じ値）', () => {
+  it('先に送った変更が後から失敗しても、同じ値で成功したあとの変更を消さない', async () => {
+    const first = deferred()
+    let updates = 0
+    setup((call) => {
+      if (hasOp(call, 'update')) {
+        updates += 1
+        return updates === 1 ? first.promise : { data: account({ id: 'a', owner_id: 'B' }), error: null }
+      }
+      return { data: [account({ id: 'a', owner_id: 'A' })], error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(1))
+
+    let b: Promise<void> | undefined
+    act(() => {
+      b = result.current.updateAccount('a', { owner_id: 'B' })
+      b.catch(() => {})
+    })
+    await waitFor(() => expect(updates).toBe(1))
+    // あとの変更は前の返事を待ってから送られる（順に送る）
+    let later: Promise<void> | undefined
+    act(() => {
+      later = result.current.updateAccount('a', { owner_id: 'B' })
+    })
+    first.resolve({ data: null, error: new Error('boom') })
+    await act(async () => {
+      await expect(b).rejects.toThrow('boom')
+      await later
+    })
+    expect(updates).toBe(2)
+    expect(result.current.accounts[0].owner_id).toBe('B')
+  })
+})
+
+describe('useCrmAccounts — まとめて変更から呼ぶとき（shouldSend）', () => {
+  it('送る直前に shouldSend が false なら、書かずに CrmUpdateSkipped で断り、表示も変えない', async () => {
+    const mock = setup(() => ({ data: [account({ id: 'a', owner_id: 'A' })], error: null }))
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(1))
+    await act(async () => {
+      await expect(result.current.updateAccount('a', { owner_id: 'B' }, { shouldSend: () => false })).rejects.toBeInstanceOf(CrmUpdateSkipped)
+    })
+    expect(mock.calls.some((c) => hasOp(c, 'update'))).toBe(false)
+    expect(result.current.accounts[0].owner_id).toBe('A')
+  })
+})
+
+describe('useCrmAccounts — 同じ行への保存の順番', () => {
+  it('前の保存の返事を待ってから、まとめて変更を送る（並べて送ると、DB で後から確定した前の保存の値が残る）', async () => {
+    const first = deferred()
+    let updates = 0
+    setup((call) => {
+      if (hasOp(call, 'update')) {
+        updates += 1
+        return updates === 1 ? first.promise : { data: account({ id: 'a', owner_id: 'C' }), error: null }
+      }
+      return { data: [account({ id: 'a', owner_id: 'A' })], error: null }
+    })
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(newClient()) })
+    await waitFor(() => expect(result.current.accounts.map((r) => r.id)).toContain('a'))
+
+    act(() => {
+      result.current.updateAccount('a', { owner_id: 'B' }).catch(() => {})
+    })
+    await waitFor(() => expect(updates).toBe(1))
+    let bulk: Promise<void> | undefined
+    act(() => {
+      bulk = result.current.updateAccount('a', { owner_id: 'C' }, { shouldSend: () => true })
+    })
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0))
+    })
+    expect(updates).toBe(1)
+    first.resolve({ data: account({ id: 'a', owner_id: 'B' }), error: null })
+    await act(async () => {
+      await bulk
+    })
+    expect(updates).toBe(2)
+    await waitFor(() => expect(result.current.accounts.find((r) => r.id === 'a')?.owner_id).toBe('C'))
+  })
+})
+
+describe('useCrmAccounts — 通信中に一覧を読み直したとき', () => {
+  it('読み直した古い値で楽観更新が上書きされても、成功したら返事の値（DB に入った値）に直す', async () => {
+    const first = deferred()
+    setup((call) => {
+      if (hasOp(call, 'update')) return first.promise
+      return { data: [account({ id: 'a', owner_id: 'A' })], error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(1))
+
+    let p: Promise<void> | undefined
+    act(() => {
+      p = result.current.updateAccount('a', { owner_id: 'B' })
+    })
+    await waitFor(() => expect(result.current.accounts[0].owner_id).toBe('B'))
+    // 画面に戻ったときの読み直しが、DB に入る前の古い担当を持ってくる
+    act(() => {
+      qc.setQueryData(crmQueryKeys.accounts(SPACE), [account({ id: 'a', owner_id: 'A' })])
+    })
+    await waitFor(() => expect(result.current.accounts[0].owner_id).toBe('A'))
+    first.resolve({ data: account({ id: 'a', owner_id: 'B' }), error: null })
+    await act(async () => {
+      await p
+    })
+    await waitFor(() => expect(result.current.accounts[0].owner_id).toBe('B'))
+  })
+})
+
+describe('useCrmAccounts — 保存の返事より後に古い一覧が届くとき', () => {
+  it('成功を入れる前に通信中の読み直しを止め、遅れて届いた古い一覧で戻さない', async () => {
+    const save = deferred()
+    const refetch = deferred()
+    let lists = 0
+    setup((call) => {
+      if (hasOp(call, 'update')) return save.promise
+      lists += 1
+      return lists === 1 ? { data: [account({ id: 'a', owner_id: 'A' })], error: null } : refetch.promise
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(1))
+
+    let p: Promise<void> | undefined
+    act(() => {
+      p = result.current.updateAccount('a', { owner_id: 'B' })
+    })
+    await waitFor(() => expect(result.current.accounts[0].owner_id).toBe('B'))
+    // 画面に戻ったときの読み直しが、保存の返事を待つ間に始まる
+    act(() => {
+      void qc.refetchQueries({ queryKey: crmQueryKeys.accounts(SPACE) }).catch(() => {})
+    })
+    await waitFor(() => expect(lists).toBe(2))
+    save.resolve({ data: account({ id: 'a', owner_id: 'B' }), error: null })
+    await act(async () => {
+      await p
+    })
+    // 読み直しは DB に入る前の古い担当を持って、返事より後に届く
+    await act(async () => {
+      refetch.resolve({ data: [account({ id: 'a', owner_id: 'A' })], error: null })
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect(result.current.accounts[0].owner_id).toBe('B')
   })
 })

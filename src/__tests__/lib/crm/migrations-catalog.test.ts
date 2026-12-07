@@ -9,13 +9,15 @@ import path from 'node:path'
  *    `select public.crm_assert_catalog();` を呼ぶ（RLS・mfa・ポリシーの関数・権限・外部キー・
  *    トリガー・ビューを DB の中で確かめ、欠けがあれば migration ごと止める）。
  * 2) 作った crm_ 表は `crm_attach('public.<表>', …)` で取り付ける。取り付けない表は
- *    ATTACH_EXEMPT に名前を書く（いまはチェックの表 crm_space_access だけ。ポリシーを手で書く）。
+ *    ATTACH_EXEMPT に名前を書く（ポリシーを手で書く表。チェックの表 crm_space_access と、
+ *    本人だけの見方 crm_saved_views。crm_attach の標準のポリシーは「space の誰の行でも」になるため）。
+ *    どちらも crm_assert_catalog が RLS・mfa・トリガー・外部キーを確かめる。
  *
  * 文字列で調べる簡易版。SQL のコメント（-- から行末）は除いてから探す。
  */
 
 const MIGRATIONS_DIR = path.resolve(process.cwd(), 'supabase/migrations')
-const ATTACH_EXEMPT = new Set(['crm_space_access'])
+const ATTACH_EXEMPT = new Set(['crm_space_access', 'crm_saved_views'])
 
 type MigrationFile = { name: string; sql: string }
 

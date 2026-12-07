@@ -13,6 +13,7 @@ vi.mock('@/lib/supabase/client', () => ({
 }))
 
 import { useCrmOpportunities, resetOpportunityUpdateQueuesForTest } from '@/lib/hooks/useCrmOpportunities'
+import { CrmUpdateSkipped } from '@/lib/crm/bulkUpdate'
 
 beforeEach(() => resetOpportunityUpdateQueuesForTest())
 
@@ -620,5 +621,162 @@ describe('useCrmOpportunities — 取得中に書いたとき、遅れて届い�
     await act(async () => { await result.current.createOpportunity({ name: '新規' }) })
     await waitFor(() => expect(result.current.opportunities.map((c) => c.id)).toEqual(['new', 'a', 'b']))
     expect(listCalls).toBe(2)
+  })
+})
+
+describe('useCrmOpportunities — まとめて変更から呼ぶとき（requireRow）', () => {
+  it('手元の一覧に無い行は、何も書かずに終わらせず、失敗にする（まとめて変更で成功と数えないように）', async () => {
+    const mock = setup(() => ({ data: [], error: null }))
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(mock.calls.length).toBeGreaterThan(0))
+    await expect(result.current.updateOpportunity('missing', { owner_id: 'u2' }, { requireRow: true })).rejects.toThrow('一覧に無い行は変えられません')
+    expect(mock.calls.some((c) => hasOp(c, 'update'))).toBe(false)
+  })
+})
+
+describe('useCrmOpportunities — まとめて変更から呼ぶとき（shouldSend）', () => {
+  it('前の保存の返事を待つ間に shouldSend が false になったら、送らずに CrmUpdateSkipped で断り、表示も変えない', async () => {
+    const first = deferred()
+    let updates = 0
+    setup((call) => {
+      if (hasOp(call, 'update')) {
+        updates += 1
+        return first.promise
+      }
+      return { data: [opp({ id: 'p', owner_id: 'A' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+
+    let send = true
+    let inspector: Promise<void> | undefined
+    let bulk: Promise<void> | undefined
+    act(() => {
+      inspector = result.current.updateOpportunity('p', { name: '個別の保存' })
+      inspector.catch(() => {})
+    })
+    await waitFor(() => expect(updates).toBe(1))
+    act(() => {
+      bulk = result.current.updateOpportunity('p', { owner_id: 'C' }, { shouldSend: () => send })
+      bulk.catch(() => {})
+    })
+    // 待っている間は、まだ手元へ入れない（入れると、この変更で絞り込みから外れた行を「外された」と見分けられない）
+    expect(result.current.opportunities[0].owner_id).toBe('A')
+    send = false
+    first.resolve({ data: opp({ id: 'p', owner_id: 'A', name: '個別の保存' }), error: null })
+    await act(async () => {
+      await expect(bulk).rejects.toBeInstanceOf(CrmUpdateSkipped)
+    })
+    expect(updates).toBe(1)
+    expect(result.current.opportunities[0].owner_id).toBe('A')
+  })
+
+  it('前の保存が失敗したら、待っていたまとめて変更は送らない（前の保存の値を見て選んだ行のため）', async () => {
+    const first = deferred()
+    let updates = 0
+    setup((call) => {
+      if (hasOp(call, 'update')) {
+        updates += 1
+        return first.promise
+      }
+      return { data: [opp({ id: 'p', owner_id: 'A' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+
+    let bulk: Promise<void> | undefined
+    act(() => {
+      result.current.updateOpportunity('p', { name: '検索に合う名前' }).catch(() => {})
+    })
+    await waitFor(() => expect(updates).toBe(1))
+    act(() => {
+      bulk = result.current.updateOpportunity('p', { owner_id: 'C' }, { shouldSend: () => true })
+      bulk.catch(() => {})
+    })
+    // まとめて変更が待ち列に並ぶまで待ってから、前の保存を失敗させる
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0))
+    })
+    first.resolve({ data: null, error: new Error('boom') })
+    await act(async () => {
+      await expect(bulk).rejects.toBeInstanceOf(CrmUpdateSkipped)
+    })
+    expect(updates).toBe(1)
+    expect(result.current.opportunities[0].owner_id).toBe('A')
+  })
+
+  it('待ち列から出て送る直前に shouldSend を確かめ、そのときはまだ自分の変更を手元へ入れていない。通れば入れて送る', async () => {
+    const first = deferred()
+    let updates = 0
+    setup((call) => {
+      if (hasOp(call, 'update')) {
+        updates += 1
+        return updates === 1 ? first.promise : { data: opp({ id: 'p', owner_id: 'C', name: '個別の保存' }), error: null }
+      }
+      return { data: [opp({ id: 'p', owner_id: 'A' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+
+    const ownerSeen: Array<string | null> = []
+    let bulk: Promise<void> | undefined
+    act(() => {
+      result.current.updateOpportunity('p', { name: '個別の保存' }).catch(() => {})
+    })
+    await waitFor(() => expect(updates).toBe(1))
+    act(() => {
+      bulk = result.current.updateOpportunity(
+        'p',
+        { owner_id: 'C' },
+        {
+          shouldSend: () => {
+            ownerSeen.push(result.current.opportunities[0].owner_id)
+            return true
+          },
+        }
+      )
+    })
+    first.resolve({ data: opp({ id: 'p', owner_id: 'A', name: '個別の保存' }), error: null })
+    await act(async () => {
+      await bulk
+    })
+    expect(updates).toBe(2)
+    expect(ownerSeen.length).toBeGreaterThan(0)
+    expect(ownerSeen.every((o) => o === 'A')).toBe(true)
+    await waitFor(() => expect(result.current.opportunities[0].owner_id).toBe('C'))
+  })
+})
+
+describe('useCrmOpportunities — 通信中に一覧を読み直したとき', () => {
+  it('読み直した古いフェーズで楽観更新が上書きされても、成功したら返事の値（フェーズと DB が決めた値）に直す', async () => {
+    const first = deferred()
+    setup((call) => {
+      if (hasOp(call, 'update')) return first.promise
+      return { data: [opp({ id: 'p' })], error: null }
+    })
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(1))
+
+    let p: Promise<void> | undefined
+    act(() => {
+      p = result.current.updateOpportunity('p', { stage_name: '受注' })
+    })
+    await waitFor(() => expect(result.current.opportunities[0].stage_name).toBe('受注'))
+    // 画面に戻ったときの読み直しが、DB に入る前の古いフェーズを持ってくる
+    act(() => {
+      qc.setQueryData(crmQueryKeys.opportunities(SPACE), [opp({ id: 'p' })])
+    })
+    await waitFor(() => expect(result.current.opportunities[0].stage_name).toBe('見積提出'))
+    first.resolve({
+      data: opp({ id: 'p', stage_name: '受注', is_closed: true, is_won: true, probability: 100, forecast_category: 'Closed' }),
+      error: null,
+    })
+    await act(async () => {
+      await p
+    })
+    await waitFor(() => expect(result.current.opportunities[0].stage_name).toBe('受注'))
+    expect(result.current.opportunities[0]).toMatchObject({ is_closed: true, is_won: true, probability: 100, forecast_category: 'Closed' })
   })
 })
