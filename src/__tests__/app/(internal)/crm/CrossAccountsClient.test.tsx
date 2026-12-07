@@ -212,6 +212,43 @@ describe('CrossAccountsClient', () => {
     expect(screen.queryByText(/最新の権限を確認できませんでした/)).toBeNull()
   })
 
+  it('チェック 0 件（noAccess）のあとの再確認に失敗したときも、案内と読み直すボタンを出す（codex 12 回目）', () => {
+    mocks.cross.mockReturnValue({ status: 'noAccess', companies: [], hasError: false, spaceCount: 0, mineRecheckFailed: true, retry })
+    render(<CrossAccountsClient orgId="org1" />)
+    expect(screen.getByText(/権限がありません/)).toBeInTheDocument()
+    expect(screen.getByText(/最新の権限を確認できませんでした/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '読み直す' }))
+    expect(retry).toHaveBeenCalled()
+  })
+
+  it('noAccess で再確認に失敗していなければ、案内は出さない', () => {
+    mocks.cross.mockReturnValue({ status: 'noAccess', companies: [], hasError: false, spaceCount: 0, mineRecheckFailed: false, retry })
+    render(<CrossAccountsClient orgId="org1" />)
+    expect(screen.queryByText(/最新の権限を確認できませんでした/)).toBeNull()
+  })
+
+  it('商談はキャッシュあり・ToDo だけ取得中なら、商談は出し、ToDo は「なし」にせず読み込み中にする（codex 12 回目）', () => {
+    const base = mocks.details()
+    mocks.details.mockReturnValue(new Map([...base, ['s1', { ...base.get('s1'), openActivities: [], opportunitiesPending: false, todosPending: true }]]))
+    render(<CrossAccountsClient orgId="org1" />)
+    fireEvent.click(within(screen.getAllByTestId('crm-cross-company')[1]).getByRole('button'))
+    const row = within(screen.getByRole('link', { name: '株式会社ソレカラ' }).closest('li') as HTMLElement)
+    expect(row.getByText('導入商談')).toBeInTheDocument()
+    expect(row.getByText('読み込み中...')).toBeInTheDocument()
+    expect(row.queryByText('なし')).toBeNull()
+  })
+
+  it('ToDo はキャッシュあり・商談だけ取得中なら、ToDo は出し、商談は「なし」にせず読み込み中にする（codex 12 回目）', () => {
+    const base = mocks.details()
+    mocks.details.mockReturnValue(new Map([...base, ['s1', { ...base.get('s1'), opportunities: [], opportunitiesPending: true, todosPending: false }]]))
+    render(<CrossAccountsClient orgId="org1" />)
+    fireEvent.click(within(screen.getAllByTestId('crm-cross-company')[1]).getByRole('button'))
+    const row = within(screen.getByRole('link', { name: '株式会社ソレカラ' }).closest('li') as HTMLElement)
+    expect(row.getByText('見積を送る')).toBeInTheDocument()
+    expect(row.getByText('読み込み中...')).toBeInTheDocument()
+    expect(row.queryByText('なし')).toBeNull()
+  })
+
   it('取引先が 1 つも無ければ 0 件の表示', () => {
     ready({ companies: [] })
     render(<CrossAccountsClient orgId="org1" />)

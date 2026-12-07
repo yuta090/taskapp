@@ -42,7 +42,7 @@ function CompanyDetail({ orgId, company }: { orgId: string; company: CrossCompan
               </Link>
               {entry.archived && <span className="text-[11px] text-gray-400">アーカイブ済み</span>}
             </div>
-            {!detail || detail.isPending ? (
+            {!detail ? (
               <p className="mt-1 text-gray-400">読み込み中...</p>
             ) : detail.isError ? (
               <p className="mt-1 text-gray-500">商談・ToDo を読み込めませんでした</p>
@@ -51,7 +51,9 @@ function CompanyDetail({ orgId, company }: { orgId: string; company: CrossCompan
                 <dt className="text-gray-500">未完了の商談</dt>
                 <dd>
                   {opportunities.length === 0 ? (
-                    <span className="text-gray-400">{detail.opportunitiesTruncated ? OUT_OF_RANGE : 'なし'}</span>
+                    <span className="text-gray-400">
+                      {detail.opportunitiesPending ? '読み込み中...' : detail.opportunitiesTruncated ? OUT_OF_RANGE : 'なし'}
+                    </span>
                   ) : (
                     <ul>
                       {opportunities.map((o) => (
@@ -71,7 +73,9 @@ function CompanyDetail({ orgId, company }: { orgId: string; company: CrossCompan
                       {nextTodo.activity_date && <span className="ml-2 tabular-nums text-gray-500">{nextTodo.activity_date}</span>}
                     </>
                   ) : (
-                    <span className="text-gray-400">{detail.openActivitiesTruncated ? OUT_OF_RANGE : 'なし'}</span>
+                    <span className="text-gray-400">
+                      {detail.todosPending ? '読み込み中...' : detail.openActivitiesTruncated ? OUT_OF_RANGE : 'なし'}
+                    </span>
                   )}
                 </dd>
               </dl>
@@ -160,6 +164,15 @@ export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
   })
 
   const denied = status === 'disabled' || status === 'noAccess'
+  // 前回の権限確認がチェック 0 件（noAccess）でも、再確認に失敗したら案内と読み直すを出す
+  const recheckNotice = mineRecheckFailed ? (
+    <div role="alert" className="flex items-center gap-3 px-4 py-2 border-b border-gray-100 text-xs text-gray-600">
+      <span>最新の権限を確認できませんでした。表示は直前に確認できた内容です。</span>
+      <button type="button" onClick={() => void retry()} className="text-indigo-ink hover:underline">
+        読み直す
+      </button>
+    </div>
+  ) : null
 
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-surface">
@@ -175,9 +188,12 @@ export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
       </header>
 
       {denied ? (
-        <div className="flex-1 flex items-center justify-center px-6">
-          <p className="text-sm text-gray-500">{NO_ACCESS_MESSAGE}</p>
-        </div>
+        <>
+          {recheckNotice}
+          <div className="flex-1 flex items-center justify-center px-6">
+            <p className="text-sm text-gray-500">{NO_ACCESS_MESSAGE}</p>
+          </div>
+        </>
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-2 px-4 py-2 border-b border-gray-100">
@@ -208,14 +224,7 @@ export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
             <div className="px-4 py-2 border-b border-gray-100 text-xs text-gray-600">{TRUNCATED_MESSAGE}</div>
           )}
 
-          {mineRecheckFailed && (
-            <div role="alert" className="flex items-center gap-3 px-4 py-2 border-b border-gray-100 text-xs text-gray-600">
-              <span>最新の権限を確認できませんでした。表示は直前に確認できた内容です。</span>
-              <button type="button" onClick={() => void retry()} className="text-indigo-ink hover:underline">
-                読み直す
-              </button>
-            </div>
-          )}
+          {recheckNotice}
 
           {hasError && status === 'ready' && companies.length > 0 && (
             <div role="alert" className="flex items-center gap-3 px-4 py-2 border-b border-gray-100 text-xs text-gray-600">

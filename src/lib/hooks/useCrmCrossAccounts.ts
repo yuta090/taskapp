@@ -226,6 +226,10 @@ export interface CompanySpaceDetail {
   /** 未完了の ToDo が上限（10,000 件）に達した。見つからなくても「ない」とは言えない */
   openActivitiesTruncated: boolean
   isPending: boolean
+  /** 商談がまだ確定していない（データが無い・取得中・保留中）。キャッシュの行があればそのまま出してよい */
+  opportunitiesPending: boolean
+  /** 未完了の ToDo がまだ確定していない（データが無い・取得中・保留中） */
+  todosPending: boolean
   isError: boolean
 }
 
@@ -270,17 +274,17 @@ export function useCrmCompanyDetails(spaceIds: readonly string[], enabled: boole
     ids.forEach((id, i) => {
       const o = opps[i]
       const a = acts[i]
+      const opportunitiesPending = enabled && !o?.isError && !a?.isError && (!o?.data || o.fetchStatus !== 'idle')
+      const todosPending = enabled && !o?.isError && !a?.isError && (!a?.data || a.fetchStatus !== 'idle')
       map.set(id, {
         opportunities: o?.data ?? EMPTY_OPPORTUNITIES,
         openActivities: a?.data?.rows ?? EMPTY_ACTIVITIES,
         opportunitiesTruncated: o?.truncated ?? false,
         openActivitiesTruncated: a?.data?.truncated ?? false,
-        // 古いキャッシュが空でも、取得中・保留中は「なし」と確定させない（データがあっても isPending は false にならない）
-        isPending:
-          enabled &&
-          (!o?.data || !a?.data || o.fetchStatus !== 'idle' || a.fetchStatus !== 'idle') &&
-          !o?.isError &&
-          !a?.isError,
+        // 古いキャッシュが空でも、取得中・保留中は「なし」と確定させない。商談と ToDo は別々に返す（片方のキャッシュを隠さない）
+        isPending: enabled && (opportunitiesPending || todosPending),
+        opportunitiesPending,
+        todosPending,
         isError: !!(o?.isError || a?.isError),
       })
     })
