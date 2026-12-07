@@ -8,6 +8,7 @@ import { toast } from 'sonner'
 import { useCrmInspector } from '@/components/crm/useCrmInspector'
 import { CsvExportButton } from '@/components/crm/CsvExportButton'
 import { replaceQuery } from '@/components/crm/replaceQuery'
+import { SortHeaderCell } from '@/components/crm/SortHeaderCell'
 import { offerNextTodo } from '@/components/crm/offerNextTodo'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
@@ -22,6 +23,7 @@ import type { OwnerFilter } from '@/lib/crm/accountSearch'
 import { TODO_GROUPS, formatDueMonthDay, groupTodosByDue } from '@/lib/crm/activityFields'
 import { todayJstYmd } from '@/lib/crm/followUp'
 import { NEXT_TODO_SUBJECT } from '@/lib/crm/nextTodo'
+import { formatSort, nextSort, parseSort, sortRows, type SortDir } from '@/lib/crm/listSort'
 import type { CrmActivity } from '@/types/database'
 
 interface TodosClientProps {
@@ -39,6 +41,8 @@ const DAY_MS = 24 * 60 * 60 * 1000
 // 右に Inspector（400px）が開くと本体が狭くなるので、広い画面（2xl）だけ全列、md〜は 件名・期日・状況・担当、スマホは 件名・期日
 const GRID =
   'grid grid-cols-[minmax(0,1fr)_56px] md:grid-cols-[minmax(0,1fr)_56px_80px_72px] 2xl:grid-cols-[minmax(0,1.4fr)_56px_80px_minmax(0,1fr)_minmax(0,0.8fr)_72px] items-center gap-3 pr-4'
+// 見出しを押して並べられる列（URL の ?sort=due / ?sort=-subject）。並べ替えは期日などのグループの中で効く
+const SORT_KEYS = ['subject', 'due', 'status', 'related', 'who', 'owner'] as const
 const MD_ONLY = 'hidden md:block'
 const WIDE_ONLY = 'hidden 2xl:block'
 const CHECK_COL = 'w-12 flex-shrink-0 flex items-center justify-center'
@@ -148,7 +152,7 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
     createTodo,
     updateActivity,
   } = useCrmActivities({ spaceId, orgId, meId, withOpen: true })
-  const { statusLabels, defaultStatus, closedStatus } = useCrmTaskStatuses({ spaceId })
+  const { statuses, statusLabels, defaultStatus, closedStatus } = useCrmTaskStatuses({ spaceId })
   // 関連（商談・取引先）と名前（責任者）の表示に使う（キャッシュがあればすぐ出る）
   const { accounts } = useCrmAccounts({ spaceId, orgId, meId })
   const { contacts } = useCrmContacts({ spaceId, orgId, meId })
@@ -167,6 +171,7 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
   const [statusView, setStatusView] = useState<StatusView>(searchParams.get('status') === 'done' ? 'done' : 'open')
   const [selectedId, setSelectedId] = useState<string | null>(searchParams.get('todo'))
   const [draftSubject, setDraftSubject] = useState('')
+  const [sort, setSort] = useState(() => parseSort(searchParams.get('sort'), SORT_KEYS))
 
   const changeOwnerFilter = useCallback((next: OwnerFilter) => {
     setOwnerFilter(next)
@@ -176,6 +181,14 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
     setStatusView(next)
     replaceQuery('status', next === 'open' ? null : next)
   }, [])
+  const onSort = useCallback(
+    (key: (typeof SORT_KEYS)[number], defaultDir: SortDir) => {
+      const next = nextSort(sort, key, defaultDir)
+      setSort(next)
+      replaceQuery('sort', formatSort(next))
+    },
+    [sort]
+  )
   const select = useCallback((id: string | null) => {
     setSelectedId(id)
     replaceQuery('todo', id)
@@ -196,12 +209,50 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
     [source, ownerFilter, meId]
   )
 
+  // 関連（商談があれば商談名、なければ取引先名）
+  const relatedNameOf = useCallback(
+    (a: CrmActivity) =>
+      a.what_opportunity_id
+        ? (opportunityNameById.get(a.what_opportunity_id) ?? '')
+        : a.what_account_id
+          ? (accountNameById.get(a.what_account_id) ?? '')
+          : '',
+    [opportunityNameById, accountNameById]
+  )
+
+  // 見出しで選んだ列で並べる（グループの中で並べる。状況は選択肢の並び順。ラベルの五十音ではない）
+  const sortGroup = useCallback(
+    (rows: CrmActivity[]) => {
+      if (!sort) return rows
+      const statusOrder = new Map(statuses.map((s, i) => [s.api_name, i]))
+      return sortRows(rows, sort, (a) => {
+        switch (sort.key) {
+          case 'subject':
+            return a.subject
+          case 'due':
+            return a.activity_date
+          case 'status':
+            return a.status ? statusOrder.get(a.status) : null
+          case 'related':
+            return relatedNameOf(a)
+          case 'who':
+            return a.who_contact_id ? contactNameById.get(a.who_contact_id) : null
+          case 'owner':
+            return a.owner_id ? ownerNameById.get(a.owner_id) : null
+          default:
+            return null
+        }
+      })
+    },
+    [sort, statuses, relatedNameOf, contactNameById, ownerNameById]
+  )
+
   const items = useMemo<Item[]>(() => {
     const out: Item[] = []
     if (statusView === 'open') {
       const groups = groupTodosByDue(mine, now)
       for (const g of TODO_GROUPS) {
-        const rows = groups[g.id]
+        const rows = sortGroup(groups[g.id])
         out.push({ kind: 'header', id: `h-${g.id}`, label: g.label, count: rows.length })
         if (rows.length === 0) out.push({ kind: 'empty', id: `e-${g.id}` })
         for (const activity of rows) out.push({ kind: 'row', id: activity.id, activity })
@@ -209,14 +260,16 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
       return out
     }
     const since = now.getTime() - DONE_DAYS * DAY_MS
-    const done = mine
-      .filter((a) => a.is_closed && a.completed_at != null && new Date(a.completed_at).getTime() >= since)
-      .sort((a, b) => (a.completed_at! < b.completed_at! ? 1 : a.completed_at! > b.completed_at! ? -1 : 0))
+    const done = sortGroup(
+      mine
+        .filter((a) => a.is_closed && a.completed_at != null && new Date(a.completed_at).getTime() >= since)
+        .sort((a, b) => (a.completed_at! < b.completed_at! ? 1 : a.completed_at! > b.completed_at! ? -1 : 0))
+    )
     out.push({ kind: 'header', id: 'h-done', label: '完了した ToDo', count: done.length })
     if (done.length === 0) out.push({ kind: 'empty', id: 'e-done' })
     for (const activity of done) out.push({ kind: 'row', id: activity.id, activity })
     return out
-  }, [mine, statusView, now])
+  }, [mine, statusView, now, sortGroup])
 
   // 「CSV で書き出す」の対象。いま見ている行の全件（仮想化で画面外の行も含む）
   const exportRows = useMemo(() => items.flatMap((item) => (item.kind === 'row' ? [item.activity] : [])), [items])
@@ -359,12 +412,12 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
         data-testid="crm-todos-header"
         className={`${GRID} h-8 pl-12 border-b border-gray-200 bg-gray-50 text-2xs font-medium text-gray-500`}
       >
-        <span>件名</span>
-        <span>期日</span>
-        <span className={MD_ONLY}>状況</span>
-        <span className={WIDE_ONLY}>関連</span>
-        <span className={WIDE_ONLY}>名前</span>
-        <span className={MD_ONLY}>担当</span>
+        <SortHeaderCell label="件名" sortKey="subject" defaultDir="asc" sort={sort} onSort={onSort} />
+        <SortHeaderCell label="期日" sortKey="due" defaultDir="asc" sort={sort} onSort={onSort} />
+        <SortHeaderCell label="状況" sortKey="status" defaultDir="asc" sort={sort} onSort={onSort} className={MD_ONLY} />
+        <SortHeaderCell label="関連" sortKey="related" defaultDir="asc" sort={sort} onSort={onSort} className={WIDE_ONLY} />
+        <SortHeaderCell label="名前" sortKey="who" defaultDir="asc" sort={sort} onSort={onSort} className={WIDE_ONLY} />
+        <SortHeaderCell label="担当" sortKey="owner" defaultDir="asc" sort={sort} onSort={onSort} className={MD_ONLY} />
       </div>
 
       {/* 一覧（仮想化。10,000 件でも描くのは見える分だけ） */}
@@ -411,17 +464,12 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
                 )
               }
               const a = item.activity
-              const relatedName = a.what_opportunity_id
-                ? (opportunityNameById.get(a.what_opportunity_id) ?? '')
-                : a.what_account_id
-                  ? (accountNameById.get(a.what_account_id) ?? '')
-                  : ''
               return (
                 <TodoLine
                   key={item.id}
                   activity={a}
                   statusLabel={a.status ? (statusLabels.get(a.status) ?? a.status) : ''}
-                  relatedName={relatedName}
+                  relatedName={relatedNameOf(a)}
                   whoName={a.who_contact_id ? (contactNameById.get(a.who_contact_id) ?? '') : ''}
                   ownerName={a.owner_id ? (ownerNameById.get(a.owner_id) ?? '') : ''}
                   overdue={!a.is_closed && a.activity_date != null && a.activity_date < today}

@@ -458,6 +458,60 @@ describe('OpportunitiesClient — 一覧', () => {
   })
 })
 
+// 画面に出ている行の並び（DOM の順）
+const domRowIds = () =>
+  screen.queryAllByTestId(/^crm-opportunity-row-/).map((el) => (el.getAttribute('data-testid') ?? '').replace('crm-opportunity-row-', ''))
+
+describe('OpportunitiesClient — 見出しで並べ替え', () => {
+  it('並べ替えなしのときは、読み込んだ順のまま', () => {
+    setup()
+    expect(domRowIds()).toEqual(['p1', 'p2'])
+  })
+
+  it('金額の見出しを押すと大きい順（既定は降順）で並び、もう一度押すと小さい順。金額なしは末尾。URL にも残る', () => {
+    setup({
+      opps: [
+        opp({ id: 'n', name: '金額なし', amount: null }),
+        opp({ id: 's', name: '小', amount: 500000 }),
+        opp({ id: 'b', name: '大', amount: 3000000 }),
+      ],
+    })
+    fireEvent.click(screen.getByTestId('crm-sort-amount'))
+    expect(domRowIds()).toEqual(['b', 's', 'n'])
+    expect(window.location.search).toContain('sort=-amount')
+    fireEvent.click(screen.getByTestId('crm-sort-amount'))
+    expect(domRowIds()).toEqual(['s', 'b', 'n'])
+    expect(window.location.search).toContain('sort=amount')
+  })
+
+  it('フェーズの見出しは選択肢の並び順（見積提出 → 契約手続き）で並び、もう一度押すと逆になる', () => {
+    setup({ opps: [OPPS[1], OPPS[0]] })
+    fireEvent.click(screen.getByTestId('crm-sort-stage'))
+    expect(domRowIds()).toEqual(['p1', 'p2'])
+    fireEvent.click(screen.getByTestId('crm-sort-stage'))
+    expect(domRowIds()).toEqual(['p2', 'p1'])
+  })
+
+  it('並べ替えても件数と合計は変わらない', () => {
+    setup()
+    fireEvent.click(screen.getByTestId('crm-sort-amount'))
+    expect(screen.getByText('2 件 / 合計 ¥3,500,000')).toBeInTheDocument()
+  })
+
+  it('?sort= の URL から開くと、その順で出る', () => {
+    searchParamsRef.current = new URLSearchParams('sort=amount')
+    setup()
+    expect(domRowIds()).toEqual(['p2', 'p1'])
+    expect(screen.getByTestId('crm-sort-amount').closest('[role="columnheader"]')).toHaveAttribute('aria-sort', 'ascending')
+  })
+
+  it('知らない列名の ?sort= は無視して、読み込んだ順', () => {
+    searchParamsRef.current = new URLSearchParams('sort=bogus')
+    setup()
+    expect(domRowIds()).toEqual(['p1', 'p2'])
+  })
+})
+
 describe('OpportunitiesClient — 作成（上の 1 行）', () => {
   function fill(name: string, accountQuery?: string, accountName?: string) {
     const input = screen.getByRole('textbox', { name: '商談名を入力' })

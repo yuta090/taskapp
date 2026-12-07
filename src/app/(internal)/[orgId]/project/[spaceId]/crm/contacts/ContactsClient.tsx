@@ -8,6 +8,7 @@ import { toast } from 'sonner'
 import { AccountPicker } from '@/components/crm/AccountPicker'
 import { useCrmInspector } from '@/components/crm/useCrmInspector'
 import { replaceQuery } from '@/components/crm/replaceQuery'
+import { SortHeaderCell } from '@/components/crm/SortHeaderCell'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
@@ -21,6 +22,7 @@ import { CRM_SEARCH_DEBOUNCE_MS, isServerSearchQuery, matchingAccountIds, overla
 import type { OwnerFilter } from '@/lib/crm/accountSearch'
 import { filterContacts, kanaOf } from '@/lib/crm/contactSearch'
 import { formatMonthDayJst } from '@/lib/crm/time'
+import { formatSort, nextSort, parseSort, sortRows, type SortDir } from '@/lib/crm/listSort'
 import type { CrmContact } from '@/types/database'
 
 interface ContactsClientProps {
@@ -35,6 +37,8 @@ const SKELETON_ROWS = 8
 // md〜は 名前・取引先・電話・担当、スマホは 名前・担当 に絞る
 const GRID =
   'grid grid-cols-[minmax(0,1fr)_72px] md:grid-cols-[minmax(0,1.2fr)_minmax(0,1.2fr)_120px_72px] 2xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1.2fr)_96px_120px_minmax(0,1.4fr)_72px_56px] items-center gap-3 px-4'
+// 見出しを押して並べられる列（URL の ?sort=name / ?sort=-updated）
+const SORT_KEYS = ['name', 'kana', 'account', 'title', 'phone', 'email', 'owner', 'updated'] as const
 const MD_ONLY = 'hidden md:block 2xl:block'
 const WIDE_ONLY = 'hidden 2xl:block'
 
@@ -112,6 +116,7 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
   const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>(initialOwner && initialOwner !== '' ? initialOwner : 'all')
   const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState<string | null>(searchParams.get('contact'))
+  const [sort, setSort] = useState(() => parseSort(searchParams.get('sort'), SORT_KEYS))
 
   const [draftLastName, setDraftLastName] = useState('')
   const [draftAccountId, setDraftAccountId] = useState<string | null>(null)
@@ -122,6 +127,15 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
     setOwnerFilter(next)
     replaceQuery('owner', next === 'all' ? null : next)
   }, [])
+
+  const onSort = useCallback(
+    (key: (typeof SORT_KEYS)[number], defaultDir: SortDir) => {
+      const next = nextSort(sort, key, defaultDir)
+      setSort(next)
+      replaceQuery('sort', formatSort(next))
+    },
+    [sort]
+  )
 
   const select = useCallback((id: string | null) => {
     setSelectedId(id)
@@ -149,9 +163,36 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
   const searching = useServerSearch && (!searchSettled || !searchRows || search.isFetching)
 
   // サーバーの結果にも、担当などの絞り込みを手元で同じようにかける
-  const visible = useMemo(
+  const filtered = useMemo(
     () => filterContacts(sourceRows, { ownerFilter, meId, query, accountNameOf }),
     [sourceRows, ownerFilter, meId, query, accountNameOf]
+  )
+  // 見出しで選んだ列で並べる
+  const visible = useMemo(
+    () =>
+      sortRows(filtered, sort, (c) => {
+        switch (sort?.key) {
+          case 'name':
+            return c.name
+          case 'kana':
+            return kanaOf(c)
+          case 'account':
+            return accountNameOf(c.account_id)
+          case 'title':
+            return c.title
+          case 'phone':
+            return c.phone ?? c.mobile_phone
+          case 'email':
+            return c.email
+          case 'owner':
+            return c.owner_id ? ownerNameById.get(c.owner_id) : null
+          case 'updated':
+            return c.updated_at
+          default:
+            return null
+        }
+      }),
+    [filtered, sort, accountNameOf, ownerNameById]
   )
 
   // 右の Inspector（責任者 ⇄ 取引先の行き来もここで持つ）
@@ -297,14 +338,14 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
         data-testid="crm-contacts-header"
         className={`${GRID} h-8 border-b border-gray-200 bg-gray-50 text-2xs font-medium text-gray-500`}
       >
-        <span>名前</span>
-        <span className={WIDE_ONLY}>フリガナ</span>
-        <span className={MD_ONLY}>取引先</span>
-        <span className={WIDE_ONLY}>役職</span>
-        <span className={MD_ONLY}>電話</span>
-        <span className={WIDE_ONLY}>メール</span>
-        <span>担当</span>
-        <span className={WIDE_ONLY}>更新</span>
+        <SortHeaderCell label="名前" sortKey="name" defaultDir="asc" sort={sort} onSort={onSort} />
+        <SortHeaderCell label="フリガナ" sortKey="kana" defaultDir="asc" sort={sort} onSort={onSort} className={WIDE_ONLY} />
+        <SortHeaderCell label="取引先" sortKey="account" defaultDir="asc" sort={sort} onSort={onSort} className={MD_ONLY} />
+        <SortHeaderCell label="役職" sortKey="title" defaultDir="asc" sort={sort} onSort={onSort} className={WIDE_ONLY} />
+        <SortHeaderCell label="電話" sortKey="phone" defaultDir="asc" sort={sort} onSort={onSort} className={MD_ONLY} />
+        <SortHeaderCell label="メール" sortKey="email" defaultDir="asc" sort={sort} onSort={onSort} className={WIDE_ONLY} />
+        <SortHeaderCell label="担当" sortKey="owner" defaultDir="asc" sort={sort} onSort={onSort} />
+        <SortHeaderCell label="更新" sortKey="updated" defaultDir="desc" sort={sort} onSort={onSort} className={WIDE_ONLY} />
       </div>
 
       {/* 一覧（仮想化。10,000 件でも描くのは見える分だけ） */}
