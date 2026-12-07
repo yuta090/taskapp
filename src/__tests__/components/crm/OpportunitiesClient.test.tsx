@@ -759,7 +759,7 @@ describe('OpportunitiesClient — 抜け漏れ（要対応）', () => {
 
   it('保存した見方を選ぶと、状況・要対応・並べ方を当て、見方に無い担当は既定（全員）に戻す', () => {
     mockSavedViews.views = [
-      { id: 'v1', name: '要対応の受注', sobject: 'Opportunity', filters: { view: 'won', attention: 'only', sort: 'amount.desc' } },
+      { id: 'v1', name: '要対応の受注', sobject: 'Opportunity', filters: { view: 'won', attention: 'only', sort: '-amount' } },
     ]
     searchParamsRef.current = new URLSearchParams('owner=me')
     window.history.replaceState(null, '', '/?owner=me')
@@ -772,8 +772,10 @@ describe('OpportunitiesClient — 抜け漏れ（要対応）', () => {
     const q = new URLSearchParams(window.location.search)
     expect(q.get('view')).toBe('won')
     expect(q.get('attention')).toBe('only')
-    expect(q.get('sort')).toBe('amount.desc')
+    expect(q.get('sort')).toBe('-amount')
     expect(q.get('owner')).toBeNull()
+    // 当てたあとは、一覧の条件と同じ見方としてボタンに名前が出る
+    expect(screen.getByRole('button', { name: /要対応の受注（見方）/ })).toBeTruthy()
     mockSavedViews.views = []
   })
 

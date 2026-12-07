@@ -283,6 +283,19 @@ describe('AccountsClient — 一覧', () => {
     expect(screen.getByText('3 件')).toBeInTheDocument()
   })
 
+  it('「アーカイブも表示」も見方に入る（付けると、その見方の名前がボタンに出る・当てると付く）', () => {
+    mockSavedViews.views = [{ id: 'v1', name: 'アーカイブ込み', sobject: 'Account', filters: { archived: '1' } }]
+    setup()
+    expect(screen.queryByRole('button', { name: /アーカイブ込み/ })).toBeNull()
+    fireEvent.click(screen.getByRole('checkbox', { name: 'アーカイブも表示' }))
+    expect(screen.getByRole('button', { name: /アーカイブ込み（見方）/ })).toBeTruthy()
+    fireEvent.click(screen.getByRole('checkbox', { name: 'アーカイブも表示' }))
+    fireEvent.click(screen.getByRole('button', { name: /見方/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'アーカイブ込み' }))
+    expect(screen.getByRole('checkbox', { name: 'アーカイブも表示' })).toBeChecked()
+    mockSavedViews.views = []
+  })
+
   it('番号・電話・担当・更新日（日本時間）を行に出す', () => {
     setup()
     const row = screen.getByTestId('crm-account-row-a1')

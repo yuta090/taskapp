@@ -1,18 +1,18 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookmarkSimple, CaretDown, Check, ArrowsClockwise, X } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useCrmSavedViews } from '@/lib/hooks/useCrmSavedViews'
 import { replaceQuery } from '@/components/crm/replaceQuery'
-import { notifyUrlSearchChanged, subscribeUrlSearch } from '@/components/crm/urlSearchStore'
+import { notifyUrlSearchChanged } from '@/components/crm/urlSearchStore'
 import {
   SAVED_VIEW_NAME_MAX,
   isSameViewFilters,
   normalizeSavedViewName,
-  pickViewFilters,
   savedViewErrorMessage,
   viewQueryPatch,
+  type SavedViewFilters,
   type SavedViewSobject,
 } from '@/lib/crm/savedViews'
 
@@ -22,20 +22,22 @@ interface CrmSavedViewsMenuProps {
   meId: string | null
   sobject: SavedViewSobject
   /**
+   * 一覧が今表示に使っている条件（pickViewFilters で拾ったもの）。保存・上書き・今の見方の判定に使う。
+   * URL からは読まない（URL だけ外から変わったとき、一覧の表示と食い違うため）
+   */
+  current: SavedViewFilters
+  /**
    * 見方を当てる。キー → 値（null は既定に戻す）。並べ方（sort）はこの部品が URL に書くので、
    * 一覧は sort 以外のキー（担当・状況など）を自分の状態と URL に入れる
    */
   onApply: (patch: Record<string, string | null>) => void
 }
 
-const readSearch = () => window.location.search
-const serverSearch = () => ''
-
 /**
  * 一覧の「見方」メニュー。今の絞り込み・並べ方に名前を付けて残し、選ぶと当てる（本人だけのもの）。
- * 今の条件は URL から読む（一覧の正本は URL）。モーダルにはしない（押した場所の下に開くだけ）
+ * 今の条件は一覧から受け取る。モーダルにはしない（押した場所の下に開くだけ）
  */
-export function CrmSavedViewsMenu({ spaceId, orgId, meId, sobject, onApply }: CrmSavedViewsMenuProps) {
+export function CrmSavedViewsMenu({ spaceId, orgId, meId, sobject, current, onApply }: CrmSavedViewsMenuProps) {
   const [open, setOpen] = useState(false)
   const [draft, setDraft] = useState('')
   const [error, setError] = useState<string | null>(null)
@@ -43,10 +45,7 @@ export function CrmSavedViewsMenu({ spaceId, orgId, meId, sobject, onApply }: Cr
   const rootRef = useRef<HTMLDivElement>(null)
 
   // 開いていない間も、ボタンに今の見方の名前を出すので読む（一覧の全件より小さい・30 件まで）
-  const { views, createView, updateViewFilters, deleteView } = useCrmSavedViews({ spaceId, orgId, meId, sobject })
-
-  const search = useSyncExternalStore(subscribeUrlSearch, readSearch, serverSearch)
-  const current = useMemo(() => pickViewFilters(sobject, new URLSearchParams(search)), [sobject, search])
+  const { views, isLoading, createView, updateViewFilters, deleteView } = useCrmSavedViews({ spaceId, orgId, meId, sobject })
   const activeId = useMemo(() => views.find((v) => isSameViewFilters(v.filters, current))?.id ?? null, [views, current])
   const activeName = views.find((v) => v.id === activeId)?.name ?? null
 
@@ -83,7 +82,7 @@ export function CrmSavedViewsMenu({ spaceId, orgId, meId, sobject, onApply }: Cr
   )
 
   const save = useCallback(async () => {
-    if (saving) return
+    if (saving || isLoading) return
     const name = normalizeSavedViewName(draft)
     if (!name) {
       setError(`名前は 1〜${SAVED_VIEW_NAME_MAX} 文字で入れてください`)
@@ -99,7 +98,7 @@ export function CrmSavedViewsMenu({ spaceId, orgId, meId, sobject, onApply }: Cr
     } finally {
       setSaving(false)
     }
-  }, [saving, draft, createView, current])
+  }, [saving, isLoading, draft, createView, current])
 
   const overwrite = useCallback(
     async (id: string) => {
@@ -140,7 +139,9 @@ export function CrmSavedViewsMenu({ spaceId, orgId, meId, sobject, onApply }: Cr
 
       {open && (
         <div className="absolute left-0 top-full mt-1 z-30 w-72 bg-surface border border-gray-200 rounded-lg shadow-lg">
-          {views.length === 0 ? (
+          {isLoading ? (
+            <p className="px-3 py-3 text-xs text-gray-500">読み込み中…</p>
+          ) : views.length === 0 ? (
             <p className="px-3 py-3 text-xs text-gray-500">保存した見方はまだありません</p>
           ) : (
             <ul className="max-h-72 overflow-y-auto py-1">
@@ -206,7 +207,7 @@ export function CrmSavedViewsMenu({ spaceId, orgId, meId, sobject, onApply }: Cr
               <button
                 type="button"
                 onClick={() => void save()}
-                disabled={saving}
+                disabled={saving || isLoading}
                 className="shrink-0 h-7 px-2.5 text-xs font-medium text-white bg-indigo-600 rounded-md hover:bg-indigo-700 disabled:opacity-50"
               >
                 保存

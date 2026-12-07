@@ -1,10 +1,11 @@
 import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, act, waitFor } from '@testing-library/react'
+import { render, screen, fireEvent, act } from '@testing-library/react'
 import type { CrmSavedView } from '@/types/database'
 
 const hook = vi.hoisted(() => ({
   views: [] as unknown[],
+  isLoading: false,
   createView: vi.fn(),
   updateViewFilters: vi.fn(),
   deleteView: vi.fn(),
@@ -16,6 +17,7 @@ vi.mock('@/lib/hooks/useCrmSavedViews', () => ({
     hook.args = args
     return {
       views: hook.views,
+      isLoading: hook.isLoading,
       createView: hook.createView,
       updateViewFilters: hook.updateViewFilters,
       deleteView: hook.deleteView,
@@ -35,15 +37,19 @@ function setUrl(search: string) {
   window.history.replaceState(null, '', `/crm/opportunities${search}`)
 }
 
-function renderMenu(onApply = vi.fn()) {
-  render(<CrmSavedViewsMenu spaceId="s" orgId="o" meId="u" sobject="Opportunity" onApply={onApply} />)
-  return { onApply }
+function renderMenu(current: Record<string, string> = {}, onApply = vi.fn()) {
+  const ui = (c: Record<string, string>) => (
+    <CrmSavedViewsMenu spaceId="s" orgId="o" meId="u" sobject="Opportunity" current={c} onApply={onApply} />
+  )
+  const r = render(ui(current))
+  return { onApply, rerender: (c: Record<string, string>) => r.rerender(ui(c)) }
 }
 
 const open = () => fireEvent.click(screen.getByRole('button', { name: /見方/ }))
 
 beforeEach(() => {
   hook.views = []
+  hook.isLoading = false
   hook.createView.mockReset()
   hook.updateViewFilters.mockReset()
   hook.deleteView.mockReset()
@@ -58,13 +64,13 @@ describe('CrmSavedViewsMenu', () => {
   })
 
   it('押すと見方の一覧が開き、選ぶと条件を渡して並べ方を URL に書き、閉じる', () => {
-    hook.views = [view('a', '今月の受注', { view: 'won_90', sort: 'amount.desc' })]
-    setUrl('?opportunity=o1&sort=name.asc')
-    const { onApply } = renderMenu()
+    hook.views = [view('a', '今月の受注', { view: 'won_90', sort: '-amount' })]
+    setUrl('?opportunity=o1&sort=name')
+    const { onApply } = renderMenu({ sort: 'name' })
     open()
     fireEvent.click(screen.getByRole('button', { name: '今月の受注' }))
-    expect(onApply).toHaveBeenCalledWith({ owner: null, view: 'won_90', attention: null, sort: 'amount.desc' })
-    expect(new URLSearchParams(window.location.search).get('sort')).toBe('amount.desc')
+    expect(onApply).toHaveBeenCalledWith({ owner: null, view: 'won_90', attention: null, sort: '-amount' })
+    expect(new URLSearchParams(window.location.search).get('sort')).toBe('-amount')
     // 開いている行は残す
     expect(new URLSearchParams(window.location.search).get('opportunity')).toBe('o1')
     expect(screen.queryByRole('button', { name: '今月の受注' })).toBeNull()
@@ -72,38 +78,37 @@ describe('CrmSavedViewsMenu', () => {
 
   it('並べ方の無い見方を選ぶと URL の並べ方を消す', () => {
     hook.views = [view('a', '全員', {})]
-    setUrl('?sort=name.asc')
-    renderMenu()
+    setUrl('?sort=name')
+    renderMenu({ sort: 'name' })
     open()
     fireEvent.click(screen.getByRole('button', { name: '全員' }))
     expect(new URLSearchParams(window.location.search).get('sort')).toBeNull()
   })
 
-  it('今の URL と同じ条件の見方を、ボタンの名前と一覧の印で示す', () => {
+  it('一覧の今の条件と同じ見方を、ボタンの名前と一覧の印で示す', () => {
     hook.views = [view('a', '要対応', { attention: 'only' }), view('b', '受注', { view: 'won_90' })]
-    setUrl('?attention=only&opportunity=o1')
-    renderMenu()
+    renderMenu({ attention: 'only' })
     expect(screen.getByRole('button', { name: /要対応/ })).toBeTruthy()
     open()
     expect(screen.getByRole('button', { name: '要対応' }).getAttribute('aria-current')).toBe('true')
     expect(screen.getByRole('button', { name: '受注' }).getAttribute('aria-current')).toBeNull()
   })
 
-  it('URL が外から変わったら印も変わる', async () => {
+  it('一覧の条件が変わったら印も変わる（URL だけ変わっても、一覧が表示している条件で判断する）', () => {
     hook.views = [view('a', '要対応', { attention: 'only' })]
-    renderMenu()
+    const { rerender } = renderMenu()
     expect(screen.queryByRole('button', { name: /要対応/ })).toBeNull()
-    await act(async () => {
-      setUrl('?attention=only')
-      await Promise.resolve()
-    })
-    await waitFor(() => expect(screen.getByRole('button', { name: /要対応/ })).toBeTruthy())
+    setUrl('?attention=only')
+    rerender({})
+    expect(screen.queryByRole('button', { name: /要対応/ })).toBeNull()
+    rerender({ attention: 'only' })
+    expect(screen.getByRole('button', { name: /要対応/ })).toBeTruthy()
   })
 
-  it('名前を入れて Enter で、今の URL の条件を保存する（開いている行・検索語は入れない）', async () => {
+  it('名前を入れて Enter で、一覧の今の条件を保存する', async () => {
     hook.createView.mockResolvedValue(view('n', '私の', { owner: 'me' }))
-    setUrl('?owner=me&opportunity=o1&q=x')
-    renderMenu()
+    setUrl('?owner=u9&opportunity=o1&q=x')
+    renderMenu({ owner: 'me' })
     open()
     const input = screen.getByRole('textbox', { name: '見方の名前' })
     fireEvent.change(input, { target: { value: '　私の ' } })
@@ -152,8 +157,7 @@ describe('CrmSavedViewsMenu', () => {
   it('上書きボタンで今の条件にする', async () => {
     hook.views = [view('a', '要対応', { attention: 'only' })]
     hook.updateViewFilters.mockResolvedValue(undefined)
-    setUrl('?owner=me')
-    renderMenu()
+    renderMenu({ owner: 'me' })
     open()
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: '「要対応」を今の条件で上書き' }))
@@ -170,6 +174,18 @@ describe('CrmSavedViewsMenu', () => {
     open()
     fireEvent.mouseDown(document.body)
     expect(screen.queryByRole('textbox', { name: '見方の名前' })).toBeNull()
+  })
+
+  it('読み込み中は案内を出し、保存させない', () => {
+    hook.isLoading = true
+    renderMenu()
+    open()
+    expect(screen.getByText('読み込み中…')).toBeTruthy()
+    const input = screen.getByRole('textbox', { name: '見方の名前' })
+    fireEvent.change(input, { target: { value: '私の' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(hook.createView).not.toHaveBeenCalled()
+    expect((screen.getByRole('button', { name: '保存' }) as HTMLButtonElement).disabled).toBe(true)
   })
 
   it('見方が無いときは案内を出す', () => {

@@ -1,7 +1,8 @@
 /**
  * 一覧の「保存する見方」（crm_saved_views）の決まりごと。
  *
- * 見方 = 一覧の URL のクエリのうち、絞り込みと並べ方のキーだけを名前付きで残したもの。
+ * 見方 = 一覧が今の表示に使っている絞り込みと並べ方を、名前付きで残したもの。
+ * 一覧の状態（URL ではない。URL だけ外から変わったときに食い違うため）から拾う。
  * 開いている行（?account= など）や検索語は残さない。どのキーを残すかは種類ごとにここで決める。
  * DB は形だけ見る（文字列だけの object・キーは英小文字と _ で 20 文字まで・10 個まで・値は 200 文字まで）。
  *
@@ -22,34 +23,36 @@ const VALUE_MAX = 200
 
 /** 種類ごとに見方へ残す URL のキー */
 export const SAVED_VIEW_KEYS: Record<SavedViewSobject, readonly string[]> = {
-  Account: ['owner', 'sort'],
+  Account: ['owner', 'archived', 'sort'],
   Contact: ['owner', 'sort'],
-  Lead: ['owner', 'converted', 'sort'],
+  Lead: ['owner', 'status', 'converted', 'sort'],
   Opportunity: ['owner', 'view', 'attention', 'sort'],
   Task: ['owner', 'status', 'sort'],
 }
 
 /**
- * 種類ごとの既定の値（一覧が URL に書かない値）。URL に残っていても、無いときと同じに扱う。
- * 一覧の change*（replaceQuery で既定のときは消す）と合わせる
+ * 種類ごとの既定の値（一覧で何も選んでいないときの値）。見方には残さない（無いときと同じに扱う）。
+ * 一覧の useState の初期値と合わせる
  */
 export const SAVED_VIEW_DEFAULTS: Record<SavedViewSobject, Readonly<Record<string, string>>> = {
   Account: { owner: 'all' },
   Contact: { owner: 'all' },
-  Lead: { owner: 'all' },
+  Lead: { owner: 'all', status: 'all' },
   Opportunity: { owner: 'all', view: 'open_all', attention: 'all' },
   Task: { owner: 'me', status: 'open' },
 }
 
-interface ReadableParams {
-  get(name: string): string | null
-}
-
-/** 今の URL のクエリから、その種類の見方に残すキーだけを拾う（空の値・既定の値・長すぎる値は捨てる） */
-export function pickViewFilters(sobject: SavedViewSobject, search: ReadableParams): SavedViewFilters {
+/**
+ * 一覧の今の値（キー → 値）から、その種類の見方に残すキーだけを拾う（空の値・既定の値・長すぎる値は捨てる）。
+ * 一覧は自分が表示に使っている値（並べ方は formatSort した形）を渡す
+ */
+export function pickViewFilters(
+  sobject: SavedViewSobject,
+  values: Readonly<Record<string, string | null | undefined>>
+): SavedViewFilters {
   const out: SavedViewFilters = {}
   for (const key of SAVED_VIEW_KEYS[sobject]) {
-    const value = search.get(key)
+    const value = values[key]
     if (value && value.length <= VALUE_MAX && value !== SAVED_VIEW_DEFAULTS[sobject][key]) out[key] = value
   }
   return out

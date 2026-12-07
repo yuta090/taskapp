@@ -9,35 +9,37 @@ import {
   viewQueryPatch,
 } from '@/lib/crm/savedViews'
 
+// 一覧が今の表示に使っている値（URL ではなく一覧の状態）から拾う
 describe('pickViewFilters', () => {
   it('その種類で残すキーだけを、空でない値だけ拾う', () => {
-    const search = new URLSearchParams('owner=u1&sort=name.asc&account=a1&view=won&q=x')
-    expect(pickViewFilters('Account', search)).toEqual({ owner: 'u1', sort: 'name.asc' })
+    expect(pickViewFilters('Account', { owner: 'u1', sort: 'name', view: 'won' })).toEqual({ owner: 'u1', sort: 'name' })
   })
 
   it('商談は状況と要対応も残す', () => {
-    const search = new URLSearchParams('view=won_90&attention=only&opportunity=o1')
-    expect(pickViewFilters('Opportunity', search)).toEqual({ view: 'won_90', attention: 'only' })
+    expect(pickViewFilters('Opportunity', { view: 'won_90', attention: 'only' })).toEqual({ view: 'won_90', attention: 'only' })
   })
 
-  it('リードは取引開始済みも、ToDo は状況も残す', () => {
-    expect(pickViewFilters('Lead', new URLSearchParams('converted=1&lead=l1'))).toEqual({ converted: '1' })
-    expect(pickViewFilters('Task', new URLSearchParams('status=done&owner=all&todo=t1'))).toEqual({ status: 'done', owner: 'all' })
+  it('リードは状況と取引開始済みも、ToDo は状況も、取引先はアーカイブの表示も残す', () => {
+    expect(pickViewFilters('Lead', { converted: '1', status: 'working' })).toEqual({ converted: '1', status: 'working' })
+    expect(pickViewFilters('Task', { status: 'done', owner: 'all' })).toEqual({ status: 'done', owner: 'all' })
+    expect(pickViewFilters('Account', { archived: '1' })).toEqual({ archived: '1' })
   })
 
-  it('空の値は捨てる・何も無ければ空の object', () => {
-    expect(pickViewFilters('Contact', new URLSearchParams('owner=&sort='))).toEqual({})
+  it('空・null・undefined の値は捨てる・何も無ければ空の object', () => {
+    expect(pickViewFilters('Contact', { owner: '', sort: null })).toEqual({})
+    expect(pickViewFilters('Contact', { owner: undefined })).toEqual({})
   })
 
-  it('既定の値は捨てる（URL に既定が残っていても、無いときと同じ見方として扱う）', () => {
-    expect(pickViewFilters('Account', new URLSearchParams('owner=all'))).toEqual({})
-    expect(pickViewFilters('Task', new URLSearchParams('owner=me&status=open'))).toEqual({})
-    expect(pickViewFilters('Task', new URLSearchParams('owner=all'))).toEqual({ owner: 'all' })
-    expect(pickViewFilters('Opportunity', new URLSearchParams('view=open_all&attention=all'))).toEqual({})
+  it('既定の値は捨てる（既定のままの一覧は、何も絞っていない見方として扱う）', () => {
+    expect(pickViewFilters('Account', { owner: 'all' })).toEqual({})
+    expect(pickViewFilters('Task', { owner: 'me', status: 'open' })).toEqual({})
+    expect(pickViewFilters('Task', { owner: 'all' })).toEqual({ owner: 'all' })
+    expect(pickViewFilters('Opportunity', { view: 'open_all', attention: 'all' })).toEqual({})
+    expect(pickViewFilters('Lead', { status: 'all' })).toEqual({})
   })
 
   it('200 文字を超える値は保存できないので捨てる', () => {
-    expect(pickViewFilters('Account', new URLSearchParams(`owner=${'x'.repeat(201)}`))).toEqual({})
+    expect(pickViewFilters('Account', { owner: 'x'.repeat(201) })).toEqual({})
   })
 
   it('どの種類のキーも DB の形（英小文字と _ で 20 文字まで・10 個まで）に収まる', () => {
@@ -54,11 +56,11 @@ describe('viewQueryPatch', () => {
   })
 
   it('知らないキーは無視する', () => {
-    expect(viewQueryPatch('Account', { owner: 'me', view: 'won', bogus: 'x' })).toEqual({ owner: 'me', sort: null })
+    expect(viewQueryPatch('Contact', { owner: 'me', view: 'won', bogus: 'x' })).toEqual({ owner: 'me', sort: null })
   })
 
   it('文字列でない値は消す扱いにする', () => {
-    expect(viewQueryPatch('Account', { owner: 1 as unknown as string })).toEqual({ owner: null, sort: null })
+    expect(viewQueryPatch('Contact', { owner: 1 as unknown as string })).toEqual({ owner: null, sort: null })
   })
 })
 

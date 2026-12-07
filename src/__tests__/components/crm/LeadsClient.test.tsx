@@ -296,6 +296,19 @@ describe('LeadsClient — 一覧', () => {
     expect(rowIds(OPEN)).toEqual(['l1', 'l2', 'l3'])
   })
 
+  it('状況の絞り込みも見方に入る（選ぶとその見方の名前がボタンに出る・当てると戻る）', () => {
+    mockSavedViews.views = [{ id: 'v1', name: '未対応だけ', sobject: 'Lead', filters: { status: 'new' } }]
+    setup()
+    expect(screen.queryByRole('button', { name: /未対応だけ/ })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '未対応' }))
+    expect(screen.getByRole('button', { name: /未対応だけ（見方）/ })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'すべて' }))
+    fireEvent.click(screen.getByRole('button', { name: /見方/ }))
+    fireEvent.click(screen.getByRole('button', { name: '未対応だけ' }))
+    expect(screen.getByRole('button', { name: '未対応' })).toHaveAttribute('aria-pressed', 'true')
+    mockSavedViews.views = []
+  })
+
   it('担当の絞り込み: 自分・全員・担当者', () => {
     setup()
     fireEvent.click(screen.getByRole('button', { name: '自分' }))

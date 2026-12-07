@@ -12,6 +12,7 @@ import { replaceQuery } from '@/components/crm/replaceQuery'
 import { SortHeaderCell } from '@/components/crm/SortHeaderCell'
 import { useCrmListSort } from '@/components/crm/useCrmListSort'
 import { CrmSavedViewsMenu } from '@/components/crm/CrmSavedViewsMenu'
+import { pickViewFilters } from '@/lib/crm/savedViews'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
@@ -42,7 +43,7 @@ import {
   type OpportunityStatusView,
 } from '@/lib/crm/opportunitySearch'
 import { formatMonthDayJst } from '@/lib/crm/time'
-import { sortRows, timeSortKey } from '@/lib/crm/listSort'
+import { formatSort, sortRows, timeSortKey } from '@/lib/crm/listSort'
 import type { CrmOpportunity } from '@/types/database'
 
 interface OpportunitiesClientProps {
@@ -218,6 +219,9 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
     replaceQuery('attention', next === 'all' ? null : next)
   }, [])
 
+  // 一覧が今表示に使っている条件（見方の保存・今の見方の判定に使う）
+  const viewFilters = useMemo(() => pickViewFilters('Opportunity', { owner: ownerFilter, view, attention, sort: formatSort(sort) }), [ownerFilter, view, attention, sort])
+
   // 保存した見方を当てる（並べ方は CrmSavedViewsMenu が URL に書く）
   const applyView = useCallback(
     (patch: Record<string, string | null>) => {
@@ -390,7 +394,7 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
 
       {/* 絞り込み */}
       <div className="flex flex-wrap items-center gap-2 px-4 py-2 border-b border-gray-100">
-        <CrmSavedViewsMenu spaceId={spaceId} orgId={orgId} meId={meId} sobject="Opportunity" onApply={applyView} />
+        <CrmSavedViewsMenu spaceId={spaceId} orgId={orgId} meId={meId} sobject="Opportunity" current={viewFilters} onApply={applyView} />
         <span className="text-xs text-gray-500">担当</span>
         <button type="button" aria-pressed={ownerFilter === 'me'} onClick={() => changeOwnerFilter('me')} className={toggleClass(ownerFilter === 'me')}>
           自分

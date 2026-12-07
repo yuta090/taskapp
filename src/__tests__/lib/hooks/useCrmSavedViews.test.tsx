@@ -75,6 +75,17 @@ describe('useCrmSavedViews の読み込み', () => {
     expect(result.current.views).toEqual([])
   })
 
+  it('読み込み中は isLoading が true、読めたら false', async () => {
+    let settle!: (r: MockResult) => void
+    const { result } = setup(null, () => new Promise<MockResult>((r) => (settle = r)))
+    expect(result.current.isLoading).toBe(true)
+    await waitFor(() => expect(typeof settle).toBe('function'))
+    await act(async () => {
+      settle({ data: [], error: null })
+    })
+    await waitFor(() => expect(result.current.isLoading).toBe(false))
+  })
+
   it('キーに本人の id を入れる（同じ端末の別の人の見方を出さない）', () => {
     expect(crmQueryKeys.savedViews(SPACE, 'u1')).not.toEqual(crmQueryKeys.savedViews(SPACE, 'u2'))
   })
@@ -98,6 +109,30 @@ describe('useCrmSavedViews.createView', () => {
       filters: { owner: 'me' },
     })
     expect(cached().map((v) => v.id)).toEqual(['a', 'n'])
+  })
+
+  it('最初の読み込みの途中で作っても、ほかの見方が消えない（作ったあとに読み直す）', async () => {
+    const created = view('n', 'Account', '新しい')
+    let reads = 0
+    const settles: Array<(r: MockResult) => void> = []
+    const { result } = setup(null, (call) => {
+      if (call.ops.some((o) => o.op === 'insert')) return { data: created, error: null }
+      reads += 1
+      return new Promise<MockResult>((r) => settles.push(r))
+    })
+    await waitFor(() => expect(reads).toBe(1))
+    let pending!: Promise<CrmSavedView>
+    act(() => {
+      pending = result.current.createView('新しい', {})
+    })
+    await act(async () => {
+      await pending
+    })
+    await waitFor(() => expect(reads).toBe(2))
+    await act(async () => {
+      settles.forEach((s) => s({ data: [view('a', 'Account', 'あ'), created], error: null }))
+    })
+    await waitFor(() => expect(result.current.views.map((v) => v.id)).toEqual(['a', 'n']))
   })
 
   it('断られたら一覧を変えずに例外を投げる', async () => {
@@ -140,6 +175,94 @@ describe('useCrmSavedViews.updateViewFilters', () => {
       await expect(pending).rejects.toEqual({ code: '42501' })
     })
     expect(cached()[0].filters).toEqual({ owner: 'me' })
+  })
+
+  it('同じ行の上書きは 1 本ずつ送る。後の上書きが失敗したら、DB が受けた前の条件にそろえる', async () => {
+    const settles: Array<(r: MockResult) => void> = []
+    const { mock, result, cached } = setup(
+      [view('a', 'Account', 'あ', { owner: 'me' })],
+      () => new Promise<MockResult>((r) => settles.push(r))
+    )
+    let first!: Promise<void>
+    let second!: Promise<void>
+    act(() => {
+      first = result.current.updateViewFilters('a', { owner: 'u1' })
+    })
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    act(() => {
+      second = result.current.updateViewFilters('a', { owner: 'u2' })
+    })
+    await waitFor(() => expect(cached()[0].filters).toEqual({ owner: 'u2' }))
+    // 1 本目が終わるまで 2 本目は送らない
+    await new Promise((r) => setTimeout(r, 10))
+    expect(mock.calls).toHaveLength(1)
+    await act(async () => {
+      settles[0]({ data: view('a', 'Account', 'あ', { owner: 'u1' }), error: null })
+      await first
+    })
+    await waitFor(() => expect(mock.calls).toHaveLength(2))
+    expect(cached()[0].filters).toEqual({ owner: 'u2' })
+    await act(async () => {
+      settles[1]({ data: null, error: { code: '42501' } })
+      await expect(second).rejects.toEqual({ code: '42501' })
+    })
+    expect(cached()[0].filters).toEqual({ owner: 'u1' })
+  })
+
+  it('前の上書きが失敗して後の上書きが通ったら、後の条件のまま', async () => {
+    const settles: Array<(r: MockResult) => void> = []
+    const { mock, result, cached } = setup(
+      [view('a', 'Account', 'あ', { owner: 'me' })],
+      () => new Promise<MockResult>((r) => settles.push(r))
+    )
+    let first!: Promise<void>
+    let second!: Promise<void>
+    act(() => {
+      first = result.current.updateViewFilters('a', { owner: 'u1' })
+      second = result.current.updateViewFilters('a', { owner: 'u2' })
+    })
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    await act(async () => {
+      settles[0]({ data: null, error: { code: '42501' } })
+      await expect(first).rejects.toEqual({ code: '42501' })
+    })
+    expect(cached()[0].filters).toEqual({ owner: 'u2' })
+    await waitFor(() => expect(mock.calls).toHaveLength(2))
+    await act(async () => {
+      settles[1]({ data: view('a', 'Account', 'あ', { owner: 'u2' }), error: null })
+      await second
+    })
+    expect(cached()[0].filters).toEqual({ owner: 'u2' })
+  })
+
+  it('上書きの途中で消したら、上書きのあとに消す。消すのが失敗したら DB の条件で戻す', async () => {
+    const settles: Array<(r: MockResult) => void> = []
+    const { mock, result, cached } = setup(
+      [view('a', 'Account', 'あ', { owner: 'me' })],
+      () => new Promise<MockResult>((r) => settles.push(r))
+    )
+    let upd!: Promise<void>
+    let del!: Promise<void>
+    act(() => {
+      upd = result.current.updateViewFilters('a', { owner: 'u1' })
+    })
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+    act(() => {
+      del = result.current.deleteView('a')
+    })
+    await waitFor(() => expect(cached()).toEqual([]))
+    await act(async () => {
+      settles[0]({ data: view('a', 'Account', 'あ', { owner: 'u1' }), error: null })
+      await upd
+    })
+    await waitFor(() => expect(mock.calls).toHaveLength(2))
+    expect(mock.calls[1].ops.some((o) => o.op === 'delete')).toBe(true)
+    expect(cached()).toEqual([])
+    await act(async () => {
+      settles[1]({ data: null, error: { code: '42501' } })
+      await expect(del).rejects.toEqual({ code: '42501' })
+    })
+    expect(cached().map((v) => v.filters)).toEqual([{ owner: 'u1' }])
   })
 
   it('一覧に無い行は何もしない', async () => {

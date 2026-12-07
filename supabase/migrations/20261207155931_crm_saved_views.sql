@@ -173,6 +173,8 @@ revoke all on function public.crm_saved_views_limit() from public, anon, authent
 create or replace trigger crm_saved_views_limit before insert on public.crm_saved_views
   for each row execute function public.crm_saved_views_limit();
 
+-- change_log は付ける（crm_assert_catalog が crm_ の表すべてに求める）。読めるのは運営（service_role）だけで、
+--   運営は取引先・取引先責任者の行そのものも記録から読める。「本人だけ」は同じ組織のほかの利用者に見せないという意味
 select public.change_log_attach('public.crm_saved_views'::regclass);
 
 grant select, delete on table public.crm_saved_views to authenticated;
