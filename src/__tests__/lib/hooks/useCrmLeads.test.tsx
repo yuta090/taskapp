@@ -1,5 +1,5 @@
 import React from 'react'
-import { describe, it, expect, vi } from 'vitest'
+import { beforeEach, describe, it, expect, vi } from 'vitest'
 import { renderHook, waitFor, act } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
@@ -13,6 +13,10 @@ vi.mock('@/lib/supabase/client', () => ({
 }))
 
 import { useCrmLeads } from '@/lib/hooks/useCrmLeads'
+import { resetRowUpdateQueuesForTest } from '@/lib/crm/rowUpdateQueue'
+
+// 前のテストで返事の来ない保存が、同じ行の待ち列を塞がないよう空にする
+beforeEach(() => resetRowUpdateQueuesForTest())
 
 const SPACE = 'space-1'
 const ORG = 'org-1'
@@ -449,5 +453,40 @@ describe('useCrmLeads — 取引の開始（変換）', () => {
     })
     expect(result.current.leads[0].is_converted).toBe(false)
     expect(result.current.convertedLeads).toEqual([])
+  })
+})
+
+describe('useCrmLeads — 同じ行への保存の順番', () => {
+  it('前の保存の返事を待ってから、まとめて変更を送る（並べて送ると、DB で後から確定した前の保存の値が残る）', async () => {
+    const first = deferred()
+    let updates = 0
+    setup((call) => {
+      if (hasOp(call, 'update')) {
+        updates += 1
+        return updates === 1 ? first.promise : { data: lead({ id: 'a', owner_id: 'C' }), error: null }
+      }
+      return { data: [lead({ id: 'a', owner_id: 'A' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.leads.map((r) => r.id)).toContain('a'))
+
+    act(() => {
+      result.current.updateLead('a', { owner_id: 'B' }).catch(() => {})
+    })
+    await waitFor(() => expect(updates).toBe(1))
+    let bulk: Promise<void> | undefined
+    act(() => {
+      bulk = result.current.updateLead('a', { owner_id: 'C' }, { shouldSend: () => true })
+    })
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0))
+    })
+    expect(updates).toBe(1)
+    first.resolve({ data: lead({ id: 'a', owner_id: 'B' }), error: null })
+    await act(async () => {
+      await bulk
+    })
+    expect(updates).toBe(2)
+    await waitFor(() => expect(result.current.leads.find((r) => r.id === 'a')?.owner_id).toBe('C'))
   })
 })

@@ -13,6 +13,7 @@ import { todayJstYmd } from '@/lib/crm/followUp'
 import type { CrmLead, CrmLeadInsert, CrmLeadStatus, CrmLeadUpdate } from '@/types/database'
 import { CrmUpdateSkipped, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
 import { claimWrite, failWrite, succeedWrite } from '@/lib/crm/pendingWrites'
+import { sendRowUpdate } from '@/lib/crm/rowUpdateQueue'
 
 /**
  * 未変換のリード・取引開始済みのリードを、それぞれ読む上限。5,000 件までを手元に持ち、
@@ -306,40 +307,48 @@ export function useCrmLeads({ spaceId, orgId, meId = null, enabled = true, inclu
       }
       // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）。
       // 表示名・電話の数字も、直した項目から作り直した分だけ一緒に戻す
-      const previous: Partial<CrmLead> = {}
-      for (const key of keys) (previous as Record<string, unknown>)[key] = current[key as keyof CrmLead]
-      if ('last_name' in patch || 'first_name' in patch) previous.name = current.name
-      if ('phone' in patch || 'mobile_phone' in patch) previous.phone_digits = current.phone_digits
-      // 先頭へ出すために書き換える更新日時も、失敗したら戻す
-      previous.updated_at = current.updated_at
+      const previousOf = (base: CrmLead) => {
+        const previous: Partial<CrmLead> = {}
+        for (const key of keys) (previous as Record<string, unknown>)[key] = base[key as keyof CrmLead]
+        if ('last_name' in patch || 'first_name' in patch) previous.name = base.name
+        if ('phone' in patch || 'mobile_phone' in patch) previous.phone_digits = base.phone_digits
+        // 先頭へ出すために書き換える更新日時も、失敗したら戻す
+        previous.updated_at = base.updated_at
+        return previous
+      }
 
       const now = localTimestamp()
       // 直した行は先頭へ（読み込みの並び＝updated_at の新しい順に合わせる）
       // 手元へ入れた行（入れられたときだけ、失敗で戻す値を覚える）
       const appliedRef: { row: CrmLead | null } = { row: null }
-      patchList((rows) => {
-        const target = rows.find((r) => r.id === id)
-        if (!target) return rows
-        const next = { ...withDerived(target, patch), updated_at: now }
-        appliedRef.row = next
-        return [next, ...rows.filter((r) => r.id !== id)]
+      let writeToken: number | null = null
+      const applyOptimistic = () => {
+        patchList((rows) => {
+          const target = rows.find((r) => r.id === id)
+          if (!target) return rows
+          const next = { ...withDerived(target, patch), updated_at: now }
+          appliedRef.row = next
+          writeToken = claimWrite('crm_leads', id, previousOf(target))
+          return [next, ...rows.filter((r) => r.id !== id)]
+        })
+      }
+      const revert = () => {
+        if (writeToken === null) return
+        const back = failWrite<CrmLead>('crm_leads', id, writeToken)
+        patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...back } : r)))
+      }
+
+      // 同じ行の前の保存の返事を待ってから送る。まとめて変更は送る直前に確かめてから手元へ入れる
+      const { data: updated, error: err } = await sendRowUpdate({
+        key: `crm_leads:${id}`,
+        shouldSend,
+        apply: applyOptimistic,
+        revert,
+        send: () => supabase.from('crm_leads').update(patch).eq('id', id).select('*').single(),
       })
 
-      // 同じ行への保存が重なったとき、失敗で戻す値を送った順で決める（値の見比べでは同じ値の後の保存を消す）
-      const writeToken = appliedRef.row ? claimWrite('crm_leads', id, previous) : null
-
-      const { data: updated, error: err } = await supabase
-        .from('crm_leads')
-        .update(patch)
-        .eq('id', id)
-        .select('*')
-        .single()
-
       if (err) {
-        if (writeToken !== null) {
-          const back = failWrite<CrmLead>('crm_leads', id, writeToken)
-          patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...back } : r)))
-        }
+        revert()
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
       }
       if (writeToken !== null) succeedWrite('crm_leads', id, writeToken)

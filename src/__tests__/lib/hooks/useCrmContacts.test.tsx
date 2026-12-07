@@ -1,5 +1,5 @@
 import React from 'react'
-import { describe, it, expect, vi } from 'vitest'
+import { beforeEach, describe, it, expect, vi } from 'vitest'
 import { renderHook, waitFor, act } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
@@ -13,6 +13,10 @@ vi.mock('@/lib/supabase/client', () => ({
 }))
 
 import { useCrmContacts } from '@/lib/hooks/useCrmContacts'
+import { resetRowUpdateQueuesForTest } from '@/lib/crm/rowUpdateQueue'
+
+// 前のテストで返事の来ない保存が、同じ行の待ち列を塞がないよう空にする
+beforeEach(() => resetRowUpdateQueuesForTest())
 
 const SPACE = 'space-1'
 const ORG = 'org-1'
@@ -274,9 +278,11 @@ describe('useCrmContacts — 直す・消す（楽観的）', () => {
       p1 = result.current.updateContact('a', { title: '部長' })
       p2 = result.current.updateContact('a', { email: 'a@example.com' })
     })
-    await waitFor(() => expect(resolvers).toHaveLength(2))
+    // 同じ行の保存は順に送る（2 つ目は 1 つ目の返事を待つ）
+    await waitFor(() => expect(resolvers).toHaveLength(1))
     resolvers[0]({ data: contact({ id: 'a', title: '部長', email: null, updated_at: '2031-01-01T00:00:00+09:00' }), error: null })
     await act(async () => { await p1 })
+    await waitFor(() => expect(resolvers).toHaveLength(2))
     await waitFor(() => expect(result.current.contacts[0].updated_at).toBe('2031-01-01T00:00:00+09:00'))
     expect(result.current.contacts[0].email).toBe('a@example.com')
     resolvers[1]({ data: contact({ id: 'a', email: 'a@example.com' }), error: null })
@@ -390,5 +396,40 @@ describe('useCrmContacts — まとめて変更から呼ぶとき（requireRow�
     await waitFor(() => expect(mock.calls.length).toBeGreaterThan(0))
     await expect(result.current.updateContact('missing', { owner_id: 'u2' }, { requireRow: true })).rejects.toThrow('一覧に無い行は変えられません')
     expect(mock.calls.some((c) => hasOp(c, 'update'))).toBe(false)
+  })
+})
+
+describe('useCrmContacts — 同じ行への保存の順番', () => {
+  it('前の保存の返事を待ってから、まとめて変更を送る（並べて送ると、DB で後から確定した前の保存の値が残る）', async () => {
+    const first = deferred()
+    let updates = 0
+    setup((call) => {
+      if (hasOp(call, 'update')) {
+        updates += 1
+        return updates === 1 ? first.promise : { data: contact({ id: 'a', owner_id: 'C' }), error: null }
+      }
+      return { data: [contact({ id: 'a', owner_id: 'A' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.contacts.map((r) => r.id)).toContain('a'))
+
+    act(() => {
+      result.current.updateContact('a', { owner_id: 'B' }).catch(() => {})
+    })
+    await waitFor(() => expect(updates).toBe(1))
+    let bulk: Promise<void> | undefined
+    act(() => {
+      bulk = result.current.updateContact('a', { owner_id: 'C' }, { shouldSend: () => true })
+    })
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0))
+    })
+    expect(updates).toBe(1)
+    first.resolve({ data: contact({ id: 'a', owner_id: 'B' }), error: null })
+    await act(async () => {
+      await bulk
+    })
+    expect(updates).toBe(2)
+    await waitFor(() => expect(result.current.contacts.find((r) => r.id === 'a')?.owner_id).toBe('C'))
   })
 })

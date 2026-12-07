@@ -20,6 +20,7 @@ import type {
 } from '@/types/database'
 import { CRM_ROW_MISSING_MESSAGE, CrmUpdateSkipped, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
 import { claimWrite, failWrite, succeedWrite } from '@/lib/crm/pendingWrites'
+import { sendRowUpdate } from '@/lib/crm/rowUpdateQueue'
 
 /**
  * 活動を読む上限。10,000 件までを手元に持ち、見方・絞り込みは手元の全件に対して行う。
@@ -440,47 +441,55 @@ export function useCrmActivities({
       }
       // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）。
       // 状況から作り直した完了・完了した時刻と、関連先から作り直した取引先も、一緒に戻す
-      const previous: Partial<CrmActivity> = {}
-      for (const key of keys) (previous as Record<string, unknown>)[key] = current[key as keyof CrmActivity]
-      if ('status' in patch) {
-        previous.is_closed = current.is_closed
-        previous.completed_at = current.completed_at
-      }
       const relationChanged = RELATION_KEYS.some((k) => k in patch)
-      if (relationChanged) previous.account_id = current.account_id
+      const previousOf = (base: CrmActivity) => {
+        const previous: Partial<CrmActivity> = {}
+        for (const key of keys) (previous as Record<string, unknown>)[key] = base[key as keyof CrmActivity]
+        if ('status' in patch) {
+          previous.is_closed = base.is_closed
+          previous.completed_at = base.completed_at
+        }
+        if (relationChanged) previous.account_id = base.account_id
+        return previous
+      }
 
       const statuses = statusesNow()
       const now = localTimestamp()
       // 並び（作った新しい順）は変えない。直した行をその場で差し替える（未完了の一覧は、完了にすると外れ、戻すと入る）
       // 手元へ入れた行（入れられたときだけ、失敗で戻す値を覚える）
       const appliedRef: { row: CrmActivity | null } = { row: null }
-      replaceRow(id, (r) => {
-        const next = withDerivedActivity(r, patch, statuses, now)
-        if (relationChanged) {
-          const account = accountOf(next)
-          // 責任者を外しただけで他に関連先が無いときは、いまの取引先を残す（DB と同じ）
-          next.account_id = account ?? (r.who_contact_id && !next.who_contact_id && !next.what_account_id && !next.what_opportunity_id ? r.account_id : null)
-        }
-        const row = { ...next, updated_at: now }
-        appliedRef.row = row
-        return row
+      let writeToken: number | null = null
+      const applyOptimistic = () => {
+        replaceRow(id, (r) => {
+          const next = withDerivedActivity(r, patch, statuses, now)
+          if (relationChanged) {
+            const account = accountOf(next)
+            // 責任者を外しただけで他に関連先が無いときは、いまの取引先を残す（DB と同じ）
+            next.account_id = account ?? (r.who_contact_id && !next.who_contact_id && !next.what_account_id && !next.what_opportunity_id ? r.account_id : null)
+          }
+          const row = { ...next, updated_at: now }
+          appliedRef.row = row
+          writeToken = claimWrite('crm_activities', id, previousOf(r))
+          return row
+        })
+      }
+      const revert = () => {
+        if (writeToken === null) return
+        const back = failWrite<CrmActivity>('crm_activities', id, writeToken)
+        replaceRow(id, (r) => ({ ...r, ...back }))
+      }
+
+      // 同じ行の前の保存の返事を待ってから送る。まとめて変更は送る直前に確かめてから手元へ入れる
+      const { data: updated, error: err } = await sendRowUpdate({
+        key: `crm_activities:${id}`,
+        shouldSend,
+        apply: applyOptimistic,
+        revert,
+        send: () => supabase.from('crm_activities').update(patch).eq('id', id).select('*').single(),
       })
 
-      // 同じ行への保存が重なったとき、失敗で戻す値を送った順で決める（値の見比べでは同じ値の後の保存を消す）
-      const writeToken = appliedRef.row ? claimWrite('crm_activities', id, previous) : null
-
-      const { data: updated, error: err } = await supabase
-        .from('crm_activities')
-        .update(patch)
-        .eq('id', id)
-        .select('*')
-        .single()
-
       if (err) {
-        if (writeToken !== null) {
-          const back = failWrite<CrmActivity>('crm_activities', id, writeToken)
-          replaceRow(id, (r) => ({ ...r, ...back }))
-        }
+        revert()
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
       }
       if (writeToken !== null) succeedWrite('crm_activities', id, writeToken)

@@ -11,6 +11,7 @@ import { localTimestamp } from '@/lib/crm/time'
 import type { CrmAccount, CrmAccountInsert, CrmAccountUpdate, CrmContact } from '@/types/database'
 import { CRM_ROW_MISSING_MESSAGE, CrmUpdateSkipped, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
 import { claimWrite, failWrite, succeedWrite } from '@/lib/crm/pendingWrites'
+import { sendRowUpdate } from '@/lib/crm/rowUpdateQueue'
 
 /**
  * 取引先を読む上限。5,000 件までを手元に持ち、検索・絞り込みは手元の全件に対して行う。
@@ -211,36 +212,44 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
         throw new CrmUpdateSkipped()
       }
       // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）
-      const previous: Partial<CrmAccount> = {}
-      for (const key of keys) (previous as Record<string, unknown>)[key] = current[key as keyof CrmAccount]
+      const previousOf = (base: CrmAccount) => {
+        const previous: Partial<CrmAccount> = {}
+        for (const key of keys) (previous as Record<string, unknown>)[key] = base[key as keyof CrmAccount]
+        return previous
+      }
 
       const now = localTimestamp()
       // 手元へ入れた行（入れられたときだけ、失敗で戻す値を覚える）
       const appliedRef: { row: CrmAccount | null } = { row: null }
       // 直した行は先頭へ（読み込みの並び＝updated_at の新しい順に合わせる）
-      patchList((rows) => {
-        const target = rows.find((r) => r.id === id)
-        if (!target) return rows
-        const next = { ...target, ...patch, updated_at: now } as CrmAccount
-        appliedRef.row = next
-        return [next, ...rows.filter((r) => r.id !== id)]
+      let writeToken: number | null = null
+      const applyOptimistic = () => {
+        patchList((rows) => {
+          const target = rows.find((r) => r.id === id)
+          if (!target) return rows
+          const next = { ...target, ...patch, updated_at: now } as CrmAccount
+          appliedRef.row = next
+          writeToken = claimWrite('crm_accounts', id, previousOf(target))
+          return [next, ...rows.filter((r) => r.id !== id)]
+        })
+      }
+      const revert = () => {
+        if (writeToken === null) return
+        const back = failWrite<CrmAccount>('crm_accounts', id, writeToken)
+        patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...back } : r)))
+      }
+
+      // 同じ行の前の保存の返事を待ってから送る。まとめて変更は送る直前に確かめてから手元へ入れる
+      const { data: updated, error: err } = await sendRowUpdate({
+        key: `crm_accounts:${id}`,
+        shouldSend,
+        apply: applyOptimistic,
+        revert,
+        send: () => supabase.from('crm_accounts').update(patch).eq('id', id).select('*').single(),
       })
 
-      // 同じ行への保存が重なったとき、失敗で戻す値を送った順で決める（値の見比べでは同じ値の後の保存を消す）
-      const writeToken = appliedRef.row ? claimWrite('crm_accounts', id, previous) : null
-
-      const { data: updated, error: err } = await supabase
-        .from('crm_accounts')
-        .update(patch)
-        .eq('id', id)
-        .select('*')
-        .single()
-
       if (err) {
-        if (writeToken !== null) {
-          const back = failWrite<CrmAccount>('crm_accounts', id, writeToken)
-          patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...back } : r)))
-        }
+        revert()
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
       }
       if (writeToken !== null) succeedWrite('crm_accounts', id, writeToken)

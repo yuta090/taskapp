@@ -18,6 +18,7 @@ import type {
 } from '@/types/database'
 import { CRM_ROW_MISSING_MESSAGE, CrmUpdateSkipped, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
 import { claimWrite, failWrite, succeedWrite } from '@/lib/crm/pendingWrites'
+import { resetRowUpdateQueuesForTest, sendRowUpdate } from '@/lib/crm/rowUpdateQueue'
 
 /**
  * 商談を読む上限。10,000 件までを手元に持ち、見方・検索・絞り込みは手元の全件に対して行う。
@@ -67,64 +68,9 @@ function mergeStageDerived(
   return next
 }
 
-/**
- * 同じ商談への更新を、操作した順に 1 件ずつ送るための待ち列（商談の id ごと）。
- * 並べて送ると DB で処理の順が入れ替わることがある。たとえばフェーズ変更の保存中に直した確度が先に保存され、
- * あとから処理されたフェーズ変更のトリガーが確度をフェーズの既定へ戻す。
- * 一覧と右パネルなど、複数の画面がこのフックを使っても同じ列に並ぶよう、モジュールで 1 つだけ持つ。
- */
-const updateQueues = new Map<string, Promise<boolean>>()
-
-/**
- * 待ち列に残っている更新の数。0 でないあいだは、再読み込み・タブを閉じる前にブラウザの確認を出す。
- * 送る前の更新はメモリにしか無く、ページを離れると消える（画面には保存済みに見えていても DB に届かない）
- */
-let pendingUpdates = 0
-
-function handleBeforeUnload(e: BeforeUnloadEvent) {
-  e.preventDefault()
-  e.returnValue = ''
-}
-
-function trackPending(delta: 1 | -1) {
-  if (typeof window === 'undefined') return
-  const before = pendingUpdates
-  pendingUpdates = Math.max(0, pendingUpdates + delta)
-  if (before === 0 && pendingUpdates > 0) window.addEventListener('beforeunload', handleBeforeUnload)
-  if (before > 0 && pendingUpdates === 0) window.removeEventListener('beforeunload', handleBeforeUnload)
-}
-
-/** テスト用: 前のテストで返事の来ない更新が列を塞がないよう空にする */
+/** テスト用: 前のテストで返事の来ない更新が列を塞がないよう空にする（待ち列は CRM の表で共通） */
 export function resetOpportunityUpdateQueuesForTest(): void {
-  updateQueues.clear()
-  if (pendingUpdates > 0 && typeof window !== 'undefined') window.removeEventListener('beforeunload', handleBeforeUnload)
-  pendingUpdates = 0
-}
-
-/** 返事にエラーが入っていない（supabase はエラーでも reject しないので中を見る） */
-const responseOk = (r: unknown) => !(r && typeof r === 'object' && 'error' in r && (r as { error: unknown }).error)
-
-/** send には、同じ行の前の保存が通ったか（初めてなら true）を渡す */
-function enqueueUpdate<T>(id: string, send: (prevOk: boolean) => PromiseLike<T>): Promise<T> {
-  const prev = updateQueues.get(id) ?? Promise.resolve(true)
-  trackPending(1)
-  // 前の更新が失敗しても、続く更新は送る（送るかどうかは send が決める）
-  const run = prev.then((ok) => send(ok))
-  const tail = run.then(
-    (r) => {
-      trackPending(-1)
-      return responseOk(r)
-    },
-    () => {
-      trackPending(-1)
-      return false
-    }
-  )
-  updateQueues.set(id, tail)
-  void tail.then(() => {
-    if (updateQueues.get(id) === tail) updateQueues.delete(id)
-  })
-  return run
+  resetRowUpdateQueuesForTest()
 }
 
 /** 空欄を null にして保存する、任意の文字の項目（商談名 name は別に扱う） */
@@ -392,28 +338,15 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
         patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...back } : r)))
       }
 
-      // まとめて変更から呼ばれたときは、待ち列から出て送る直前まで手元へ入れない。先に入れると、
-      // この変更で絞り込みから外れた行と、待つ間に利用者が検索で外した行を見分けられない（前者は送り、後者は送らない）。
-      // 1 件ずつの保存は、押したらすぐ出す
-      if (!shouldSend) applyOptimistic()
-      let response: Awaited<ReturnType<typeof sendUpdate>>
-      const sendUpdate = () => supabase.from('crm_opportunities').update(patch).eq('id', id).select('*').single()
-      try {
-        response = await enqueueUpdate(id, (prevOk) => {
-          if (shouldSend) {
-            // 前の保存の返事を待つ間に、まとめて変更がやめていた・行が対象から外れていたら送らない。
-            // 前の保存が失敗したときも送らない（失敗で戻った値では、もう絞り込みに合わない行を選んだかもしれない。
-            // 戻した一覧が選択へ届くより先に、ここへ来る）
-            if (!prevOk || !shouldSend()) throw new CrmUpdateSkipped()
-            applyOptimistic()
-          }
-          return sendUpdate()
-        })
-      } catch (skipped) {
-        revert()
-        throw skipped
-      }
-      const { data: updated, error: err } = response
+      // 同じ商談の前の保存の返事を待ってから送る（並べて送ると、フェーズ変更のトリガーが後から確度を戻すなど
+      // DB で順が入れ替わる）。まとめて変更は送る直前に確かめてから手元へ入れる
+      const { data: updated, error: err } = await sendRowUpdate({
+        key: `crm_opportunities:${id}`,
+        shouldSend,
+        apply: applyOptimistic,
+        revert,
+        send: () => supabase.from('crm_opportunities').update(patch).eq('id', id).select('*').single(),
+      })
 
       if (err) {
         revert()

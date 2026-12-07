@@ -1,5 +1,5 @@
 import React from 'react'
-import { describe, it, expect, vi } from 'vitest'
+import { beforeEach, describe, it, expect, vi } from 'vitest'
 import { renderHook, waitFor, act } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
@@ -16,6 +16,10 @@ vi.mock('@/lib/supabase/cached-auth', () => ({
 }))
 
 import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
+import { resetRowUpdateQueuesForTest } from '@/lib/crm/rowUpdateQueue'
+
+// 前のテストで返事の来ない保存が、同じ行の待ち列を塞がないよう空にする
+beforeEach(() => resetRowUpdateQueuesForTest())
 import { CrmUpdateSkipped } from '@/lib/crm/bulkUpdate'
 
 const SPACE = 'space-1'
@@ -257,10 +261,13 @@ describe('useCrmAccounts — 直す・アーカイブ・消す（楽観的）', 
       p1 = result.current.updateAccount('a', { name: '名前を直した' })
       p2 = result.current.updateAccount('a', { phone: '03-1111-2222' })
     })
-    await waitFor(() => expect(resolvers).toHaveLength(2))
-    // 1 つ目の通信が先に返る。返ってきた行は「名前だけ直した」時点の古い電話を持っている
+    // 同じ行の保存は順に送る（2 つ目は 1 つ目の返事を待つ）。手元の表示は 2 つとも先に入る
+    await waitFor(() => expect(resolvers).toHaveLength(1))
+    expect(result.current.accounts[0].phone).toBe('03-1111-2222')
+    // 1 つ目の通信が返る。返ってきた行は「名前だけ直した」時点の古い電話を持っている
     resolvers[0]({ data: account({ id: 'a', name: '名前を直した', phone: null, updated_at: '2031-01-01T00:00:00+09:00' }), error: null })
     await act(async () => { await p1 })
+    await waitFor(() => expect(resolvers).toHaveLength(2))
     await waitFor(() => expect(result.current.accounts[0].updated_at).toBe('2031-01-01T00:00:00+09:00'))
     expect(result.current.accounts[0].phone).toBe('03-1111-2222')
     resolvers[1]({ data: account({ id: 'a', name: '名前を直した', phone: '03-1111-2222', phone_digits: '0311112222' }), error: null })
@@ -499,14 +506,18 @@ describe('useCrmAccounts — 同じ行の変更が重なったとき', () => {
       b.catch(() => {})
     })
     await waitFor(() => expect(updates).toBe(1))
-    await act(async () => {
-      await result.current.updateAccount('a', { owner_id: 'C' })
+    // あとの変更は前の返事を待ってから送られる（順に送る）
+    let later: Promise<void> | undefined
+    act(() => {
+      later = result.current.updateAccount('a', { owner_id: 'C' })
     })
     first.resolve({ data: null, error: new Error('boom') })
     await act(async () => {
       await expect(b).rejects.toThrow('boom')
+      await later
     })
-    expect(result.current.accounts[0].owner_id).toBe('C')
+    expect(updates).toBe(2)
+    await waitFor(() => expect(result.current.accounts[0].owner_id).toBe('C'))
   })
 })
 
@@ -531,13 +542,17 @@ describe('useCrmAccounts — 同じ行の変更が重なったとき（同じ値
       b.catch(() => {})
     })
     await waitFor(() => expect(updates).toBe(1))
-    await act(async () => {
-      await result.current.updateAccount('a', { owner_id: 'B' })
+    // あとの変更は前の返事を待ってから送られる（順に送る）
+    let later: Promise<void> | undefined
+    act(() => {
+      later = result.current.updateAccount('a', { owner_id: 'B' })
     })
     first.resolve({ data: null, error: new Error('boom') })
     await act(async () => {
       await expect(b).rejects.toThrow('boom')
+      await later
     })
+    expect(updates).toBe(2)
     expect(result.current.accounts[0].owner_id).toBe('B')
   })
 })
@@ -553,5 +568,40 @@ describe('useCrmAccounts — まとめて変更から呼ぶとき（shouldSend�
     })
     expect(mock.calls.some((c) => hasOp(c, 'update'))).toBe(false)
     expect(result.current.accounts[0].owner_id).toBe('A')
+  })
+})
+
+describe('useCrmAccounts — 同じ行への保存の順番', () => {
+  it('前の保存の返事を待ってから、まとめて変更を送る（並べて送ると、DB で後から確定した前の保存の値が残る）', async () => {
+    const first = deferred()
+    let updates = 0
+    setup((call) => {
+      if (hasOp(call, 'update')) {
+        updates += 1
+        return updates === 1 ? first.promise : { data: account({ id: 'a', owner_id: 'C' }), error: null }
+      }
+      return { data: [account({ id: 'a', owner_id: 'A' })], error: null }
+    })
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(newClient()) })
+    await waitFor(() => expect(result.current.accounts.map((r) => r.id)).toContain('a'))
+
+    act(() => {
+      result.current.updateAccount('a', { owner_id: 'B' }).catch(() => {})
+    })
+    await waitFor(() => expect(updates).toBe(1))
+    let bulk: Promise<void> | undefined
+    act(() => {
+      bulk = result.current.updateAccount('a', { owner_id: 'C' }, { shouldSend: () => true })
+    })
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0))
+    })
+    expect(updates).toBe(1)
+    first.resolve({ data: account({ id: 'a', owner_id: 'B' }), error: null })
+    await act(async () => {
+      await bulk
+    })
+    expect(updates).toBe(2)
+    await waitFor(() => expect(result.current.accounts.find((r) => r.id === 'a')?.owner_id).toBe('C'))
   })
 })

@@ -1,5 +1,5 @@
 import React from 'react'
-import { describe, it, expect, vi } from 'vitest'
+import { beforeEach, describe, it, expect, vi } from 'vitest'
 import { renderHook, waitFor, act } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
@@ -13,6 +13,10 @@ vi.mock('@/lib/supabase/client', () => ({
 }))
 
 import { useCrmActivities, CRM_ACTIVITIES_MAX_ROWS, CRM_OPEN_ACTIVITIES_MAX_ROWS } from '@/lib/hooks/useCrmActivities'
+import { resetRowUpdateQueuesForTest } from '@/lib/crm/rowUpdateQueue'
+
+// 前のテストで返事の来ない保存が、同じ行の待ち列を塞がないよう空にする
+beforeEach(() => resetRowUpdateQueuesForTest())
 
 const SPACE = 'space-1'
 const ORG = 'org-1'
@@ -658,5 +662,40 @@ describe('useCrmActivities — まとめて変更から呼ぶとき（requireRow
     await waitFor(() => expect(mock.calls.length).toBeGreaterThan(0))
     await expect(result.current.updateActivity('missing', { owner_id: 'u2' }, { requireRow: true })).rejects.toThrow('一覧に無い行は変えられません')
     expect(mock.calls.some((c) => hasOp(c, 'update'))).toBe(false)
+  })
+})
+
+describe('useCrmActivities — 同じ行への保存の順番', () => {
+  it('前の保存の返事を待ってから、まとめて変更を送る（並べて送ると、DB で後から確定した前の保存の値が残る）', async () => {
+    const first = deferred()
+    let updates = 0
+    setup((call) => {
+      if (hasOp(call, 'update')) {
+        updates += 1
+        return updates === 1 ? first.promise : { data: act1({ id: 'a', owner_id: 'C' }), error: null }
+      }
+      return { data: [act1({ id: 'a', owner_id: 'A' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.activities.map((r) => r.id)).toContain('a'))
+
+    act(() => {
+      result.current.updateActivity('a', { owner_id: 'B' }).catch(() => {})
+    })
+    await waitFor(() => expect(updates).toBe(1))
+    let bulk: Promise<void> | undefined
+    act(() => {
+      bulk = result.current.updateActivity('a', { owner_id: 'C' }, { shouldSend: () => true })
+    })
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0))
+    })
+    expect(updates).toBe(1)
+    first.resolve({ data: act1({ id: 'a', owner_id: 'B' }), error: null })
+    await act(async () => {
+      await bulk
+    })
+    expect(updates).toBe(2)
+    await waitFor(() => expect(result.current.activities.find((r) => r.id === 'a')?.owner_id).toBe('C'))
   })
 })

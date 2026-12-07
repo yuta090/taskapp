@@ -45,12 +45,16 @@ export function useCrmSelection(visibleIds: readonly string[], { enabled = true 
     setPicked(new Set())
   }, [])
 
-  // 編集できなくなったら、選んでいた行も捨てる（もう一度できるようになっても前の選択を持ち越さない）
-  useEffect(() => {
-    if (enabled) return
-    setSelectMode(false)
-    setPicked(new Set())
-  }, [enabled])
+  // 編集できなくなったら、選んでいた行も捨てる（もう一度できるようになっても前の選択を持ち越さない）。
+  // effect で直すと一度古い選択で描くので、描画中に前の値と比べて直す（React の推奨の形）
+  const [prevEnabled, setPrevEnabled] = useState(enabled)
+  if (prevEnabled !== enabled) {
+    setPrevEnabled(enabled)
+    if (!enabled) {
+      setSelectMode(false)
+      setPicked(new Set())
+    }
+  }
 
   const toggle = useCallback(
     (id: string) => {

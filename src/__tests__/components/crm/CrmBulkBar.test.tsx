@@ -133,7 +133,7 @@ describe('CrmBulkBar', () => {
     // 4 件を送っている間に絞り込みが変わり、e が見えなくなった
     rerender(<CrmBulkBar {...props} selectedIds={['a', 'b', 'c', 'd']} />)
     release()
-    expect(await screen.findByRole('alert')).toHaveTextContent('見えなくなった 1 件は変えていません')
+    expect(await screen.findByRole('alert')).toHaveTextContent('送るのを見送った 1 件は変えていません（対象から外れた・前の保存が失敗したなど）')
     expect(updateOwner).not.toHaveBeenCalledWith('e', 'u1')
     expect(toast.success).toHaveBeenCalledWith('4 件の担当を「佐藤」にしました')
   })
@@ -161,7 +161,7 @@ describe('CrmBulkBar', () => {
     await waitFor(() => expect(updateOwner).toHaveBeenCalledTimes(4))
     unmount()
     release()
-    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('見えなくなった 1 件は変えていません'))
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('送るのを見送った 1 件は変えていません（対象から外れた・前の保存が失敗したなど）'))
     expect(updateOwner).not.toHaveBeenCalledWith('e', 'u1')
     expect(toast.success).toHaveBeenCalledWith('4 件の担当を「佐藤」にしました')
   })

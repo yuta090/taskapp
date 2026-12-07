@@ -111,7 +111,10 @@ export function CrmBulkBar({
       }
       const notes: string[] = []
       if (failed.length > 0) notes.push(`${failed.length} 件は変えられませんでした（${failed[0].message}）`)
-      if (skipped.length > 0) notes.push(`見えなくなった ${skipped.length} 件は変えていません`)
+      // 見送る理由は「絞り込みで見えなくなった」だけでなく「同じ行の前の保存が失敗した」もある
+      if (skipped.length > 0) {
+        notes.push(`送るのを見送った ${skipped.length} 件は変えていません（対象から外れた・前の保存が失敗したなど）`)
+      }
       if (notes.length > 0) {
         // バーが消えていたら、結果を出す場所が無いので toast で知らせる
         if (mounted.current) setFailure(notes.join('。'))
