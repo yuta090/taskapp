@@ -8,6 +8,7 @@ import { toast } from 'sonner'
 import { useCrmInspector } from '@/components/crm/useCrmInspector'
 import { replaceQuery } from '@/components/crm/replaceQuery'
 import { SortHeaderCell } from '@/components/crm/SortHeaderCell'
+import { useCrmListSort } from '@/components/crm/useCrmListSort'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccounts, CRM_ACCOUNTS_MAX_ROWS } from '@/lib/hooks/useCrmAccounts'
@@ -19,7 +20,7 @@ import { CsvExportButton } from '@/components/crm/CsvExportButton'
 import { CRM_SEARCH_DEBOUNCE_MS, isServerSearchQuery, overlayLocalRows } from '@/lib/crm/serverSearch'
 import { filterAccounts, findSimilarAccounts, type OwnerFilter } from '@/lib/crm/accountSearch'
 import { formatMonthDayJst } from '@/lib/crm/time'
-import { formatSort, nextSort, parseSort, sortRows, type SortDir } from '@/lib/crm/listSort'
+import { sortRows, timeSortKey } from '@/lib/crm/listSort'
 import type { CrmAccount } from '@/types/database'
 
 interface AccountsClientProps {
@@ -98,7 +99,7 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
   const [query, setQuery] = useState('')
   const [showArchived, setShowArchived] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(searchParams.get('account'))
-  const [sort, setSort] = useState(() => parseSort(searchParams.get('sort'), SORT_KEYS))
+  const { sort, onSort } = useCrmListSort(SORT_KEYS)
 
   const [draftName, setDraftName] = useState('')
 
@@ -106,15 +107,6 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
     setOwnerFilter(next)
     replaceQuery('owner', next === 'all' ? null : next)
   }, [])
-
-  const onSort = useCallback(
-    (key: (typeof SORT_KEYS)[number], defaultDir: SortDir) => {
-      const next = nextSort(sort, key, defaultDir)
-      setSort(next)
-      replaceQuery('sort', formatSort(next))
-    },
-    [sort]
-  )
 
   const select = useCallback((id: string | null) => {
     setSelectedId(id)
@@ -153,7 +145,7 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
           case 'owner':
             return a.owner_id ? ownerNameById.get(a.owner_id) : null
           case 'updated':
-            return a.updated_at
+            return timeSortKey(a.updated_at)
           default:
             return null
         }
@@ -308,7 +300,7 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
       )}
 
       {/* 一覧のヘッダー */}
-      <div className={`${GRID} h-8 border-b border-gray-200 bg-gray-50 text-[11px] font-medium text-gray-500`}>
+      <div role="row" className={`${GRID} h-8 border-b border-gray-200 bg-gray-50 text-[11px] font-medium text-gray-500`}>
         <SortHeaderCell label="取引先名" sortKey="name" defaultDir="asc" sort={sort} onSort={onSort} />
         <SortHeaderCell label="番号" sortKey="number" defaultDir="asc" sort={sort} onSort={onSort} className="hidden md:block" />
         <SortHeaderCell label="電話" sortKey="phone" defaultDir="asc" sort={sort} onSort={onSort} className="hidden md:block" />

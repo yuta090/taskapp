@@ -60,3 +60,13 @@ export function sortRows<T>(rows: readonly T[], sort: CrmSort | null, valueOf: (
     })
     .map((e) => e.row)
 }
+
+/**
+ * 日時（created_at・updated_at）を並べ替え用の数にする。文字のまま比べると、
+ * 小数秒の桁数やタイムゾーンの書き方の違いで前後が逆になる。読めない値は空（末尾）にする
+ */
+export function timeSortKey(iso: string | null | undefined): number | null {
+  if (!iso) return null
+  const t = Date.parse(iso)
+  return Number.isNaN(t) ? null : t
+}

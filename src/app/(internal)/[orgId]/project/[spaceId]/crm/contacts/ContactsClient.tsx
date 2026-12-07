@@ -9,6 +9,7 @@ import { AccountPicker } from '@/components/crm/AccountPicker'
 import { useCrmInspector } from '@/components/crm/useCrmInspector'
 import { replaceQuery } from '@/components/crm/replaceQuery'
 import { SortHeaderCell } from '@/components/crm/SortHeaderCell'
+import { useCrmListSort } from '@/components/crm/useCrmListSort'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
@@ -22,7 +23,7 @@ import { CRM_SEARCH_DEBOUNCE_MS, isServerSearchQuery, matchingAccountIds, overla
 import type { OwnerFilter } from '@/lib/crm/accountSearch'
 import { filterContacts, kanaOf } from '@/lib/crm/contactSearch'
 import { formatMonthDayJst } from '@/lib/crm/time'
-import { formatSort, nextSort, parseSort, sortRows, type SortDir } from '@/lib/crm/listSort'
+import { sortRows, timeSortKey } from '@/lib/crm/listSort'
 import type { CrmContact } from '@/types/database'
 
 interface ContactsClientProps {
@@ -116,7 +117,7 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
   const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>(initialOwner && initialOwner !== '' ? initialOwner : 'all')
   const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState<string | null>(searchParams.get('contact'))
-  const [sort, setSort] = useState(() => parseSort(searchParams.get('sort'), SORT_KEYS))
+  const { sort, onSort } = useCrmListSort(SORT_KEYS)
 
   const [draftLastName, setDraftLastName] = useState('')
   const [draftAccountId, setDraftAccountId] = useState<string | null>(null)
@@ -127,15 +128,6 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
     setOwnerFilter(next)
     replaceQuery('owner', next === 'all' ? null : next)
   }, [])
-
-  const onSort = useCallback(
-    (key: (typeof SORT_KEYS)[number], defaultDir: SortDir) => {
-      const next = nextSort(sort, key, defaultDir)
-      setSort(next)
-      replaceQuery('sort', formatSort(next))
-    },
-    [sort]
-  )
 
   const select = useCallback((id: string | null) => {
     setSelectedId(id)
@@ -187,7 +179,7 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
           case 'owner':
             return c.owner_id ? ownerNameById.get(c.owner_id) : null
           case 'updated':
-            return c.updated_at
+            return timeSortKey(c.updated_at)
           default:
             return null
         }
@@ -335,6 +327,7 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
 
       {/* 一覧のヘッダー */}
       <div
+        role="row"
         data-testid="crm-contacts-header"
         className={`${GRID} h-8 border-b border-gray-200 bg-gray-50 text-2xs font-medium text-gray-500`}
       >

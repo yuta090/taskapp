@@ -8,6 +8,7 @@ import { toast } from 'sonner'
 import { useCrmInspector } from '@/components/crm/useCrmInspector'
 import { replaceQuery } from '@/components/crm/replaceQuery'
 import { SortHeaderCell } from '@/components/crm/SortHeaderCell'
+import { useCrmListSort } from '@/components/crm/useCrmListSort'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmLeads, CRM_LEADS_MAX_ROWS } from '@/lib/hooks/useCrmLeads'
@@ -22,7 +23,7 @@ import type { OwnerFilter } from '@/lib/crm/accountSearch'
 import { isLeadUntouched, LEAD_UNTOUCHED_LABEL } from '@/lib/crm/followUp'
 import { filterLeads, filterLeadsByQuery, LEAD_STATUS_VIEWS, type LeadStatusView } from '@/lib/crm/leadSearch'
 import { formatMonthDayJst } from '@/lib/crm/time'
-import { formatSort, nextSort, parseSort, sortRows, type SortDir } from '@/lib/crm/listSort'
+import { sortRows, timeSortKey } from '@/lib/crm/listSort'
 import type { CrmLead } from '@/types/database'
 
 interface LeadsClientProps {
@@ -114,7 +115,7 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
   // 検索欄は、読み込みの上限を超えた space にだけ出す（上限内は今までどおり、検索欄なし）
   const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState<string | null>(searchParams.get('lead'))
-  const [sort, setSort] = useState(() => parseSort(searchParams.get('sort'), SORT_KEYS))
+  const { sort, onSort } = useCrmListSort(SORT_KEYS)
 
   // リードの読み込みは自分のチェックの確認を待たない（権限が無ければ RLS が 0 件を返す）。同じ階層で並べて始める
   const { meId } = useCrmPermissions(orgId, spaceId)
@@ -144,15 +145,6 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
     setIncludeConverted(next)
     replaceQuery('converted', next ? '1' : null)
   }, [])
-
-  const onSort = useCallback(
-    (key: (typeof SORT_KEYS)[number], defaultDir: SortDir) => {
-      const next = nextSort(sort, key, defaultDir)
-      setSort(next)
-      replaceQuery('sort', formatSort(next))
-    },
-    [sort]
-  )
 
   const select = useCallback((id: string | null) => {
     setSelectedId(id)
@@ -215,7 +207,7 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
         case 'owner':
           return l.owner_id ? ownerNameById.get(l.owner_id) : null
         case 'created':
-          return l.created_at
+          return timeSortKey(l.created_at)
         default:
           return null
       }
@@ -383,6 +375,7 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
 
       {/* 一覧のヘッダー */}
       <div
+        role="row"
         data-testid="crm-leads-header"
         className={`${GRID} h-8 border-b border-gray-200 bg-gray-50 text-2xs font-medium text-gray-500`}
       >

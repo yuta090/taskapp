@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatSort, nextSort, parseSort, sortRows } from '@/lib/crm/listSort'
+import { formatSort, nextSort, parseSort, sortRows, timeSortKey } from '@/lib/crm/listSort'
 
 const KEYS = ['name', 'amount', 'updated'] as const
 
@@ -72,5 +72,28 @@ describe('sortRows', () => {
   it('文字の中の数字は数の大きさで並べる（案件2 < 案件10）', () => {
     const items = [{ n: '案件10' }, { n: '案件2' }]
     expect(sortRows(items, { key: 'n', dir: 'asc' }, (r) => r.n).map((r) => r.n)).toEqual(['案件2', '案件10'])
+  })
+})
+
+describe('timeSortKey', () => {
+  it('小数秒の桁数が違っても、時刻どおりに並ぶ（文字のままだと逆になる）', () => {
+    const a = '2026-12-07T01:00:00.1012+00:00'
+    const b = '2026-12-07T01:00:00.12+00:00'
+    expect(timeSortKey(b)!).toBeGreaterThan(timeSortKey(a)!)
+    const rows = [{ t: a }, { t: b }]
+    expect(sortRows(rows, { key: 'updated', dir: 'desc' }, (r) => timeSortKey(r.t)).map((r) => r.t)).toEqual([b, a])
+  })
+
+  it('+09:00 表記と UTC 表記が混ざっても、時刻どおり', () => {
+    // 10:00+09:00 は 01:00Z。01:30Z はその 30 分あと
+    expect(timeSortKey('2026-12-07T10:00:00+09:00')).toBe(timeSortKey('2026-12-07T01:00:00Z'))
+    expect(timeSortKey('2026-12-07T01:30:00Z')!).toBeGreaterThan(timeSortKey('2026-12-07T10:00:00+09:00')!)
+  })
+
+  it('null・空・読めない文字は null（並べ替えでは末尾）', () => {
+    expect(timeSortKey(null)).toBeNull()
+    expect(timeSortKey(undefined)).toBeNull()
+    expect(timeSortKey('')).toBeNull()
+    expect(timeSortKey('あいうえお')).toBeNull()
   })
 })

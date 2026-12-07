@@ -26,11 +26,13 @@ export function SortHeaderCell<K extends string>({
 }) {
   const active = sort?.key === sortKey
   const ariaSort = active ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'
+  const buttonLabel = active ? `${label}（${sort.dir === 'asc' ? '昇順' : '降順'}で並べています）` : `${label}で並べ替え`
   const Icon = active && sort.dir === 'asc' ? CaretUp : CaretDown
   return (
     <span role="columnheader" aria-sort={ariaSort} className={`min-w-0 ${className}`}>
       <button
         type="button"
+        aria-label={buttonLabel}
         data-testid={`crm-sort-${sortKey}`}
         onClick={() => onSort(sortKey, defaultDir)}
         className={`flex w-full min-w-0 items-center gap-0.5 hover:text-gray-900 transition-colors ${

@@ -492,6 +492,16 @@ describe('OpportunitiesClient — 見出しで並べ替え', () => {
     expect(domRowIds()).toEqual(['p2', 'p1'])
   })
 
+  it('見出しのボタンに、並べている向きを伝える aria-label が付く', () => {
+    setup()
+    expect(screen.getByRole('button', { name: '金額で並べ替え' })).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('crm-sort-amount'))
+    expect(screen.getByRole('button', { name: '金額（降順で並べています）' })).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('crm-sort-amount'))
+    expect(screen.getByRole('button', { name: '金額（昇順で並べています）' })).toBeInTheDocument()
+    expect(screen.getByTestId('crm-opportunities-header')).toHaveAttribute('role', 'row')
+  })
+
   it('並べ替えても件数と合計は変わらない', () => {
     setup()
     fireEvent.click(screen.getByTestId('crm-sort-amount'))

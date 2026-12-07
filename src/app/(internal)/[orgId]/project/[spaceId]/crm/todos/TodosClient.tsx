@@ -9,6 +9,7 @@ import { useCrmInspector } from '@/components/crm/useCrmInspector'
 import { CsvExportButton } from '@/components/crm/CsvExportButton'
 import { replaceQuery } from '@/components/crm/replaceQuery'
 import { SortHeaderCell } from '@/components/crm/SortHeaderCell'
+import { useCrmListSort } from '@/components/crm/useCrmListSort'
 import { offerNextTodo } from '@/components/crm/offerNextTodo'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
@@ -23,7 +24,7 @@ import type { OwnerFilter } from '@/lib/crm/accountSearch'
 import { TODO_GROUPS, formatDueMonthDay, groupTodosByDue } from '@/lib/crm/activityFields'
 import { todayJstYmd } from '@/lib/crm/followUp'
 import { NEXT_TODO_SUBJECT } from '@/lib/crm/nextTodo'
-import { formatSort, nextSort, parseSort, sortRows, type SortDir } from '@/lib/crm/listSort'
+import { sortRows } from '@/lib/crm/listSort'
 import type { CrmActivity } from '@/types/database'
 
 interface TodosClientProps {
@@ -171,7 +172,7 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
   const [statusView, setStatusView] = useState<StatusView>(searchParams.get('status') === 'done' ? 'done' : 'open')
   const [selectedId, setSelectedId] = useState<string | null>(searchParams.get('todo'))
   const [draftSubject, setDraftSubject] = useState('')
-  const [sort, setSort] = useState(() => parseSort(searchParams.get('sort'), SORT_KEYS))
+  const { sort, onSort } = useCrmListSort(SORT_KEYS)
 
   const changeOwnerFilter = useCallback((next: OwnerFilter) => {
     setOwnerFilter(next)
@@ -181,14 +182,6 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
     setStatusView(next)
     replaceQuery('status', next === 'open' ? null : next)
   }, [])
-  const onSort = useCallback(
-    (key: (typeof SORT_KEYS)[number], defaultDir: SortDir) => {
-      const next = nextSort(sort, key, defaultDir)
-      setSort(next)
-      replaceQuery('sort', formatSort(next))
-    },
-    [sort]
-  )
   const select = useCallback((id: string | null) => {
     setSelectedId(id)
     replaceQuery('todo', id)
@@ -409,6 +402,7 @@ export function TodosClient({ orgId, spaceId }: TodosClientProps) {
 
       {/* 一覧のヘッダー */}
       <div
+        role="row"
         data-testid="crm-todos-header"
         className={`${GRID} h-8 pl-12 border-b border-gray-200 bg-gray-50 text-2xs font-medium text-gray-500`}
       >
