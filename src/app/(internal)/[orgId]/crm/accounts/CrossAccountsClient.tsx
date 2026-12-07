@@ -168,7 +168,7 @@ function CompanyRow({
 }
 
 export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
-  const { status, companies, hasError, isLoadingMore, truncated, mineStatus, retry } = useCrmCrossAccounts(orgId)
+  const { status, companies, hasError, isLoadingMore, truncated, mineStatus, spacesPaused, retry } = useCrmCrossAccounts(orgId)
   const [query, setQuery] = useState('')
   const visible = useMemo(() => filterCompanies(companies, query), [companies, query])
 
@@ -277,7 +277,7 @@ export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
           <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto">
             {status === 'loading' ? (
               <div aria-busy="true">
-                {mineStatus === 'paused' && <p className="px-4 py-2 text-xs text-gray-500">{WAITING_MESSAGE}</p>}
+                {(mineStatus === 'paused' || spacesPaused) && <p className="px-4 py-2 text-xs text-gray-500">{WAITING_MESSAGE}</p>}
                 {Array.from({ length: SKELETON_ROWS }).map((_, i) => (
                   <div key={i} className="h-11 border-b border-gray-100 px-4 flex items-center">
                     <div className="h-3 w-48 rounded bg-gray-100" />

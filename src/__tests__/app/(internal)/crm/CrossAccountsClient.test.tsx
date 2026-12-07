@@ -177,6 +177,12 @@ describe('CrossAccountsClient', () => {
     expect(screen.queryByText('接続を待っています')).toBeNull()
   })
 
+  it('読み込み中でプロジェクト情報の取得が保留中（spacesPaused）のときも「接続を待っています」を出す（codex 17 回目）', () => {
+    mocks.cross.mockReturnValue({ status: 'loading', companies: [], hasError: false, spaceCount: 0, mineStatus: 'confirmed', spacesPaused: true, retry })
+    render(<CrossAccountsClient orgId="org1" />)
+    expect(screen.getByText('接続を待っています')).toBeInTheDocument()
+  })
+
   it('初回の確認の失敗（status が error）では、失敗の案内を重ねて出さない（読み直すは 1 つ）', () => {
     mocks.cross.mockReturnValue({ status: 'error', companies: [], hasError: false, spaceCount: 0, mineStatus: 'failed', retry })
     render(<CrossAccountsClient orgId="org1" />)

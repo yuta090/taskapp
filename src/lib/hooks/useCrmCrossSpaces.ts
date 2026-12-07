@@ -63,7 +63,7 @@ export function useCrmCrossSpaces(
   const queryClient = useQueryClient()
   const queryKey = crmQueryKeys.crossSpaces(orgId ?? '', ids)
   const keyHash = hashKey(queryKey)
-  const { data, isLoadingError, isError, refetch } = useQuery<CrossSpaceRow[]>({
+  const { data, isLoadingError, isError, fetchStatus, refetch } = useQuery<CrossSpaceRow[]>({
     queryKey,
     queryFn: async () => {
       const { data: rows, error } = await supabase.from('spaces').select('id, name, org_id, archived_at').in('id', ids)
@@ -72,7 +72,7 @@ export function useCrmCrossSpaces(
     },
     enabled: active,
     // epoch があるときの取得は、下の effect が epoch 以後に始まるように起こす（自動の再取得で古い取得に相乗りしない）
-    ...(withEpoch ? { refetchOnMount: false as const, refetchOnWindowFocus: false as const } : {}),
+    ...(withEpoch ? { refetchOnMount: false as const, refetchOnWindowFocus: false as const, refetchOnReconnect: false as const } : {}),
   })
 
   // epoch が進んだ・組み合わせが変わったとき、epoch 以後に始まった取得にする
@@ -131,11 +131,15 @@ export function useCrmCrossSpaces(
     return map
   }, [active, shown, orgId])
 
+  // 取得の最中・保留中は、前の失敗を引きずらない（失敗は、止まっていて今の epoch の取得が失敗のときだけ）
+  const idle = fetchStatus === 'idle'
   return {
     info,
-    isLoadingError: active && (withEpoch ? !!fresh && !fresh.ok : isLoadingError),
-    /** 最新の epoch 以後の取得が失敗した（epoch なしでは、取得の失敗。手元の値が残っていても true） */
-    isError: active && (withEpoch ? !!fresh && !fresh.ok : isError),
+    isLoadingError: active && (withEpoch ? idle && !!fresh && !fresh.ok : isLoadingError),
+    /** 止まっていて、最新の epoch 以後の取得が失敗した（epoch なしでは、取得の失敗。手元の値が残っていても true） */
+    isError: active && (withEpoch ? idle && !!fresh && !fresh.ok : isError),
+    /** 取得が保留中（オフラインなど。再接続を待っている） */
+    isPaused: active && fetchStatus === 'paused',
     /** info は、直前に確認した表（現在の組み合わせは、epoch 以後に始まった取得がまだ成功していない） */
     isPlaceholder,
   }

@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { focusManager, useIsRestoring, useQueries, useQueryClient } from '@tanstack/react-query'
+import { focusManager, onlineManager, useIsRestoring, useQueries, useQueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
@@ -101,6 +101,13 @@ export function useCrmCrossAccounts(orgId: string | null) {
     if (!confirming) return
     return focusManager.subscribe((focused) => {
       if (focused) advanceEpoch()
+    })
+  }, [confirming, advanceEpoch])
+  // 再接続（offline→online）でも epoch を進める（staleTime の内側でも権限を取り直す。自動の再取得は止めて epoch 側にそろえる）
+  useEffect(() => {
+    if (!confirming) return
+    return onlineManager.subscribe((online) => {
+      if (online) advanceEpoch()
     })
   }, [confirming, advanceEpoch])
   const mineSettled = useSettledFetch(queryClient, mineKey)
@@ -232,6 +239,8 @@ export function useCrmCrossAccounts(orgId: string | null) {
     spaceCount: targetIds.length,
     /** 権限の確認の状態（今の epoch の取得だけで決まる。failed・checking の間、一覧は直前に確認できた内容のまま） */
     mineStatus,
+    /** プロジェクト情報（space の名前）の取得が保留中（オフラインなど。再接続を待っている） */
+    spacesPaused: spaces.isPaused,
     retry,
   }
 }

@@ -869,6 +869,123 @@ describe('useCrmCrossAccounts — 権限の取得中は確認中として扱う�
   })
 })
 
+describe('useCrmCrossAccounts — 再接続でも epoch を進める・プロジェクト情報の取得中は失敗画面を出さない（codex 17 回目）', () => {
+  const TWO_MIN = 2 * 60 * 1000
+  const reconnect = async () => {
+    await act(async () => {
+      onlineManager.setOnline(false)
+    })
+    await act(async () => {
+      onlineManager.setOnline(true)
+    })
+  }
+  const idsOf = (r: { current: ReturnType<typeof useCrmCrossAccounts> }) =>
+    Array.from(new Set(r.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId)))).sort()
+
+  it('本番と同じ staleTime（2 分）でも、確認直後の再接続で権限を取り直し、チェックが外れたプロジェクトの行が消える', async () => {
+    const mock = setup()
+    const qc = newClient(TWO_MIN)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(idsOf(result)).toEqual(['s1', 's2']))
+    await waitFor(() => expect(result.current.mineStatus).toBe('confirmed'))
+    const before = mock.calls.filter((c) => c.table === 'crm_space_access').length
+
+    mine = [{ space_id: 's1', can_write: false }] // s2 のチェックを取り消された
+    await reconnect()
+    await waitFor(() => expect(idsOf(result)).toEqual(['s1']))
+    // 再接続 1 回で取り直すのは 1 回（二重に取らない）
+    expect(mock.calls.filter((c) => c.table === 'crm_space_access').length).toBe(before + 1)
+  })
+
+  it('再接続の再取得が応答待ちの間は、今の epoch の成功までは confirmed にならない（checking）', async () => {
+    setup()
+    const qc = newClient(TWO_MIN)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.mineStatus).toBe('confirmed'))
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+
+    const gate = deferred()
+    holdMine = gate.promise
+    await reconnect()
+    await waitFor(() => expect(result.current.mineStatus).toBe('checking'))
+    holdMine = null
+    gate.resolve()
+    await waitFor(() => expect(result.current.mineStatus).toBe('confirmed'))
+  })
+
+  it('プロジェクト情報の取得に失敗した画面（error）から再接続して再取得を保留している間は、error ではなく loading。応答で一覧', async () => {
+    setup()
+    failSpaces = true
+    const qc = newClient(TWO_MIN)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('error'))
+    failSpaces = false
+
+    const gate = deferred()
+    holdSpaces = gate.promise
+    await reconnect()
+    await waitFor(() => expect(result.current.status).toBe('loading'))
+
+    holdSpaces = null
+    gate.resolve()
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(idsOf(result)).toEqual(['s1', 's2'])
+  })
+
+  it('プロジェクト情報の取得がオフラインで保留中の間は spacesPaused。status は loading で、再接続で一覧になる', async () => {
+    setup()
+    const qc = newClient(TWO_MIN)
+    const gate = deferred()
+    holdSpaces = gate.promise
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.mineStatus).toBe('confirmed'))
+    await act(async () => {
+      onlineManager.setOnline(false)
+    })
+    try {
+      // 取得中のものはそのまま、これから始まる取得が保留になるよう、いったん応答させて取り直す
+      holdSpaces = null
+      gate.resolve()
+      await act(async () => {
+        focusManager.setFocused(false)
+        focusManager.setFocused(true)
+      })
+      await waitFor(() => expect(result.current.spacesPaused).toBe(true))
+      expect(result.current.status).not.toBe('error')
+    } finally {
+      await act(async () => {
+        onlineManager.setOnline(true)
+      })
+    }
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(result.current.spacesPaused).toBe(false)
+  })
+
+  it('確認済みのプロジェクト情報があれば、再取得が失敗していても取得中は一覧を出したまま（失敗画面にしない）', async () => {
+    setup()
+    const qc = newClient(TWO_MIN)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    failSpaces = true
+    await act(async () => {
+      focusManager.setFocused(false)
+      focusManager.setFocused(true)
+    })
+    await waitFor(() => expect(result.current.status).toBe('error'))
+    failSpaces = false
+
+    const gate = deferred()
+    holdSpaces = gate.promise
+    await reconnect()
+    await waitFor(() => expect(result.current.status).not.toBe('error'))
+    expect(idsOf(result)).toEqual(['s1', 's2'])
+
+    holdSpaces = null
+    gate.resolve()
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+  })
+})
+
 describe('useCrmCrossAccounts — space の名前（アーカイブ）の再確認', () => {
   const spacesOf = (r: { current: ReturnType<typeof useCrmCrossAccounts> }) =>
     Array.from(new Set(r.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId)))).sort()

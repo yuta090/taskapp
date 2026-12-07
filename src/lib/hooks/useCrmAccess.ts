@@ -88,6 +88,8 @@ export function useCrmAccessMine(
       ? {
           refetchOnMount: fetchOnMountByCaller ? (false as const) : ('always' as const),
           refetchOnWindowFocus: fetchOnMountByCaller ? (false as const) : ('always' as const),
+          // 呼び出し側が epoch で取り直す（再接続でも epoch を進める）ので、自動の再取得は二重になるため止める
+          ...(fetchOnMountByCaller ? { refetchOnReconnect: false as const } : {}),
         }
       : {}),
   })
