@@ -1,7 +1,7 @@
 import React, { useEffect } from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderHook, waitFor, act } from '@testing-library/react'
-import { QueryClient, QueryClientProvider, hashKey, focusManager } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, hashKey, focusManager, onlineManager } from '@tanstack/react-query'
 import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client'
 import type { Persister, PersistedClient } from '@tanstack/react-query-persist-client'
 import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
@@ -976,6 +976,61 @@ describe('useCrmCrossAccounts — 基準時刻（epoch）以後に始まった�
     seen.push(idsOf(result.current).join('+'))
     expect(seen).toEqual(['s1'])
     expect(result.current.spaceCount).toBe(1)
+  })
+})
+
+describe('useCrmCrossAccounts — オフライン・保持中の表の更新（codex 10 回目）', () => {
+  const idsOf = (r: ReturnType<typeof useCrmCrossAccounts>) =>
+    Array.from(new Set(r.companies.flatMap((c) => c.entries.map((e) => e.spaceId)))).sort()
+
+  it('オフライン中に LeftNav が始めた権限の取得（paused）があっても、横断画面を開いて再接続すれば一覧まで出る', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    onlineManager.setOnline(false)
+    try {
+      renderHook(() => useCrmAccessMine(ORG), { wrapper: wrap(qc) }) // LeftNav: 先にオフラインのまま取得を始める（paused）
+      await waitFor(() => expect(qc.getQueryCache().find({ queryKey: crmQueryKeys.accessMine(ORG) })?.state.fetchStatus).toBe('paused'))
+      const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+      await new Promise((r) => setTimeout(r, 60))
+      expect(result.current.status).toBe('loading')
+      await act(async () => {
+        onlineManager.setOnline(true)
+      })
+      await waitFor(() => expect(result.current.status).toBe('ready'))
+      expect(idsOf(result.current)).toEqual(['s1', 's2'])
+    } finally {
+      onlineManager.setOnline(true)
+    }
+  })
+
+  it('対象が A+B → A+C に変わって新しい表を待つ間に A をアーカイブしたら、保持中の表の変更でも A の顧客をすぐ外す', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(idsOf(result.current)).toEqual(['s1', 's2']))
+
+    spaceRows = [spaceRow('s1', '営業A', ORG, '2026-12-01T00:00:00Z'), spaceRow('s2', '営業B'), spaceRow('s3', '営業C')] // DB では A がアーカイブ済み
+    const gate = deferred()
+    holdSpaces = gate.promise // 新しい組み合わせ（A+C）の確認を止める
+    mine = [
+      { space_id: 's1', can_write: false },
+      { space_id: 's3', can_write: false },
+    ]
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.accessMine(ORG) })
+    })
+    await new Promise((r) => setTimeout(r, 60))
+    expect(idsOf(result.current)).toEqual(['s1']) // 新しい表を待つ間は、直前に確認した表の A を使う
+
+    // A をアーカイブした（アーカイブの処理は、手元の表の archived_at をその場で書き換える）
+    act(() => {
+      qc.setQueryData(crmQueryKeys.crossSpaces(ORG, ['s1', 's2']), [spaceRow('s1', '営業A', ORG, '2026-12-01T00:00:00Z'), spaceRow('s2', '営業B')])
+    })
+    await waitFor(() => expect(idsOf(result.current)).toEqual([]))
+
+    holdSpaces = null
+    gate.resolve()
+    await waitFor(() => expect(idsOf(result.current)).toEqual(['s3']))
   })
 })
 

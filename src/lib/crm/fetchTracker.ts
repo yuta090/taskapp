@@ -7,6 +7,7 @@
  * - きっかけより後に始まった取得が進行中なら、新しく送らず、その結果を待つ（同じ取得を 2 回送らない）
  * React に依存しない（QueryClient だけに依存する）。
  */
+import { crmQueryKeys } from '@/lib/crm/queryKeys'
 import { isCancelledError, type QueryClient, type QueryKey, type QueryObserverResult, type RefetchOptions } from '@tanstack/react-query'
 
 /** 最後に終わった取得（成功・失敗）。取り消された取得・setQueryData・復元は入らない */
@@ -29,6 +30,11 @@ export interface FetchTracker {
   subscribe(listener: () => void): () => void
 }
 
+/** 追跡するのは、確認に使う権限（mine）とプロジェクト情報（crossSpaces）のキーだけ（ほかの query の結果は持たない） */
+function isTrackedKey(queryKey: QueryKey): boolean {
+  return queryKey[0] === 'crm' && ((queryKey[1] === 'access' && queryKey[2] === 'mine') || queryKey[1] === crmQueryKeys.crossSpacesAll[1])
+}
+
 const trackers = new WeakMap<QueryClient, FetchTracker>()
 
 /** QueryClient ごとに 1 つ。最初に呼んだときから、取得の開始と終了を見る */
@@ -40,7 +46,14 @@ export function getFetchTracker(queryClient: QueryClient): FetchTracker {
   const settled = new Map<string, SettledFetch>()
   const listeners = new Set<() => void>()
   queryClient.getQueryCache().subscribe((event) => {
-    if (event.type !== 'updated') return
+    // キャッシュから消えた query（clear・gc）は、開始番号も結果も捨てる
+    if (event.type === 'removed') {
+      const hash = event.query.queryHash
+      startedAt.delete(hash)
+      if (settled.delete(hash)) listeners.forEach((l) => l())
+      return
+    }
+    if (event.type !== 'updated' || !isTrackedKey(event.query.queryKey)) return
     const hash = event.query.queryHash
     const action = event.action
     if (action.type === 'fetch') {
@@ -80,7 +93,8 @@ export async function refetchAfter<T = unknown>(
   refetch: (options: RefetchOptions) => Promise<QueryObserverResult<T>>
 ): Promise<QueryObserverResult<T>> {
   const query = queryClient.getQueryCache().find({ queryKey, exact: true })
-  if (query?.state.fetchStatus === 'fetching') {
+  // 進行中（fetching）だけでなく、オフラインで止まっている取得（paused）も同じに扱う（前に始まったものに相乗りすると、再接続後の結果が epoch より前として除外される）
+  if (query && query.state.fetchStatus !== 'idle') {
     if (getFetchTracker(queryClient).startedAfter(query.queryHash, epoch)) return refetch({ cancelRefetch: false })
     // 手元の値が無い取得は cancelRefetch では取り消せないので、先に取り消す
     await queryClient.cancelQueries({ queryKey, exact: true })

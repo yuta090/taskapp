@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { hashKey, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { QueryKey } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -104,7 +104,21 @@ export function useCrmCrossSpaces(
     if (next !== kept) setKept(next)
   }
   // 保っている表の中身は、その query の手元の値（アーカイブ・復元で書き換えた値）を読む
-  const keptData = withEpoch && kept ? queryClient.getQueryData<CrossSpaceRow[]>(kept.queryKey) : undefined
+  // その query が現在の組み合わせのものでなくても、書き換わったら再描画する（購読する）
+  const keptHash = withEpoch && kept ? kept.hash : null
+  const keptKey = withEpoch && kept ? kept.queryKey : null
+  const subscribeKept = useCallback(
+    (onChange: () => void) =>
+      queryClient.getQueryCache().subscribe((event) => {
+        if (keptHash !== null && event.query.queryHash === keptHash) onChange()
+      }),
+    [queryClient, keptHash]
+  )
+  const keptData = useSyncExternalStore(
+    subscribeKept,
+    () => (keptKey ? queryClient.getQueryData<CrossSpaceRow[]>(keptKey) : undefined),
+    () => undefined
+  )
   const keptRetained = kept?.retained
   const keptRows = useMemo(() => (keptData && keptRetained ? keptData.filter((r) => keptRetained.includes(r.id)) : undefined), [keptData, keptRetained])
   const shown = withEpoch ? (confirmed ? live : keptRows) : data
