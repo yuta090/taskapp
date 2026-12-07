@@ -590,8 +590,8 @@ describe('TodosClient — まとめて変更（選択モード）', () => {
     expect(screen.getByText('2 件選択')).toBeInTheDocument()
     fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: ME } })
     await waitFor(() => expect(updateActivity).toHaveBeenCalledTimes(2))
-    expect(updateActivity).toHaveBeenCalledWith('over', { owner_id: ME })
-    expect(updateActivity).toHaveBeenCalledWith('today', { owner_id: ME })
+    expect(updateActivity).toHaveBeenCalledWith('over', { owner_id: ME }, { requireRow: true })
+    expect(updateActivity).toHaveBeenCalledWith('today', { owner_id: ME }, { requireRow: true })
   })
 
   it('「選択をやめる」でバーが消え、行は元の押すと Inspector が開く形に戻る', () => {

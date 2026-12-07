@@ -9,6 +9,7 @@ import { crmQueryKeys } from '@/lib/crm/queryKeys'
 import { syncActivitiesAfterAccountDelete } from '@/lib/crm/activityCache'
 import { localTimestamp } from '@/lib/crm/time'
 import type { CrmAccount, CrmAccountInsert, CrmAccountUpdate, CrmContact } from '@/types/database'
+import { CRM_ROW_MISSING_MESSAGE, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
 
 /**
  * 取引先を読む上限。5,000 件までを手元に持ち、検索・絞り込みは手元の全件に対して行う。
@@ -72,7 +73,7 @@ export interface UseCrmAccountsResult {
   /** 上限（5,000 件）まで読んで、まだ続きがありうる */
   truncated: boolean
   createAccount: (input: CreateAccountInput) => Promise<CrmAccount>
-  updateAccount: (id: string, patch: CrmAccountUpdate) => Promise<void>
+  updateAccount: (id: string, patch: CrmAccountUpdate, options?: CrmUpdateOptions) => Promise<void>
   archiveAccount: (id: string, archived: boolean) => Promise<void>
   deleteAccount: (id: string) => Promise<void>
 }
@@ -192,11 +193,15 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
   )
 
   const updateAccount = useCallback(
-    async (id: string, patch: CrmAccountUpdate): Promise<void> => {
+    async (id: string, patch: CrmAccountUpdate, { requireRow = false }: CrmUpdateOptions = {}): Promise<void> => {
       const keys = Object.keys(patch) as Array<keyof CrmAccountUpdate>
       const neverLoaded = await cancelInFlightList()
       const current = queryClient.getQueryData<CrmAccount[]>(queryKey)?.find((r) => r.id === id)
-      if (!current) return
+      if (!current) {
+        // まとめて変更からは、一覧に無い行を「変えられた」と数えないよう失敗にする
+        if (requireRow) throw new Error(CRM_ROW_MISSING_MESSAGE)
+        return
+      }
       // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）
       const previous: Partial<CrmAccount> = {}
       for (const key of keys) (previous as Record<string, unknown>)[key] = current[key as keyof CrmAccount]

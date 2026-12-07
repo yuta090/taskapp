@@ -74,6 +74,14 @@ export function CrmBulkBar({
   useEffect(() => {
     latestSelected.current = new Set(selectedIds)
   }, [selectedIds])
+  // バーが消えたら（選択モードを抜けた・画面を離れた）、まだ送っていない行は送らない
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
 
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
@@ -88,7 +96,7 @@ export function CrmBulkBar({
     setFailure(null)
     try {
       const { succeeded, failed, skipped } = await runBulkUpdate(ids, update, {
-        shouldRun: (id) => latestSelected.current.has(id),
+        shouldRun: (id) => mounted.current && latestSelected.current.has(id),
       })
       if (succeeded.length > 0) {
         onDeselect(succeeded)
@@ -97,7 +105,11 @@ export function CrmBulkBar({
       const notes: string[] = []
       if (failed.length > 0) notes.push(`${failed.length} 件は変えられませんでした（${failed[0].message}）`)
       if (skipped.length > 0) notes.push(`見えなくなった ${skipped.length} 件は変えていません`)
-      if (notes.length > 0) setFailure(notes.join('。'))
+      if (notes.length > 0) {
+        // バーが消えていたら、結果を出す場所が無いので toast で知らせる
+        if (mounted.current) setFailure(notes.join('。'))
+        else toast.error(notes.join('。'))
+      }
     } finally {
       setBusy(false)
       onBusyChange(false)

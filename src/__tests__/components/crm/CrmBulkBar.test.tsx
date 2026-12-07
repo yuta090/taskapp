@@ -138,6 +138,34 @@ describe('CrmBulkBar', () => {
     expect(toast.success).toHaveBeenCalledWith('4 件の担当を「佐藤」にしました')
   })
 
+  it('変えている間にバーが消えたら、まだ送っていない行は送らず、結果は toast で知らせる', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => {
+      release = r
+    })
+    const updateOwner = vi.fn((id: string) => (id === 'e' ? Promise.resolve() : gate))
+    const { unmount } = render(
+      <CrmBulkBar
+        selectedIds={['a', 'b', 'c', 'd', 'e']}
+        visibleCount={5}
+        allChecked
+        onToggleAll={vi.fn()}
+        onExit={vi.fn()}
+        onDeselect={vi.fn()}
+        onBusyChange={vi.fn()}
+        owners={owners}
+        updateOwner={updateOwner}
+      />
+    )
+    fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: 'u1' } })
+    await waitFor(() => expect(updateOwner).toHaveBeenCalledTimes(4))
+    unmount()
+    release()
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('見えなくなった 1 件は変えていません'))
+    expect(updateOwner).not.toHaveBeenCalledWith('e', 'u1')
+    expect(toast.success).toHaveBeenCalledWith('4 件の担当を「佐藤」にしました')
+  })
+
   it('1 件も選んでいないときは変えられない', () => {
     renderBar({ selectedIds: [] })
     expect(screen.getByRole('combobox', { name: '担当をまとめて変える' })).toBeDisabled()

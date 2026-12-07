@@ -18,6 +18,7 @@ import type {
   CrmOpportunity,
   CrmTaskStatus,
 } from '@/types/database'
+import { CRM_ROW_MISSING_MESSAGE, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
 
 /**
  * 活動を読む上限。10,000 件までを手元に持ち、見方・絞り込みは手元の全件に対して行う。
@@ -175,7 +176,7 @@ export interface UseCrmActivitiesResult {
   openTruncated: boolean
   createTodo: (input: CreateTodoInput) => Promise<CrmActivity>
   createEvent: (input: CreateEventInput) => Promise<CrmActivity>
-  updateActivity: (id: string, patch: CrmActivityUpdate) => Promise<void>
+  updateActivity: (id: string, patch: CrmActivityUpdate, options?: CrmUpdateOptions) => Promise<void>
   deleteActivity: (id: string) => Promise<void>
 }
 
@@ -415,7 +416,7 @@ export function useCrmActivities({
   const createEvent = useCallback((input: CreateEventInput) => createActivity('Event', input), [createActivity])
 
   const updateActivity = useCallback(
-    async (id: string, rawPatch: CrmActivityUpdate): Promise<void> => {
+    async (id: string, rawPatch: CrmActivityUpdate, { requireRow = false }: CrmUpdateOptions = {}): Promise<void> => {
       const patch = normalizeText(rawPatch)
       if (typeof patch.subject === 'string') {
         patch.subject = patch.subject.trim()
@@ -424,7 +425,11 @@ export function useCrmActivities({
       const keys = Object.keys(patch) as Array<keyof CrmActivityUpdate>
       const neverLoaded = await cancelInFlightList()
       const current = findRow(id)
-      if (!current) return
+      if (!current) {
+        // まとめて変更からは、一覧に無い行を「変えられた」と数えないよう失敗にする
+        if (requireRow) throw new Error(CRM_ROW_MISSING_MESSAGE)
+        return
+      }
       // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）。
       // 状況から作り直した完了・完了した時刻と、関連先から作り直した取引先も、一緒に戻す
       const previous: Partial<CrmActivity> = {}

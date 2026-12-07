@@ -10,6 +10,7 @@ import { syncActivitiesAfterAccountMove, syncActivitiesAfterContactDelete } from
 import { localTimestamp } from '@/lib/crm/time'
 import { buildContactName, buildContactPhoneDigits, nullIfBlank } from '@/lib/crm/contactFields'
 import type { CrmContact, CrmContactInsert, CrmContactUpdate } from '@/types/database'
+import { CRM_ROW_MISSING_MESSAGE, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
 
 /**
  * 責任者を読む上限。10,000 件までを手元に持ち、検索・絞り込みは手元の全件に対して行う。
@@ -104,7 +105,7 @@ export interface UseCrmContactsResult {
   /** 上限（10,000 件）まで読んで、まだ続きがありうる */
   truncated: boolean
   createContact: (input: CreateContactInput) => Promise<CrmContact>
-  updateContact: (id: string, patch: CrmContactUpdate) => Promise<void>
+  updateContact: (id: string, patch: CrmContactUpdate, options?: CrmUpdateOptions) => Promise<void>
   deleteContact: (id: string) => Promise<void>
 }
 
@@ -217,7 +218,7 @@ export function useCrmContacts({ spaceId, orgId, meId = null, enabled = true }: 
   )
 
   const updateContact = useCallback(
-    async (id: string, rawPatch: CrmContactUpdate): Promise<void> => {
+    async (id: string, rawPatch: CrmContactUpdate, { requireRow = false }: CrmUpdateOptions = {}): Promise<void> => {
       const patch = normalizeText(rawPatch)
       if (typeof patch.last_name === 'string') {
         patch.last_name = patch.last_name.trim()
@@ -226,7 +227,11 @@ export function useCrmContacts({ spaceId, orgId, meId = null, enabled = true }: 
       const keys = Object.keys(patch) as Array<keyof CrmContactUpdate>
       const neverLoaded = await cancelInFlightList()
       const current = queryClient.getQueryData<CrmContact[]>(queryKey)?.find((r) => r.id === id)
-      if (!current) return
+      if (!current) {
+        // まとめて変更からは、一覧に無い行を「変えられた」と数えないよう失敗にする
+        if (requireRow) throw new Error(CRM_ROW_MISSING_MESSAGE)
+        return
+      }
       // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）。
       // 表示名・電話の数字も、直した項目から作り直した分だけ一緒に戻す
       const previous: Partial<CrmContact> = {}

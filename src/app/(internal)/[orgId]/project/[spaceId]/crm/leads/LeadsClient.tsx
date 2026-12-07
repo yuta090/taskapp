@@ -253,7 +253,8 @@ export function LeadsClient({ orgId, spaceId }: LeadsClientProps) {
   useCrmInspector({
     orgId,
     spaceId,
-    selection: selectedId ? { kind: 'lead', id: selectedId } : null,
+    // まとめて変えている間は詳細を閉じる（詳細で直した値を、まとめて変更が後から上書きしないように）
+    selection: selectedId && !selection.locked ? { kind: 'lead', id: selectedId } : null,
     onClose: () => select(null),
     includeConvertedLeads: includeConverted,
   })

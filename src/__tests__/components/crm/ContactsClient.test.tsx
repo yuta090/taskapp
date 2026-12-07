@@ -720,8 +720,8 @@ describe('ContactsClient — まとめて変更（選択モード）', () => {
     expect(screen.getByText('2 件選択')).toBeInTheDocument()
     fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: ME } })
     await waitFor(() => expect(updateContact).toHaveBeenCalledTimes(2))
-    expect(updateContact).toHaveBeenCalledWith('c1', { owner_id: ME })
-    expect(updateContact).toHaveBeenCalledWith('c2', { owner_id: ME })
+    expect(updateContact).toHaveBeenCalledWith('c1', { owner_id: ME }, { requireRow: true })
+    expect(updateContact).toHaveBeenCalledWith('c2', { owner_id: ME }, { requireRow: true })
   })
 
   it('「選択をやめる」でバーが消え、行は元の押すと Inspector が開く形に戻る', () => {

@@ -224,7 +224,8 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
   useCrmInspector({
     orgId,
     spaceId,
-    selection: selectedId ? { kind: 'contact', id: selectedId } : null,
+    // まとめて変えている間は詳細を閉じる（詳細で直した値を、まとめて変更が後から上書きしないように）
+    selection: selectedId && !selection.locked ? { kind: 'contact', id: selectedId } : null,
     onClose: () => select(null),
   })
 
@@ -432,7 +433,7 @@ export function ContactsClient({ orgId, spaceId }: ContactsClientProps) {
           onDeselect={selection.deselect}
           onBusyChange={selection.setLocked}
           owners={owners}
-          updateOwner={(id, ownerId) => updateContact(id, { owner_id: ownerId })}
+          updateOwner={(id, ownerId) => updateContact(id, { owner_id: ownerId }, { requireRow: true })}
         />
       )}
     </div>

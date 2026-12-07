@@ -72,3 +72,11 @@ export async function runBulkUpdate(
   })
   return result
 }
+
+/** 1 件の更新関数に渡す指定（まとめて変更から呼ぶとき） */
+export interface CrmUpdateOptions {
+  /** 手元の一覧に無い行なら、何もせずに終わらせず失敗にする（まとめて変更で「変えられた」と数えないため） */
+  requireRow?: boolean
+}
+
+export const CRM_ROW_MISSING_MESSAGE = '一覧に無い行は変えられません（一覧を読み直してください）'

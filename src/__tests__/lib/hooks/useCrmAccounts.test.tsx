@@ -465,3 +465,14 @@ describe('useCrmAccounts — 取引先を消したとき、その責任者も手
     expect(qc.getQueryData<{ rows: unknown[] }>(crmQueryKeys.openActivities(SPACE))?.rows).toEqual(expected)
   })
 })
+
+describe('useCrmAccounts — まとめて変更から呼ぶとき（requireRow）', () => {
+  it('手元の一覧に無い行は、何も書かずに終わらせず、失敗にする（まとめて変更で成功と数えないように）', async () => {
+    const mock = setup(() => ({ data: [], error: null }))
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(mock.calls.length).toBeGreaterThan(0))
+    await expect(result.current.updateAccount('missing', { name: 'x' }, { requireRow: true })).rejects.toThrow('一覧に無い行は変えられません')
+    expect(mock.calls.some((c) => hasOp(c, 'update'))).toBe(false)
+  })
+})

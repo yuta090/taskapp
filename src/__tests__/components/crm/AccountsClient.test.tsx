@@ -676,6 +676,20 @@ describe('AccountsClient — まとめて変更（選択モード）', () => {
     }
   })
 
+  it('まとめて変えている間は右の Inspector を閉じ、終わったら戻す（実行中に個別の変更が後から上書きされないように）', async () => {
+    let release!: () => void
+    updateAccount.mockImplementation(() => new Promise<void>((r) => { release = r }))
+    setup()
+    fireEvent.click(screen.getByTestId('crm-account-row-a2'))
+    expect(lastInspector()).not.toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'まとめて変更' }))
+    fireEvent.click(screen.getByTestId('crm-account-row-a2'))
+    fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: ME } })
+    await waitFor(() => expect(lastInspector()).toBeNull())
+    act(() => release())
+    await waitFor(() => expect(lastInspector()).not.toBeNull())
+  })
+
   it('編集できない人には「まとめて変更」ボタンが出ない', () => {
     setup({ canWrite: false })
     expect(screen.queryByRole('button', { name: 'まとめて変更' })).toBeNull()
@@ -701,8 +715,8 @@ describe('AccountsClient — まとめて変更（選択モード）', () => {
     expect(screen.getByText('2 件選択')).toBeInTheDocument()
     fireEvent.change(screen.getByRole('combobox', { name: '担当をまとめて変える' }), { target: { value: ME } })
     await waitFor(() => expect(updateAccount).toHaveBeenCalledTimes(2))
-    expect(updateAccount).toHaveBeenCalledWith('a1', { owner_id: ME })
-    expect(updateAccount).toHaveBeenCalledWith('a2', { owner_id: ME })
+    expect(updateAccount).toHaveBeenCalledWith('a1', { owner_id: ME }, { requireRow: true })
+    expect(updateAccount).toHaveBeenCalledWith('a2', { owner_id: ME }, { requireRow: true })
   })
 
   it('「選択をやめる」でバーが消え、行は元の押すと Inspector が開く形に戻る', () => {

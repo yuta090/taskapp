@@ -195,7 +195,8 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
   useCrmInspector({
     orgId,
     spaceId,
-    selection: selectedId ? { kind: 'account', id: selectedId } : null,
+    // まとめて変えている間は詳細を閉じる（詳細で直した値を、まとめて変更が後から上書きしないように）
+    selection: selectedId && !selection.locked ? { kind: 'account', id: selectedId } : null,
     onClose: () => select(null),
   })
 
@@ -399,7 +400,7 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
           onDeselect={selection.deselect}
           onBusyChange={selection.setLocked}
           owners={owners}
-          updateOwner={(id, ownerId) => updateAccount(id, { owner_id: ownerId })}
+          updateOwner={(id, ownerId) => updateAccount(id, { owner_id: ownerId }, { requireRow: true })}
         />
       )}
     </div>

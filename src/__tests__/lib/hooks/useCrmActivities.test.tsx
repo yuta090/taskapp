@@ -649,3 +649,14 @@ describe('useCrmActivities — 未完了の ToDo の別の読み込み', () => {
     expect(qc.getQueryData(crmQueryKeys.openActivities(SPACE))).toBeUndefined()
   })
 })
+
+describe('useCrmActivities — まとめて変更から呼ぶとき（requireRow）', () => {
+  it('手元の一覧に無い行は、何も書かずに終わらせず、失敗にする（まとめて変更で成功と数えないように）', async () => {
+    const mock = setup(() => ({ data: [], error: null }))
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(mock.calls.length).toBeGreaterThan(0))
+    await expect(result.current.updateActivity('missing', { owner_id: 'u2' }, { requireRow: true })).rejects.toThrow('一覧に無い行は変えられません')
+    expect(mock.calls.some((c) => hasOp(c, 'update'))).toBe(false)
+  })
+})

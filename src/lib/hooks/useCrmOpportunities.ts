@@ -16,6 +16,7 @@ import type {
   CrmOpportunityStage,
   CrmOpportunityUpdate,
 } from '@/types/database'
+import { CRM_ROW_MISSING_MESSAGE, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
 
 /**
  * 商談を読む上限。10,000 件までを手元に持ち、見方・検索・絞り込みは手元の全件に対して行う。
@@ -186,7 +187,7 @@ export interface UseCrmOpportunitiesResult {
   /** 上限（10,000 件）まで読んで、まだ続きがありうる */
   truncated: boolean
   createOpportunity: (input: CreateOpportunityInput) => Promise<CrmOpportunity>
-  updateOpportunity: (id: string, patch: CrmOpportunityUpdate) => Promise<void>
+  updateOpportunity: (id: string, patch: CrmOpportunityUpdate, options?: CrmUpdateOptions) => Promise<void>
   deleteOpportunity: (id: string) => Promise<void>
 }
 
@@ -326,7 +327,7 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
   )
 
   const updateOpportunity = useCallback(
-    async (id: string, rawPatch: CrmOpportunityUpdate): Promise<void> => {
+    async (id: string, rawPatch: CrmOpportunityUpdate, { requireRow = false }: CrmUpdateOptions = {}): Promise<void> => {
       const patch = normalizeText(rawPatch)
       if (typeof patch.name === 'string') {
         patch.name = patch.name.trim()
@@ -335,7 +336,11 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
       const keys = Object.keys(patch) as Array<keyof CrmOpportunityUpdate>
       const neverLoaded = await cancelInFlightList()
       const current = queryClient.getQueryData<CrmOpportunity[]>(queryKey)?.find((r) => r.id === id)
-      if (!current) return
+      if (!current) {
+        // まとめて変更からは、一覧に無い行を「変えられた」と数えないよう失敗にする
+        if (requireRow) throw new Error(CRM_ROW_MISSING_MESSAGE)
+        return
+      }
       // 失敗したときに戻す、直す前の値（この項目だけ戻す。ほかの項目の変更は巻き込まない）。
       // フェーズから作り直した完了・受注・確度・予想区分も、一緒に戻す
       const previous: Partial<CrmOpportunity> = {}
