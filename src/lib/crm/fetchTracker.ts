@@ -13,6 +13,11 @@ export interface FetchTracker {
   seq(): number
   /** この query の最後の取得が、stamp より後に始まったか（見ていない取得は「前」とみなす） */
   startedAfter(queryHash: string, stamp: number): boolean
+  /**
+   * この query の最後に成功した取得（setQueryData・復元は含まない）が、stamp より後に始まったか。
+   * 手元の値が「きっかけのあとにサーバーから取れた値」かどうかを決める
+   */
+  succeededAfter(queryHash: string, stamp: number): boolean
 }
 
 const trackers = new WeakMap<QueryClient, FetchTracker>()
@@ -23,12 +28,18 @@ export function getFetchTracker(queryClient: QueryClient): FetchTracker {
   if (found) return found
   let seq = 0
   const startedAt = new Map<string, number>()
+  const succeededStartedAt = new Map<string, number>()
   queryClient.getQueryCache().subscribe((event) => {
-    if (event.type === 'updated' && event.action.type === 'fetch') startedAt.set(event.query.queryHash, ++seq)
+    if (event.type !== 'updated') return
+    const hash = event.query.queryHash
+    if (event.action.type === 'fetch') startedAt.set(hash, ++seq)
+    // 取得は 1 つの query で重ならない。成功は、直前に始まった取得のもの（manual は setQueryData の書き込み）
+    else if (event.action.type === 'success' && !event.action.manual) succeededStartedAt.set(hash, startedAt.get(hash) ?? 0)
   })
   const tracker: FetchTracker = {
     seq: () => seq,
     startedAfter: (queryHash, stamp) => (startedAt.get(queryHash) ?? 0) > stamp,
+    succeededAfter: (queryHash, stamp) => (succeededStartedAt.get(queryHash) ?? 0) > stamp,
   }
   trackers.set(queryClient, tracker)
   return tracker

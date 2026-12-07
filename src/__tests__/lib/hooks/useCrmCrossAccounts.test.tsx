@@ -53,10 +53,13 @@ function setup(extra?: (call: RecordedCall) => Result | Promise<Result> | undefi
     const x = extra?.(call)
     if (x) return x
     if (call.table === 'crm_space_access') {
+      // 応答の中身は、DB を読んだ時点（止める前）の状態で決まる
+      const rows = mine.map((r) => ({ ...r }))
+      const hold = holdMine
       return (async () => {
-        if (holdMine) await holdMine
+        if (hold) await hold
         if (failMine) return { data: null, error: new Error('mine boom') }
-        return { data: mine, error: null }
+        return { data: rows, error: null }
       })()
     }
     if (call.table === 'spaces') {
@@ -682,6 +685,108 @@ describe('useCrmCrossAccounts — きっかけより前に始まった取得は�
     await waitFor(() => expect(result.current.status).toBe('ready'))
     await new Promise((r) => setTimeout(r, 60))
     expect(mock.calls.filter((c) => c.table === 'crm_space_access')).toHaveLength(1)
+  })
+})
+
+describe('useCrmCrossAccounts — 確認のきっかけより後に始まった取得だけを使う（codex 8 回目）', () => {
+  const spacesOf = (r: { current: ReturnType<typeof useCrmCrossAccounts> }) =>
+    Array.from(new Set(r.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId)))).sort()
+
+  it('フォーカス復帰の前から権限（mine）の取得が進行中でも、取り直す。古い応答のチェックは採用しない', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1', 's2']))
+
+    const gate = deferred()
+    holdMine = gate.promise
+    act(() => {
+      void qc.refetchQueries({ queryKey: crmQueryKeys.accessMine(ORG) }) // フォーカス復帰の前から進行中（s1・s2 のチェックがある時点の応答）
+    })
+    await waitFor(() => expect(qc.isFetching({ queryKey: crmQueryKeys.accessMine(ORG) })).toBe(1))
+    holdMine = null
+    mine = [{ space_id: 's1', can_write: false }] // そのあと s2 のチェックが外れた
+    await act(async () => {
+      focusManager.setFocused(false)
+      focusManager.setFocused(true)
+    })
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1']))
+    gate.resolve() // 古い応答（s1・s2）があとから返る
+    await new Promise((r) => setTimeout(r, 60))
+    expect(spacesOf(result)).toEqual(['s1'])
+  })
+
+  it('開く前に LeftNav が始めた space の名前の取得が、権限の確認を待つ間に完了しても、その古い応答で会社を出さない', async () => {
+    setup()
+    const qc = newClient(Infinity)
+    // LeftNav: 開く前に space の名前を取り終える（この時点の DB は s2 が未アーカイブ）
+    renderHook(() => useCrmCrossSpaces(ORG, ['s1', 's2'], true), { wrapper: wrap(qc) })
+    await waitFor(() => expect(qc.getQueryData(crmQueryKeys.crossSpaces(ORG, ['s1', 's2']))).toBeDefined())
+
+    spaceRows = [spaceRow('s1', '営業A'), spaceRow('s2', '営業B', ORG, '2026-12-01T00:00:00Z')] // そのあと s2 がアーカイブされた
+    const mineGate = deferred()
+    holdMine = mineGate.promise // 権限の確認を止める
+    const spacesGate = deferred()
+    const seen: string[][] = []
+    const { result } = renderHook(
+      () => {
+        const r = useCrmCrossAccounts(ORG)
+        seen.push(spacesOf({ current: r }))
+        return r
+      },
+      { wrapper: wrap(qc) }
+    )
+    await new Promise((r) => setTimeout(r, 30))
+    holdMine = null
+    holdSpaces = spacesGate.promise // 開いたあとの名前の取得を止める
+    mineGate.resolve()
+    await new Promise((r) => setTimeout(r, 80))
+    // 開いたあとの取得が返るまで、手元の（開く前の）名前で会社を出さない
+    expect(result.current.companies).toEqual([])
+    expect(seen.flat()).not.toContain('s2')
+
+    holdSpaces = null
+    spacesGate.resolve()
+    await waitFor(() => expect(spacesOf(result)).toEqual(['s1']))
+    expect(seen.flat()).not.toContain('s2')
+  })
+
+  it('チェックが増えた組み合わせの space の名前が手元にあっても、開いたあとの取得が返るまでは確認中（「まだありません」を出さない）', async () => {
+    mine = [{ space_id: 's1', can_write: false }]
+    accountsBySpace = { s1: [], s2: [], s3: [] }
+    setup()
+    const qc = newClient(Infinity)
+    qc.setQueryData(crmQueryKeys.accounts('s2'), []) // 増える space の取引先は、取得済みの空
+    qc.setQueryData(crmQueryKeys.crossSpaces(ORG, ['s1', 's2']), [
+      { id: 's1', name: '営業A', org_id: ORG, archived_at: null },
+      { id: 's2', name: '営業B', org_id: ORG, archived_at: null },
+    ]) // 増えたあとの組み合わせの名前が、すでに手元にある（開いたあとの取得ではない）
+    const statuses: string[] = []
+    const { result } = renderHook(
+      () => {
+        const r = useCrmCrossAccounts(ORG)
+        statuses.push(`${r.status}:${r.companies.length}`)
+        return r
+      },
+      { wrapper: wrap(qc) }
+    )
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    const settled = statuses.length
+
+    const gate = deferred()
+    holdSpaces = gate.promise
+    mine = [...mine, { space_id: 's2', can_write: false }]
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.accessMine(ORG) })
+    })
+    await new Promise((r) => setTimeout(r, 60))
+    expect(result.current.status).toBe('loading')
+    expect(statuses.slice(settled)).not.toContain('ready:0')
+
+    holdSpaces = null
+    gate.resolve()
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(result.current.spaceCount).toBe(2)
   })
 })
 

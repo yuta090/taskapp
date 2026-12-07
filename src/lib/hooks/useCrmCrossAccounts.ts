@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { hashKey, useIsRestoring, useQueries, useQueryClient } from '@tanstack/react-query'
+import { focusManager, hashKey, useIsRestoring, useQueries, useQueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
@@ -10,7 +10,7 @@ import { groupCompanies, type CrossCompany, type CrossSpaceAccounts } from '@/li
 import type { OpenActivitiesData } from '@/lib/crm/activityCache'
 import { useCrmAccessMine, type CrmMyAccessRow } from '@/lib/hooks/useCrmAccess'
 import { useCrmCrossSpaces } from '@/lib/hooks/useCrmCrossSpaces'
-import { refetchAfter } from '@/lib/crm/fetchTracker'
+import { getFetchTracker, refetchAfter } from '@/lib/crm/fetchTracker'
 import { useFetchStamp } from '@/lib/hooks/useFetchStamp'
 import { fetchAccounts, CRM_ACCOUNTS_MAX_ROWS } from '@/lib/hooks/useCrmAccounts'
 import { isListTruncated, shareTruncatedMark } from '@/lib/crm/fetchTruncated'
@@ -110,17 +110,28 @@ export function useCrmCrossAccounts(orgId: string | null) {
       alive = false
     }
   }, [enabledForOrg, orgId, attempt, refetchMine, isRestoring, queryClient, mineStamp])
-  // サーバーからの取得が成功するたびに、取れた行を持つ（成功で返った取得だけ。manual は setQueryData の書き込み）
+  // タブに戻ったときも新しいきっかけ。進行中の取得が戻る前に始まったものなら、取り消して取り直す
+  // （同じ取得に相乗りすると、戻る前の古いチェックで対象が決まる）。取れた行は、下の購読が持つ
+  useEffect(() => {
+    if (!enabledForOrg || !orgId || isRestoring) return
+    return focusManager.subscribe((focused) => {
+      if (!focused) return
+      void refetchAfter(queryClient, crmQueryKeys.accessMine(orgId), getFetchTracker(queryClient).seq(), (options) => refetchMine(options))
+    })
+  }, [queryClient, enabledForOrg, orgId, isRestoring, refetchMine])
+  // サーバーからの取得が成功するたびに、取れた行を持つ（開いたあとに始まった取得の成功だけ。manual は setQueryData の書き込み）
   useEffect(() => {
     if (!enabledForOrg || !orgId || isRestoring) return
     const hash = hashKey(crmQueryKeys.accessMine(orgId))
+    const tracker = getFetchTracker(queryClient)
     return queryClient.getQueryCache().subscribe((event) => {
       if (event.type !== 'updated' || event.action.type !== 'success' || event.action.manual) return
       if (event.query.queryHash !== hash) return
+      if (!tracker.succeededAfter(hash, mineStamp)) return
       const rows = (event.query.state.data as CrmMyAccessRow[] | undefined) ?? EMPTY_MINE_ROWS
       setServerRows((prev) => (prev?.orgId === orgId && prev.rows === rows ? prev : { orgId, rows }))
     })
-  }, [queryClient, enabledForOrg, orgId, isRestoring])
+  }, [queryClient, enabledForOrg, orgId, isRestoring, mineStamp])
   const mineVerified = enabledForOrg && verify?.key === verifyKey && verify.ok
   const mineFailed = enabledForOrg && verify?.key === verifyKey && !verify.ok
   const verifiedRows = serverRows?.orgId === orgId ? serverRows.rows : undefined

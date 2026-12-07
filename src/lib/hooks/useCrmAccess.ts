@@ -50,8 +50,9 @@ interface MineOptions {
    */
   refreshOnOpen?: boolean
   /**
-   * 開いたときの取り直しを、呼び出し側が自分で行う（マウント時の自動取得をしない）。
-   * 手元の値があるときに、自動取得と呼び出し側の取り直しの 2 回が飛ぶのを避ける。タブに戻ったときの取り直しは refreshOnOpen のまま
+   * 開いたときとタブに戻ったときの取り直しを、呼び出し側が自分で行う（マウント時・フォーカス復帰の自動取得をしない）。
+   * 手元の値があるときに、自動取得と呼び出し側の取り直しの 2 回が飛ぶのを避ける。進行中の古い取得に相乗りしないよう、
+   * 呼び出し側が「きっかけより後に始まった取得」だけを使う（fetchTracker の refetchAfter）
    */
   fetchOnMountByCaller?: boolean
 }
@@ -84,7 +85,10 @@ export function useCrmAccessMine(
     },
     enabled: !!orgId && enabled,
     ...(refreshOnOpen
-      ? { refetchOnMount: fetchOnMountByCaller ? (false as const) : ('always' as const), refetchOnWindowFocus: 'always' as const }
+      ? {
+          refetchOnMount: fetchOnMountByCaller ? (false as const) : ('always' as const),
+          refetchOnWindowFocus: fetchOnMountByCaller ? (false as const) : ('always' as const),
+        }
       : {}),
   })
 
