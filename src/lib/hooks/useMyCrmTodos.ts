@@ -31,7 +31,7 @@ export function useMyCrmTodos(orgId: string | null, userId: string | null) {
   const supabase = supabaseRef.current as unknown as SupabaseClient
 
   const enabledForOrg = isCrmEnabledForOrg(orgId)
-  const { rows: mine, isPending: accessPending, isPaused: accessPaused } = useCrmAccessMine(orgId, { enabled: enabledForOrg })
+  const { rows: mine, isPending: accessPending, isPaused: accessPaused } = useCrmAccessMine(orgId, { enabled: enabledForOrg, refreshOnOpen: true })
   const spaceIds = useMemo(() => (mine.length === 0 ? EMPTY_IDS : mine.map((r) => r.space_id).sort()), [mine])
 
   const enabled = enabledForOrg && !!orgId && !!userId && spaceIds.length > 0
