@@ -1,7 +1,7 @@
 'use client'
 
-import { useCallback, useMemo, useRef } from 'react'
-import { useQueries, useQueryClient } from '@tanstack/react-query'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { skipToken, useQueries, useQueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
@@ -11,6 +11,7 @@ import type { OpenActivitiesData } from '@/lib/crm/activityCache'
 import { useCrmAccessMine } from '@/lib/hooks/useCrmAccess'
 import { useCrmCrossSpaces } from '@/lib/hooks/useCrmCrossSpaces'
 import { fetchAccounts, CRM_ACCOUNTS_MAX_ROWS } from '@/lib/hooks/useCrmAccounts'
+import { isTruncated, recordAccountsTruncated, recordOpportunitiesTruncated } from '@/lib/crm/fetchTruncated'
 import { fetchOpportunities, CRM_OPPORTUNITIES_MAX_ROWS } from '@/lib/hooks/useCrmOpportunities'
 import { fetchOpenActivities } from '@/lib/hooks/useCrmActivities'
 import type { CrmAccount, CrmActivity, CrmOpportunity } from '@/types/database'
@@ -33,7 +34,14 @@ export type CrmCrossStatus =
 
 interface SpaceAccountsState {
   spaceId: string
+  /** 手元にある取引先（キャッシュ。空配列のこともある） */
   accounts: CrmAccount[] | undefined
+  /**
+   * 手元の取引先を出してよい。空でない配列は、取り直し中でも出す。
+   * 空配列は、取り直しが終わるまで「空」と確定しない（キャッシュの空を、取得済みの空と区別する）
+   */
+  loaded: boolean
+  /** 取得に失敗した（取り直し中は含めない）。手元の値があっても true */
   failed: boolean
 }
 
@@ -54,10 +62,23 @@ export function useCrmCrossAccounts(orgId: string | null) {
   if (supabaseRef.current == null) supabaseRef.current = createClient()
   const supabase = supabaseRef.current as unknown as SupabaseClient
 
-  // 開くたびに取り直す（refreshOnOpen）。取れるまでは、手元（IndexedDB から復元）のチェックを信じない
+  // 開くたびに取り直す（refreshOnOpen）。取れるまでは、手元（IndexedDB から復元）のチェックを信じない。
+  // 「取れた」は、この画面を開いた時刻より新しく成功したこと。復元した値は保存したときの時刻のままなので、
+  // 開いたあとに復元が終わっても通らない（取得が済んだかどうかの印では、復元だけで true になる）
+  const [mountedAt] = useState(() => Date.now())
   const mine = useCrmAccessMine(orgId, { enabled: enabledForOrg, refreshOnOpen: true })
-  const mineVerified = enabledForOrg && mine.isFetchedAfterMount && !mine.isError && !mine.isPending
-  const mineFailed = enabledForOrg && mine.isFetchedAfterMount && mine.isError
+  const mineVerified = enabledForOrg && mine.isSuccess && mine.dataUpdatedAt >= mountedAt
+  const mineFailed = enabledForOrg && mine.isError && mine.errorUpdatedAt >= mountedAt
+
+  // 開いたあとの取得が走っていないのに確認できていないとき（復元が取得を上書きした・組織を切り替えた）、取り直しを 1 回頼む
+  const refetchRequestedFor = useRef<string | null>(null)
+  const mineFetchStatus = mine.fetchStatus
+  useEffect(() => {
+    if (!enabledForOrg || !orgId || mineVerified || mineFailed || mineFetchStatus !== 'idle') return
+    if (refetchRequestedFor.current === orgId) return
+    refetchRequestedFor.current = orgId
+    void queryClient.refetchQueries({ queryKey: crmQueryKeys.accessMine(orgId) })
+  }, [enabledForOrg, orgId, mineVerified, mineFailed, mineFetchStatus, queryClient])
 
   // チェックのある space（取れた直後の分だけ。復元しただけの値は使わない）
   const mineIds = useMemo(
@@ -80,14 +101,25 @@ export function useCrmCrossAccounts(orgId: string | null) {
   const states = useQueries({
     queries: targetIds.map((id) => ({
       queryKey: crmQueryKeys.accounts(id),
-      queryFn: () => fetchAccounts(supabase, id),
+      queryFn: () => fetchAccounts(supabase, id, (t) => recordAccountsTruncated(queryClient, id, t)),
     })),
     combine: (results): SpaceAccountsState[] =>
-      results.map((r, i) => ({
-        spaceId: targetIds[i],
-        accounts: r.data,
-        failed: r.data === undefined && r.isError,
-      })),
+      results.map((r, i) => {
+        // 取得中・止まっている（オフライン）間は idle でない
+        const busy = r.fetchStatus !== 'idle'
+        const accounts = r.data
+        return {
+          spaceId: targetIds[i],
+          accounts,
+          loaded: accounts !== undefined && (accounts.length > 0 || (!busy && !r.isError)),
+          failed: r.isError && !busy,
+        }
+      }),
+  })
+  // 上限に達したかの印（取得したときの事実。配列とは別のキー。読むだけで取りに行かない）
+  const truncatedFlags = useQueries({
+    queries: targetIds.map((id) => ({ queryKey: crmQueryKeys.accountsTruncated(id), queryFn: skipToken })),
+    combine: (results) => results.map((r) => r.data as boolean | undefined),
   })
 
   const companies = useMemo(() => {
@@ -95,17 +127,19 @@ export function useCrmCrossAccounts(orgId: string | null) {
     const loaded: CrossSpaceAccounts[] = []
     for (const state of states) {
       const info = spaceInfo.get(state.spaceId)
-      if (state.accounts && info?.ok) loaded.push({ spaceId: state.spaceId, spaceName: info.name, accounts: state.accounts })
+      if (state.accounts && state.loaded && info?.ok) loaded.push({ spaceId: state.spaceId, spaceName: info.name, accounts: state.accounts })
     }
     return loaded.length === 0 ? EMPTY_COMPANIES : groupCompanies(loaded)
   }, [states, spaceInfo])
 
-  const loadedCount = states.filter((s) => s.accounts).length
+  const loadedCount = states.filter((s) => s.loaded).length
   const failedCount = states.filter((s) => s.failed).length
   // 結果がまだ出ていない space（全体のエラー・空の表示は、これが 0 になってから決める）
-  const pendingCount = states.length - loadedCount - failedCount
-  // 取引先の取得が上限（5,000 件）に達した space がある（続きがありうる）
-  const truncated = states.some((s) => s.accounts && s.accounts.length >= CRM_ACCOUNTS_MAX_ROWS)
+  const pendingCount = states.filter((s) => !s.loaded && !s.failed).length
+  // 取引先の取得が上限（5,000 件）に達した space がある（続きがありうる）。印が無い古いキャッシュは配列の長さで決める
+  const truncated = states.some(
+    (s, i) => s.loaded && s.accounts && isTruncated(truncatedFlags[i], s.accounts.length, CRM_ACCOUNTS_MAX_ROWS)
+  )
 
   let status: CrmCrossStatus
   if (!enabledForOrg) status = 'disabled'
@@ -119,13 +153,13 @@ export function useCrmCrossAccounts(orgId: string | null) {
 
   const retry = useCallback(async () => {
     const jobs: Array<Promise<unknown>> = []
-    if (orgId && (mine.isError || mine.isLoadingError)) jobs.push(queryClient.refetchQueries({ queryKey: crmQueryKeys.accessMine(orgId) }))
+    if (orgId && (mineFailed || mine.isLoadingError)) jobs.push(queryClient.refetchQueries({ queryKey: crmQueryKeys.accessMine(orgId) }))
     if (spaces.isLoadingError) jobs.push(spaces.retry())
     for (const s of states) {
       if (s.failed) jobs.push(queryClient.refetchQueries({ queryKey: crmQueryKeys.accounts(s.spaceId) }))
     }
     await Promise.all(jobs)
-  }, [queryClient, orgId, mine.isError, mine.isLoadingError, spaces, states])
+  }, [queryClient, orgId, mineFailed, mine.isLoadingError, spaces, states])
 
   return {
     status,
@@ -158,6 +192,7 @@ export interface CompanySpaceDetail {
  * enabled=false の間は取りに行かない。キーは各 space の既存のキャッシュ（商談・未完了の ToDo の画面と共有）
  */
 export function useCrmCompanyDetails(spaceIds: readonly string[], enabled: boolean) {
+  const queryClient = useQueryClient()
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null)
   if (supabaseRef.current == null) supabaseRef.current = createClient()
   const supabase = supabaseRef.current as unknown as SupabaseClient
@@ -168,10 +203,15 @@ export function useCrmCompanyDetails(spaceIds: readonly string[], enabled: boole
   const opps = useQueries({
     queries: ids.map((id) => ({
       queryKey: crmQueryKeys.opportunities(id),
-      queryFn: () => fetchOpportunities(supabase, id),
+      queryFn: () => fetchOpportunities(supabase, id, (t) => recordOpportunitiesTruncated(queryClient, id, t)),
       enabled,
     })),
     combine: (results) => results.map((r) => ({ data: r.data as CrmOpportunity[] | undefined, isError: r.isError })),
+  })
+  // 商談が上限に達したかの印（取得したときの事実。配列とは別のキー。読むだけで取りに行かない）
+  const oppFlags = useQueries({
+    queries: ids.map((id) => ({ queryKey: crmQueryKeys.opportunitiesTruncated(id), queryFn: skipToken })),
+    combine: (results) => results.map((r) => r.data as boolean | undefined),
   })
   const acts = useQueries({
     queries: ids.map((id) => ({
@@ -190,12 +230,12 @@ export function useCrmCompanyDetails(spaceIds: readonly string[], enabled: boole
       map.set(id, {
         opportunities: o?.data ?? EMPTY_OPPORTUNITIES,
         openActivities: a?.data?.rows ?? EMPTY_ACTIVITIES,
-        opportunitiesTruncated: (o?.data?.length ?? 0) >= CRM_OPPORTUNITIES_MAX_ROWS,
+        opportunitiesTruncated: isTruncated(oppFlags[i], o?.data?.length ?? 0, CRM_OPPORTUNITIES_MAX_ROWS),
         openActivitiesTruncated: a?.data?.truncated ?? false,
         isPending: enabled && (!o?.data || !a?.data) && !o?.isError && !a?.isError,
         isError: !!(o?.isError || a?.isError),
       })
     })
     return map
-  }, [ids, opps, acts, enabled])
+  }, [ids, opps, oppFlags, acts, enabled])
 }

@@ -6,6 +6,7 @@ import { createClient } from '@/lib/supabase/client'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { useCurrentUser } from './useCurrentUser'
 import { useSpaceRow, spaceQueryKey } from './useSpaceRow'
+import { crmQueryKeys } from '@/lib/crm/queryKeys'
 
 /**
  * スペースのアーカイブ状態を管理するフック。
@@ -24,6 +25,8 @@ export function useSpaceArchive(spaceId: string) {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: spaceQueryKey(spaceId) }),
       queryClient.invalidateQueries({ queryKey: ['userSpaces'] }),
+      // 横断の顧客一覧・LeftNav の「顧客（横断）」が数える space（アーカイブしていないもの）も、古いままにしない
+      queryClient.invalidateQueries({ queryKey: crmQueryKeys.crossSpacesAll }),
     ])
   }, [queryClient, spaceId])
 

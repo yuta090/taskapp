@@ -76,6 +76,12 @@ export const crmQueryKeys = {
     ['crm', 'cross-spaces', orgId, CROSS_SPACES_KEY_VERSION, spaceIds.join(',')] as const,
   /** space の取引先（全件） */
   accounts: (spaceId: string) => ['crm', 'accounts', spaceId, ACCOUNTS_KEY_VERSION] as const,
+  /** 取引先の一覧が上限に達したか（取得したときの印・boolean）。配列（accounts）の形を変えないため別のキーに置く */
+  accountsTruncated: (spaceId: string) => ['crm', 'accounts-truncated', spaceId, ACCOUNTS_KEY_VERSION] as const,
+  /** 商談の一覧が上限に達したか（取得したときの印・boolean）。accountsTruncated と同じ */
+  opportunitiesTruncated: (spaceId: string) => ['crm', 'opportunities-truncated', spaceId, OPPORTUNITIES_KEY_VERSION] as const,
+  /** 横断の space の名前のキーの先頭（アーカイブ・復元のあと、すべて古くする） */
+  crossSpacesAll: ['crm', 'cross-spaces'] as const,
   /** space の責任者（全件）。取引先の Inspector の「責任者」の節もここから絞る（取引先ごとに取り直さない） */
   contacts: (spaceId: string) => ['crm', 'contacts', spaceId, CONTACTS_KEY_VERSION] as const,
   /** space の商談（全件）。取引先の Inspector の「商談」の節もここから絞る（取引先ごとに取り直さない） */
