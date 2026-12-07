@@ -986,6 +986,52 @@ describe('useCrmCrossAccounts — 再接続でも epoch を進める・プロジ
   })
 })
 
+describe('useCrmCrossAccounts — 再接続の二重取得をなくす（codex 18 回目）', () => {
+  it('オフラインで初めて開く→paused→再接続: 権限の取得は 1 回だけで、その応答で確認済みになる', async () => {
+    const mock = setup()
+    const qc = newClient(2 * 60 * 1000)
+    onlineManager.setOnline(false)
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    try {
+      await waitFor(() => expect(result.current.mineStatus).toBe('paused'))
+      expect(mock.calls.filter((c) => c.table === 'crm_space_access').length).toBe(0)
+    } finally {
+      await act(async () => {
+        onlineManager.setOnline(true)
+      })
+    }
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(result.current.mineStatus).toBe('confirmed')
+    expect(mock.calls.filter((c) => c.table === 'crm_space_access').length).toBe(1)
+  })
+
+  it('LeftNav 相当の購読（useCrmCrossSpaces）が同居していて、stale のキャッシュで再接続: 同じキーの space 取得は 1 回だけで、一覧が確認済みになる', async () => {
+    const mock = setup()
+    const qc = newClient(0)
+    const { result } = renderHook(
+      () => ({ cross: useCrmCrossAccounts(ORG), nav: useCrmCrossSpaces(ORG, ['s1', 's2'], true) }),
+      { wrapper: wrap(qc) }
+    )
+    await waitFor(() => expect(result.current.cross.status).toBe('ready'))
+    await waitFor(() => expect(result.current.cross.mineStatus).toBe('confirmed'))
+    const spacesBefore = mock.calls.filter((c) => c.table === 'spaces').length
+    const mineBefore = mock.calls.filter((c) => c.table === 'crm_space_access').length
+
+    await act(async () => {
+      onlineManager.setOnline(false)
+    })
+    await act(async () => {
+      onlineManager.setOnline(true)
+    })
+    await waitFor(() => expect(mock.calls.filter((c) => c.table === 'crm_space_access').length).toBeGreaterThan(mineBefore))
+    await waitFor(() => expect(result.current.cross.mineStatus).toBe('confirmed'))
+    await waitFor(() => expect(result.current.cross.status).toBe('ready'))
+    expect(result.current.cross.spaceCount).toBe(2)
+    expect(mock.calls.filter((c) => c.table === 'spaces').length).toBe(spacesBefore + 1)
+    expect(mock.calls.filter((c) => c.table === 'crm_space_access').length).toBe(mineBefore + 1)
+  })
+})
+
 describe('useCrmCrossAccounts — space の名前（アーカイブ）の再確認', () => {
   const spacesOf = (r: { current: ReturnType<typeof useCrmCrossAccounts> }) =>
     Array.from(new Set(r.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId)))).sort()

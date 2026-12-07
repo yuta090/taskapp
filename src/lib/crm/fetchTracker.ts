@@ -5,6 +5,9 @@
  * 取得の開始と終了を QueryCache から見て、epoch より後に始まった取得かを調べる。
  * - きっかけより前に始まった取得が進行中なら、取り消して取り直す
  * - きっかけより後に始まった取得が進行中なら、新しく送らず、その結果を待つ（同じ取得を 2 回送らない）
+ * 番号は、queryFn が実際に実行された時点で振る（fetchStatus が fetching になった時点）。
+ * オフラインで止まっている（paused）間は番号なし。再接続で動き出したときに振る
+ * （オフラインの間は queryFn が実行されないので、オフラインになったあとに振られた番号は必ず再接続後の通信）。
  * React に依存しない（QueryClient だけに依存する）。
  */
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
@@ -57,6 +60,13 @@ export function getFetchTracker(queryClient: QueryClient): FetchTracker {
     const hash = event.query.queryHash
     const action = event.action
     if (action.type === 'fetch') {
+      // オフラインで始めた取得は paused から始まる。まだ queryFn は動いていないので番号を振らず、前の番号も捨てる
+      if (event.query.state.fetchStatus === 'fetching') startedAt.set(hash, ++seq)
+      else startedAt.delete(hash)
+      return
+    }
+    // 止まっていた取得が再開した（queryFn が実行される）
+    if (action.type === 'continue') {
       startedAt.set(hash, ++seq)
       return
     }
@@ -93,8 +103,9 @@ export async function refetchAfter<T = unknown>(
   refetch: (options: RefetchOptions) => Promise<QueryObserverResult<T>>
 ): Promise<QueryObserverResult<T>> {
   const query = queryClient.getQueryCache().find({ queryKey, exact: true })
-  // 進行中（fetching）だけでなく、オフラインで止まっている取得（paused）も同じに扱う（前に始まったものに相乗りすると、再接続後の結果が epoch より前として除外される）
   if (query && query.state.fetchStatus !== 'idle') {
+    // オフラインで止まっている取得は、まだ queryFn が動いていない（再開後に最新の状態を読む）ので、取り消さずに相乗りする
+    if (query.state.fetchStatus === 'paused') return refetch({ cancelRefetch: false })
     if (getFetchTracker(queryClient).startedAfter(query.queryHash, epoch)) return refetch({ cancelRefetch: false })
     // 手元の値が無い取得は cancelRefetch では取り消せないので、先に取り消す
     await queryClient.cancelQueries({ queryKey, exact: true })

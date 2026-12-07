@@ -48,7 +48,7 @@ export function useCrmCrossSpaces(
   orgId: string | null,
   spaceIds: readonly string[],
   enabled: boolean,
-  { epoch }: { epoch?: number } = {}
+  { epoch, refetchToken = 0 }: { epoch?: number; refetchToken?: number } = {}
 ) {
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null)
   if (supabaseRef.current == null) supabaseRef.current = createClient()
@@ -81,7 +81,7 @@ export function useCrmCrossSpaces(
     void refetchAfter(queryClient, queryKey, epoch, (options) => refetch(options))
     // queryKey は keyHash から決まる
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [withEpoch, active, keyHash, epoch, queryClient, refetch])
+  }, [withEpoch, active, keyHash, epoch, refetchToken, queryClient, refetch])
 
   // epoch 以後に始まった最新の取得の結果（これだけで、確認とエラーを決める）
   const settled = useSettledFetch(queryClient, queryKey)

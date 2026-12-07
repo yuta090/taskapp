@@ -12,6 +12,7 @@ import { useCrmAccessMine, type CrmMyAccessRow } from '@/lib/hooks/useCrmAccess'
 import { useCrmCrossSpaces } from '@/lib/hooks/useCrmCrossSpaces'
 import { refetchAfter } from '@/lib/crm/fetchTracker'
 import { useFetchEpoch, useSettledFetch } from '@/lib/hooks/useFetchEpoch'
+import { getFetchTracker } from '@/lib/crm/fetchTracker'
 import { fetchAccounts, CRM_ACCOUNTS_MAX_ROWS } from '@/lib/hooks/useCrmAccounts'
 import { isListTruncated, shareTruncatedMark } from '@/lib/crm/fetchTruncated'
 import { fetchOpportunities, CRM_OPPORTUNITIES_MAX_ROWS } from '@/lib/hooks/useCrmOpportunities'
@@ -89,13 +90,20 @@ export function useCrmCrossAccounts(orgId: string | null) {
   const [attempt, setAttempt] = useState(0)
   const [spacesAttempt, setSpacesAttempt] = useState(0)
   const confirming = enabledForOrg && !!orgId && !isRestoring
-  const { epoch: mineEpoch, advance: advanceEpoch } = useFetchEpoch(queryClient, confirming ? `${orgId}:${attempt}` : null)
+  const { epoch: mineBaseEpoch, advance: advanceEpoch } = useFetchEpoch(queryClient, confirming ? `${orgId}:${attempt}` : null)
+  // 再接続（offline→online）の epoch は、描画の時点ではなく、オフラインになった時点の通し番号にする。
+  // オフラインの間は queryFn が実行されない（番号が振られない）ので、オフラインになったあとに振られた番号は必ず再接続後の通信。
+  // LeftNav などが再接続の直後に始めた取得も、確認に使える（取り消して取り直さない）。epoch は戻らない（最大を取る）。
+  // token は、epoch の値が変わらない再接続でも取り直しを起こすための印
+  const [reconnect, setReconnect] = useState<{ epoch: number; token: number }>({ epoch: 0, token: 0 })
+  const mineEpoch = Math.max(mineBaseEpoch, reconnect.epoch)
   const mineKey = crmQueryKeys.accessMine(orgId ?? '')
   // 開いた・復元が終わった・読み直した・タブに戻った、いずれの epoch でも、epoch 以後に始まった取得にする
   useEffect(() => {
     if (!confirming || !orgId) return
     void refetchAfter(queryClient, crmQueryKeys.accessMine(orgId), mineEpoch, (options) => refetchMine(options))
-  }, [confirming, orgId, mineEpoch, refetchMine, queryClient])
+    // reconnect.token: 再接続のたびに（epoch が同じ値でも）取り直す
+  }, [confirming, orgId, mineEpoch, reconnect.token, refetchMine, queryClient])
   // タブに戻ったときも epoch を進める（戻る前に始まった取得に相乗りすると、古いチェックで対象が決まる）
   useEffect(() => {
     if (!confirming) return
@@ -103,13 +111,22 @@ export function useCrmCrossAccounts(orgId: string | null) {
       if (focused) advanceEpoch()
     })
   }, [confirming, advanceEpoch])
-  // 再接続（offline→online）でも epoch を進める（staleTime の内側でも権限を取り直す。自動の再取得は止めて epoch 側にそろえる）
+  // 再接続でも epoch を進める（staleTime の内側でも権限を取り直す。自動の再取得は止めて epoch 側にそろえる）
   useEffect(() => {
     if (!confirming) return
+    const tracker = getFetchTracker(queryClient)
+    // 開いたときにすでにオフラインなら、その時点の番号を控える
+    let offlineSeq: number | null = onlineManager.isOnline() ? null : tracker.seq()
     return onlineManager.subscribe((online) => {
-      if (online) advanceEpoch()
+      if (!online) {
+        offlineSeq = tracker.seq()
+        return
+      }
+      const epoch = offlineSeq ?? tracker.seq()
+      offlineSeq = null
+      setReconnect((prev) => ({ epoch: Math.max(prev.epoch, epoch), token: prev.token + 1 }))
     })
-  }, [confirming, advanceEpoch])
+  }, [confirming, queryClient])
   const mineSettled = useSettledFetch(queryClient, mineKey)
   const mineFresh = confirming && mineSettled && mineSettled.start > mineEpoch ? mineSettled : undefined
   // 確認できた行（直前までの epoch で確認できたものを含む。復元・setQueryData は入らない）
@@ -152,8 +169,12 @@ export function useCrmCrossAccounts(orgId: string | null) {
   // 組み合わせが変わったときも epoch を進める（新しい組み合わせの取得は、LeftNav などが先に始めたものに相乗りしない）。
   // mineEpoch が進んだとき（開いた・タブに戻った・読み直した）にも進む。読み直し（spacesAttempt）も同じ
   const mineIdsKey = useMemo(() => mineIds.slice().sort().join(','), [mineIds])
-  const { epoch: spacesEpoch } = useFetchEpoch(queryClient, `${mineEpoch}:${mineIdsKey}:${spacesAttempt}`)
-  const spaces = useCrmCrossSpaces(orgId, mineIds, mineIds.length > 0, { epoch: spacesEpoch })
+  // 組み合わせは mineBaseEpoch で決める（再接続の epoch で描画時点の番号に付け替えない）。再接続の epoch は最大を取る
+  const { epoch: spacesBaseEpoch } = useFetchEpoch(queryClient, `${mineBaseEpoch}:${mineIdsKey}:${spacesAttempt}`)
+  const spaces = useCrmCrossSpaces(orgId, mineIds, mineIds.length > 0, {
+    epoch: Math.max(spacesBaseEpoch, reconnect.epoch),
+    refetchToken: reconnect.token,
+  })
   const spaceInfo = spaces.info
 
   // 取りに行く space。自分のチェックの space_id だけで始め（space の名前を待たない）、

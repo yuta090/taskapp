@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { QueryClient } from '@tanstack/react-query'
+import { QueryClient, onlineManager } from '@tanstack/react-query'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
 import { getFetchTracker } from '@/lib/crm/fetchTracker'
 
@@ -35,5 +35,31 @@ describe('fetchTracker', () => {
     qc.clear()
     expect(tracker.startedAfter(hash, 0)).toBe(false)
     expect(tracker.settled(hash)).toBeUndefined()
+  })
+
+  it('番号は queryFn が実際に実行された時点で振る。オフラインで止まっている（paused）間は番号なしで、再接続で動き出したときに振る（codex 18 回目）', async () => {
+    const qc = newClient()
+    qc.mount() // 再接続で止まっている取得を再開する購読
+    const tracker = getFetchTracker(qc)
+    const key = crmQueryKeys.accessMine('o1')
+    let calls = 0
+    onlineManager.setOnline(false)
+    let promise: Promise<unknown>
+    try {
+      promise = qc.fetchQuery({ queryKey: key, queryFn: async () => (calls++, [1]) })
+      await Promise.resolve()
+      expect(qc.getQueryCache().find({ queryKey: key, exact: true })!.state.fetchStatus).toBe('paused')
+      expect(tracker.seq()).toBe(0)
+      expect(tracker.startedAfter(hashOf(qc, key), 0)).toBe(false)
+      expect(calls).toBe(0)
+    } finally {
+      onlineManager.setOnline(true)
+    }
+    await promise
+    qc.unmount()
+    expect(calls).toBe(1)
+    expect(tracker.seq()).toBe(1)
+    expect(tracker.startedAfter(hashOf(qc, key), 0)).toBe(true)
+    expect(tracker.settled(hashOf(qc, key))).toMatchObject({ start: 1, ok: true })
   })
 })
