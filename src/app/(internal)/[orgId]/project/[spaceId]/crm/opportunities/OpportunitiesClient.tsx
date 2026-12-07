@@ -243,9 +243,10 @@ export function OpportunitiesClient({ orgId, spaceId }: OpportunitiesClientProps
     () => (attention === 'only' && followUpReady ? inView.filter((o) => (issuesById.get(o.id)?.length ?? 0) > 0) : inView),
     [inView, issuesById, attention, followUpReady]
   )
-  // 見出しで選んだ列で並べる（フェーズは選択肢の並び順 sort_order。ラベルの五十音ではない）
+  // 見出しで選んだ列で並べる（フェーズは選択肢の並び順。ラベルの五十音ではない）。
+  // stages は DB の sort_order, api_name の順で届くので、その位置を使う（sort_order が同じでも設定画面と同じ順になる）
   const visible = useMemo(() => {
-    const stageOrder = new Map(stages.map((s) => [s.api_name, s.sort_order]))
+    const stageOrder = new Map(stages.map((s, i) => [s.api_name, i]))
     return sortRows(filtered, sort, (o) => {
       switch (sort?.key) {
         case 'name':

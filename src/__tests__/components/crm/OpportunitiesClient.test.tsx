@@ -229,6 +229,7 @@ function setup(
     canWrite?: boolean
     canManage?: boolean
     opps?: CrmOpportunity[]
+    stages?: CrmOpportunityStage[]
     accounts?: CrmAccount[]
     pending?: boolean
     truncated?: boolean
@@ -313,7 +314,8 @@ function setup(
     isLoadingError: false,
     error: null,
   })
-  mockStages.mockReturnValue({ stages: STAGES, activeStages: STAGES, isPending: false, isLoadingError: false, error: null })
+  const stagesList = opts.stages ?? STAGES
+  mockStages.mockReturnValue({ stages: stagesList, activeStages: stagesList, isPending: false, isLoadingError: false, error: null })
   mockSpaceAccess.mockReturnValue({
     rows: [
       { space_id: 's1', org_id: 'o1', user_id: ME, can_write: true },
@@ -482,6 +484,17 @@ describe('OpportunitiesClient — 見出しで並べ替え', () => {
     fireEvent.click(screen.getByTestId('crm-sort-amount'))
     expect(domRowIds()).toEqual(['s', 'b', 'n'])
     expect(window.location.search).toContain('sort=amount')
+  })
+
+  it('並び順（sort_order）が同じフェーズどうしも、設定画面と同じ順（取得した並び）で分かれる', () => {
+    // 設定画面は sort_order, api_name の順。procedure < quote なので、同じ 10 なら 契約手続き → 見積提出
+    const tied = [
+      { ...STAGES[1], sort_order: 10 },
+      { ...STAGES[0], sort_order: 10 },
+    ]
+    setup({ opps: [OPPS[0], OPPS[1]], stages: tied })
+    fireEvent.click(screen.getByTestId('crm-sort-stage'))
+    expect(domRowIds()).toEqual(['p2', 'p1'])
   })
 
   it('フェーズの見出しは選択肢の並び順（見積提出 → 契約手続き）で並び、もう一度押すと逆になる', () => {
