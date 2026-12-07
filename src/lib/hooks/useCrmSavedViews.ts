@@ -101,6 +101,8 @@ function loadFailedFor(queryClient: QueryClient): LoadFailedStore {
     queryClient.getQueryCache().subscribe((event) => {
       if (!isSavedViewsKey(event.query.queryKey)) return
       const hash = event.query.queryHash
+      // キャッシュから消したあとに古いクエリの出来事が遅れて届くことがある。今キャッシュにあるクエリの出来事だけ拾う
+      if (event.type !== 'removed' && queryClient.getQueryCache().get(hash) !== event.query) return
       if (event.type === 'removed') created.failed.delete(hash)
       else if (event.type === 'updated' && event.action.type === 'error') created.failed.set(hash, true)
       else if (event.type === 'updated' && event.action.type === 'success' && !event.action.manual) created.failed.set(hash, false)
@@ -178,7 +180,7 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
   const userId = meId ?? ''
   const queryKey = useMemo(() => crmQueryKeys.savedViews(spaceId, userId), [spaceId, userId])
 
-  const { data, isPending, refetch } = useQuery<CrmSavedView[]>({
+  const { data, isPending, refetch: refetchQuery } = useQuery<CrmSavedView[]>({
     queryKey,
     queryFn: async () =>
       overlayPending(await fetchViews(supabase, spaceId, userId), writesFor(queryClient), writesPrefix(spaceId, userId)),
@@ -189,6 +191,8 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
   const views = useMemo(() => all.filter((v) => v.sobject === sobject).sort(byName), [all, sobject])
   // 最初の読み込みだけでなく読み直しの失敗も含める（空の一覧が残っていても「まだありません」と見せて保存させない）。
   const failed = useLoadFailed(queryClient, queryKey)
+  // 読み直しを続けて押しても、進んでいる読み込みを止めずに待つ（止めても Supabase への通信は続くので無駄になる）
+  const refetch = useCallback(() => refetchQuery({ cancelRefetch: false }), [refetchQuery])
   const isLoadingError = !!meId && failed
   const isLoading = !!meId && isPending && !failed
 

@@ -193,14 +193,65 @@ describe('useCrmSavedViews の読み込みの失敗と書き込みの重なり',
       selects[0]({ data: [], error: null })
       await new Promise((r) => setTimeout(r, 10))
     })
-    expect(remount().result.current.isLoadingError).toBe(false)
+    const back = remount()
+    expect(back.result.current.isLoadingError).toBe(false)
+    back.unmount()
 
-    // 離れている間の失敗も拾う
+    // 誰も見ていない間の失敗も拾い、そのあとの楽観更新（setQueryData）では消さない
     mode = 'fail'
     await act(async () => {
       await qc.refetchQueries({ queryKey: crmQueryKeys.savedViews(SPACE, ME) }).catch(() => undefined)
     })
+    act(() => {
+      qc.setQueryData(crmQueryKeys.savedViews(SPACE, ME), [])
+    })
     expect(remount().result.current.isLoadingError).toBe(true)
+  })
+
+  it('キャッシュから消したあとに古い読み込みの失敗が遅れて届いても、新しい読み込みを失敗にしない', async () => {
+    let fail = true
+    const { result, qc, unmount, remount } = setup(null, () =>
+      fail ? { data: null, error: { message: 'network' } } : new Promise<MockResult>(() => {})
+    )
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    const old = qc.getQueryCache().find({ queryKey: crmQueryKeys.savedViews(SPACE, ME) })!
+    unmount()
+    qc.removeQueries({ queryKey: crmQueryKeys.savedViews(SPACE, ME) })
+    fail = false
+    const again = remount()
+    // removed のあとに古いクエリの updated/error が届く順番
+    act(() => {
+      qc.getQueryCache().notify({ type: 'updated', query: old, action: { type: 'error', error: new Error('late') } } as never)
+    })
+    expect(again.result.current.isLoadingError).toBe(false)
+    expect(again.result.current.isLoading).toBe(true)
+  })
+
+  it('一覧が残ったまま読み直しに失敗したあと、続けて押しても進んでいる読み込みを止めずに 1 本で待つ', async () => {
+    let n = 0
+    const selects: Array<(r: MockResult) => void> = []
+    const { mock, result } = setup(null, () => {
+      n += 1
+      if (n === 1) return { data: [], error: null }
+      if (n === 2) return { data: null, error: { message: 'network' } }
+      return new Promise<MockResult>((r) => selects.push(r))
+    })
+    await waitFor(() => expect(result.current.isLoading).toBe(false))
+    await act(async () => {
+      await result.current.refetch()
+    })
+    expect(result.current.isLoadingError).toBe(true)
+    act(() => {
+      void result.current.refetch()
+      void result.current.refetch()
+      void result.current.refetch()
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(mock.calls).toHaveLength(3)
+    await act(async () => {
+      selects[0]({ data: [], error: null })
+    })
+    await waitFor(() => expect(result.current.isLoadingError).toBe(false))
   })
 
   it('キャッシュから消えたキーの失敗は持ち越さない', async () => {
@@ -222,7 +273,7 @@ describe('useCrmSavedViews の読み込みの失敗と書き込みの重なり',
     const updates: Array<(r: MockResult) => void> = []
     const selects: Array<(r: MockResult) => void> = []
     let initial = true
-    const { result, cached, remount } = setup(null, (call) => {
+    const { result, qc, cached, remount } = setup(null, (call) => {
       if (call.ops.some((o) => o.op === 'update')) return new Promise<MockResult>((r) => updates.push(r))
       if (initial) {
         initial = false
@@ -246,9 +297,11 @@ describe('useCrmSavedViews の読み込みの失敗と書き込みの重なり',
       updates[0]({ data: null, error: null })
       await expect(first).rejects.toBeInstanceOf(SavedViewNotUpdatedError)
     })
+    // 書き込みのあとの読み直しが進んでいる。それを止めて読み直し、失敗させる
+    expect(selects).toHaveLength(2)
     mode = 'fail'
     await act(async () => {
-      await result.current.refetch()
+      await qc.refetchQueries({ queryKey: crmQueryKeys.savedViews(SPACE, ME) }).catch(() => undefined)
     })
     await waitFor(() => expect(result.current.isLoadingError).toBe(true))
     // 止めた読み直しの応答が遅れて届く
