@@ -78,6 +78,21 @@ function writesFor(queryClient: QueryClient): Map<string, RowWrites> {
   return writes
 }
 
+/**
+ * 最後に読み込みが通った時刻。QueryClient ごと・キーごとに持つ。
+ * setQueryData（楽観更新）は TanStack Query の isError を解くので、読み込みの成否はこちらで見る
+ */
+const fetchedOkByClient = new WeakMap<QueryClient, Map<string, number>>()
+
+function fetchedOkFor(queryClient: QueryClient): Map<string, number> {
+  let m = fetchedOkByClient.get(queryClient)
+  if (!m) {
+    m = new Map()
+    fetchedOkByClient.set(queryClient, m)
+  }
+  return m
+}
+
 const writesPrefix = (spaceId: string, userId: string) => `${spaceId}\u0000${userId}\u0000`
 
 /** 読み直した一覧に、書き込みの途中の行の画面の値を重ねる（別の行の書き込みのあとの読み直しで、途中の変更を戻さない） */
@@ -122,18 +137,24 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
   const userId = meId ?? ''
   const queryKey = useMemo(() => crmQueryKeys.savedViews(spaceId, userId), [spaceId, userId])
 
-  const { data, isPending, isError, refetch } = useQuery<CrmSavedView[]>({
+  const okKey = writesPrefix(spaceId, userId)
+  const { data, isPending, errorUpdatedAt, refetch } = useQuery<CrmSavedView[]>({
     queryKey,
-    queryFn: async () =>
-      overlayPending(await fetchViews(supabase, spaceId, userId), writesFor(queryClient), writesPrefix(spaceId, userId)),
+    queryFn: async () => {
+      const rows = await fetchViews(supabase, spaceId, userId)
+      fetchedOkFor(queryClient).set(okKey, Date.now())
+      return overlayPending(rows, writesFor(queryClient), okKey)
+    },
     enabled: enabled && !!spaceId && !!meId,
   })
 
   const all = meId ? (data ?? EMPTY_VIEWS) : EMPTY_VIEWS
   const views = useMemo(() => all.filter((v) => v.sobject === sobject).sort(byName), [all, sobject])
-  // 最初の読み込みだけでなく読み直しの失敗も含める（空の一覧が残っていても「まだありません」と見せて保存させない）
-  const isLoadingError = !!meId && isError
-  const isLoading = !!meId && isPending && !isError
+  // 最初の読み込みだけでなく読み直しの失敗も含める（空の一覧が残っていても「まだありません」と見せて保存させない）。
+  // 楽観更新の setQueryData で isError は解けるので、最後の失敗が最後の成功より後かで決める
+  const failed = errorUpdatedAt > 0 && errorUpdatedAt >= (fetchedOkFor(queryClient).get(okKey) ?? 0)
+  const isLoadingError = !!meId && failed
+  const isLoading = !!meId && isPending && !failed
 
   const patchList = useCallback(
     (updater: (rows: CrmSavedView[]) => CrmSavedView[]) => {
@@ -225,6 +246,8 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
             // （後ろに上書きが並んでいても、それが終わるまで保存されていない条件を選ばせない）
             state.deleted = true
             state.shown = null
+            // 途中の読み直しは、この行を重ねた古い一覧を入れうるので止めてから外す
+            await queryClient.cancelQueries({ queryKey })
             patchList((rows) => rows.filter((r) => r.id !== id))
             throw new SavedViewNotUpdatedError()
           }
@@ -233,7 +256,7 @@ export function useCrmSavedViews({ spaceId, orgId, meId, sobject, enabled = true
           state.confirmed = row as CrmSavedView
         }
       ),
-    [patchList, runWrite, supabase]
+    [patchList, queryClient, queryKey, runWrite, supabase]
   )
 
   const deleteView = useCallback(

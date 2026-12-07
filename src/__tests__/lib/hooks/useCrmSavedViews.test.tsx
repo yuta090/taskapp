@@ -128,6 +128,77 @@ describe('useCrmSavedViews の読み込みの失敗', () => {
   })
 })
 
+describe('useCrmSavedViews の読み込みの失敗と書き込みの重なり', () => {
+  it('読み直しが失敗したら、そのあと書き込みが終わっても、次に読めるまで isLoadingError のまま', async () => {
+    let mode: 'ok' | 'fail' | 'hang' = 'ok'
+    const updates: Array<(r: MockResult) => void> = []
+    const { result } = setup(null, (call) => {
+      if (call.ops.some((o) => o.op === 'update')) return new Promise<MockResult>((r) => updates.push(r))
+      if (mode === 'fail') return { data: null, error: { message: 'network' } }
+      if (mode === 'hang') return new Promise<MockResult>(() => {})
+      return { data: [view('a', 'Account', 'あ'), view('b', 'Account', 'い')], error: null }
+    })
+    await waitFor(() => expect(result.current.views).toHaveLength(2))
+    let pending!: Promise<void>
+    act(() => {
+      pending = result.current.updateViewFilters('a', { owner: 'u1' })
+    })
+    await waitFor(() => expect(updates).toHaveLength(1))
+    mode = 'fail'
+    await act(async () => {
+      await result.current.refetch()
+    })
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    mode = 'hang'
+    await act(async () => {
+      updates[0]({ data: view('a', 'Account', 'あ', { owner: 'u1' }), error: null })
+      await pending
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(result.current.isLoadingError).toBe(true)
+  })
+
+  it('上書き 2 本の 1 本目が 0 件になるのと読み直しの反映が重なっても、行を戻さない', async () => {
+    const updates: Array<(r: MockResult) => void> = []
+    const selects: Array<(r: MockResult) => void> = []
+    let initial = true
+    const { result, cached } = setup(null, (call) => {
+      if (call.ops.some((o) => o.op === 'update')) return new Promise<MockResult>((r) => updates.push(r))
+      if (initial) {
+        initial = false
+        return { data: [view('a', 'Account', 'あ'), view('b', 'Account', 'い')], error: null }
+      }
+      return new Promise<MockResult>((r) => selects.push(r))
+    })
+    await waitFor(() => expect(result.current.views).toHaveLength(2))
+    let first!: Promise<void>
+    let second!: Promise<void>
+    act(() => {
+      first = result.current.updateViewFilters('a', { owner: 'u1' })
+      second = result.current.updateViewFilters('a', { owner: 'u2' })
+    })
+    await waitFor(() => expect(updates).toHaveLength(1))
+    act(() => {
+      void result.current.refetch()
+    })
+    await waitFor(() => expect(selects).toHaveLength(1))
+    await act(async () => {
+      // 読み直しの結果（まだ a がある）を返し、読み直しが途中の行を重ね終えてキャッシュへ入れる前に 1 本目の 0 件を返す
+      selects[0]({ data: [view('a', 'Account', 'あ'), view('b', 'Account', 'い')], error: null })
+      await Promise.resolve()
+      updates[0]({ data: null, error: null })
+      await expect(first).rejects.toBeInstanceOf(SavedViewNotUpdatedError)
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    expect(cached().map((v) => v.id)).toEqual(['b'])
+    expect(result.current.views.map((v) => v.id)).toEqual(['b'])
+    await act(async () => {
+      updates[1]?.({ data: null, error: null })
+      await second.catch(() => undefined)
+    })
+  })
+})
+
 describe('useCrmSavedViews.createView', () => {
   it('space・組織・種類・名前・条件を入れ、返ってきた行を一覧に足す', async () => {
     const created = view('n', 'Account', '新しい', { owner: 'me' })
