@@ -1,24 +1,42 @@
 /**
  * 取引先・商談の一覧が、読み込みの上限に達したか（取得したときの事実）の印。
  *
- * 一覧のキャッシュ（crmQueryKeys.accounts / opportunities）は配列のまま変えず、印だけを別のキーに置く。
- * 配列の長さで決めると、ページ間の重複を除いた分だけ短くなり、境界の重複 1 件で上限に見えなくなるため
- * （未完了の ToDo は { rows, truncated } の形で持つ。こちらは配列を共有する画面が多いので形を変えない）。
- * 印が無いとき（印を足す前に保存されたキャッシュ）は、呼び出し側が配列の長さで決める（isTruncated）。
+ * 一覧のキャッシュ（crmQueryKeys.accounts / opportunities）は配列のまま変えない。印は配列そのものをキーにした
+ * WeakMap に持つ（取得の関数が返した配列に付ける）。配列の長さで決めると、ページ間の重複を除いた分だけ短くなり、
+ * 境界の重複 1 件で上限に見えなくなるため（未完了の ToDo は { rows, truncated } の形で持つ。こちらは配列を共有する
+ * 画面が多いので形を変えない）。
+ * - 印を別のキーに置くと、取り消された取得が遅れて終わったとき、採用されない配列の印だけが残る。配列に付ければ、
+ *   画面に届くのは採用された配列だけなので、取り消された分は自然に無視される
+ * - TanStack Query は、前回と同じ中身なら前回の配列を使い回し、違えば配列をコピーする。そのまま通すと印が消えるので、
+ *   これらの一覧の useQuery には structuralSharing: shareTruncatedMark を付けて、使われる配列に印を引き継ぐ
+ * - 印が無い配列（IndexedDB から復元したもの・印を足す前の値）は、配列の長さが上限に達しているかで決める
  * React・ブラウザに依存しない。
  */
-import type { QueryClient } from '@tanstack/react-query'
-import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { replaceEqualDeep } from '@tanstack/react-query'
 
-export function recordAccountsTruncated(qc: QueryClient, spaceId: string, truncated: boolean): void {
-  qc.setQueryData<boolean>(crmQueryKeys.accountsTruncated(spaceId), truncated)
+const truncatedLists = new WeakMap<object, boolean>()
+
+/** 取得した配列に「上限に達した（続きがありうる）か」を付けて、そのまま返す */
+export function markTruncated<T extends readonly unknown[]>(list: T, truncated: boolean): T {
+  truncatedLists.set(list, truncated)
+  return list
 }
 
-export function recordOpportunitiesTruncated(qc: QueryClient, spaceId: string, truncated: boolean): void {
-  qc.setQueryData<boolean>(crmQueryKeys.opportunitiesTruncated(spaceId), truncated)
+/** 上限（max 件）に達した一覧か。印があればそれを、無ければ配列の長さで決める */
+export function isListTruncated(list: readonly unknown[] | undefined, max: number): boolean {
+  if (!list) return false
+  return truncatedLists.get(list) ?? list.length >= max
 }
 
-/** 取得時の印があればそれを、無ければ（古いキャッシュ）配列の長さが上限に達しているかで決める */
-export function isTruncated(flag: boolean | undefined, length: number, max: number): boolean {
-  return flag ?? length >= max
+/**
+ * useQuery の structuralSharing に渡す。既定の共有（replaceEqualDeep）の結果の配列へ、取得した配列の印を引き継ぐ。
+ * 取得した配列に印が無いとき（画面での書き換え）は、直前の配列の印を引き継ぐ
+ */
+export function shareTruncatedMark(oldData: unknown, newData: unknown): unknown {
+  const shared = replaceEqualDeep(oldData, newData)
+  if (Array.isArray(shared) && Array.isArray(newData)) {
+    const flag = truncatedLists.get(newData) ?? (Array.isArray(oldData) ? truncatedLists.get(oldData) : undefined)
+    if (flag !== undefined) truncatedLists.set(shared, flag)
+  }
+  return shared
 }

@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { skipToken, useQueries, useQueryClient } from '@tanstack/react-query'
+import { useQueries, useQueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
@@ -11,7 +11,7 @@ import type { OpenActivitiesData } from '@/lib/crm/activityCache'
 import { useCrmAccessMine } from '@/lib/hooks/useCrmAccess'
 import { useCrmCrossSpaces } from '@/lib/hooks/useCrmCrossSpaces'
 import { fetchAccounts, CRM_ACCOUNTS_MAX_ROWS } from '@/lib/hooks/useCrmAccounts'
-import { isTruncated, recordAccountsTruncated, recordOpportunitiesTruncated } from '@/lib/crm/fetchTruncated'
+import { isListTruncated, shareTruncatedMark } from '@/lib/crm/fetchTruncated'
 import { fetchOpportunities, CRM_OPPORTUNITIES_MAX_ROWS } from '@/lib/hooks/useCrmOpportunities'
 import { fetchOpenActivities } from '@/lib/hooks/useCrmActivities'
 import type { CrmAccount, CrmActivity, CrmOpportunity } from '@/types/database'
@@ -21,6 +21,8 @@ const EMPTY_COMPANIES: CrossCompany[] = []
 const EMPTY_IDS: string[] = []
 const EMPTY_OPPORTUNITIES: CrmOpportunity[] = []
 const EMPTY_ACTIVITIES: CrmActivity[] = []
+/** 開いたあとの取り直しが別の取得に取って代わられたときの、取り直しの上限 */
+const MAX_VERIFY_TRIES = 3
 
 export type CrmCrossStatus =
   /** 許可リストにない組織（何も取りに行かない） */
@@ -47,8 +49,9 @@ interface SpaceAccountsState {
 
 /**
  * プロジェクトをまたいで、顧客（取引先）を会社 1 行にまとめて読む（PR18・読むだけ）。
- * - 対象は「自分にチェックがある space」だけ（useCrmAccessMine）。この画面を開いてから自分のチェックの取得が
- *   1 回成功するまでは、復元したキャッシュ（別の端末で取り消されたチェック・その space の取引先）を出さず loading にする
+ * - 対象は「自分にチェックがある space」だけ（useCrmAccessMine）。この画面を開いたあと、フック自身が呼んだ取り直しが
+ *   成功で返るまでは、復元したキャッシュ（別の端末で取り消されたチェック・その space の取引先）を出さず loading にする。
+ *   端末の時計や保存時刻は当てにしない（時刻の比較では、時計が戻ったとき復元した値が通ってしまう）
  * - space の名前・アーカイブ状態は、チェックの space_id 群を 1 本の select で読む（所属していない社内メンバーも読める）
  * - space ごとの既存のキャッシュ crmQueryKeys.accounts(spaceId) を同じ queryFn（fetchAccounts）で読む。
  *   横断用の新しいクエリ・RPC は無い。集まるのは、その人の RLS を通った行だけ
@@ -62,23 +65,35 @@ export function useCrmCrossAccounts(orgId: string | null) {
   if (supabaseRef.current == null) supabaseRef.current = createClient()
   const supabase = supabaseRef.current as unknown as SupabaseClient
 
-  // 開くたびに取り直す（refreshOnOpen）。取れるまでは、手元（IndexedDB から復元）のチェックを信じない。
-  // 「取れた」は、この画面を開いた時刻より新しく成功したこと。復元した値は保存したときの時刻のままなので、
-  // 開いたあとに復元が終わっても通らない（取得が済んだかどうかの印では、復元だけで true になる）
-  const [mountedAt] = useState(() => Date.now())
+  // 開くたびに取り直す（refreshOnOpen）。確認できるまでは、手元（IndexedDB から復元）のチェックを信じない。
+  // 「確認できた」は、このフックが開いたあとに自分で呼んだ取り直しが、成功で返ったこと（組織が変われば確認し直す）。
+  // 取得済みかどうかの印や時刻では、復元だけで通ってしまう（復元した値は保存時の時刻のまま・未来の時刻のこともある）
   const mine = useCrmAccessMine(orgId, { enabled: enabledForOrg, refreshOnOpen: true })
-  const mineVerified = enabledForOrg && mine.isSuccess && mine.dataUpdatedAt >= mountedAt
-  const mineFailed = enabledForOrg && mine.isError && mine.errorUpdatedAt >= mountedAt
-
-  // 開いたあとの取得が走っていないのに確認できていないとき（復元が取得を上書きした・組織を切り替えた）、取り直しを 1 回頼む
-  const refetchRequestedFor = useRef<string | null>(null)
-  const mineFetchStatus = mine.fetchStatus
+  const refetchMine = mine.refetch // observer に結び付いた関数で、同じ組織の間は変わらない
+  const [attempt, setAttempt] = useState(0)
+  const [verify, setVerify] = useState<{ key: string; ok: boolean } | null>(null)
+  const verifyKey = `${orgId ?? ''}:${attempt}`
   useEffect(() => {
-    if (!enabledForOrg || !orgId || mineVerified || mineFailed || mineFetchStatus !== 'idle') return
-    if (refetchRequestedFor.current === orgId) return
-    refetchRequestedFor.current = orgId
-    void queryClient.refetchQueries({ queryKey: crmQueryKeys.accessMine(orgId) })
-  }, [enabledForOrg, orgId, mineVerified, mineFailed, mineFetchStatus, queryClient])
+    if (!enabledForOrg || !orgId) return
+    let alive = true
+    const key = `${orgId}:${attempt}`
+    void (async () => {
+      // 別の取り直し（画面に戻った・開いた直後の取得）に取って代わられたとき（結果がまだ取得中）は、数回まで取り直す
+      for (let i = 0; i < MAX_VERIFY_TRIES; i++) {
+        const res = await refetchMine()
+        if (!alive) return
+        if (res.isFetching) continue
+        setVerify({ key, ok: res.isSuccess })
+        return
+      }
+      if (alive) setVerify({ key, ok: false })
+    })()
+    return () => {
+      alive = false
+    }
+  }, [enabledForOrg, orgId, attempt, refetchMine])
+  const mineVerified = enabledForOrg && verify?.key === verifyKey && verify.ok
+  const mineFailed = enabledForOrg && verify?.key === verifyKey && !verify.ok
 
   // チェックのある space（取れた直後の分だけ。復元しただけの値は使わない）
   const mineIds = useMemo(
@@ -101,7 +116,8 @@ export function useCrmCrossAccounts(orgId: string | null) {
   const states = useQueries({
     queries: targetIds.map((id) => ({
       queryKey: crmQueryKeys.accounts(id),
-      queryFn: () => fetchAccounts(supabase, id, (t) => recordAccountsTruncated(queryClient, id, t)),
+      queryFn: () => fetchAccounts(supabase, id),
+      structuralSharing: shareTruncatedMark,
     })),
     combine: (results): SpaceAccountsState[] =>
       results.map((r, i) => {
@@ -116,12 +132,6 @@ export function useCrmCrossAccounts(orgId: string | null) {
         }
       }),
   })
-  // 上限に達したかの印（取得したときの事実。配列とは別のキー。読むだけで取りに行かない）
-  const truncatedFlags = useQueries({
-    queries: targetIds.map((id) => ({ queryKey: crmQueryKeys.accountsTruncated(id), queryFn: skipToken })),
-    combine: (results) => results.map((r) => r.data as boolean | undefined),
-  })
-
   const companies = useMemo(() => {
     if (!spaceInfo) return EMPTY_COMPANIES
     const loaded: CrossSpaceAccounts[] = []
@@ -132,34 +142,34 @@ export function useCrmCrossAccounts(orgId: string | null) {
     return loaded.length === 0 ? EMPTY_COMPANIES : groupCompanies(loaded)
   }, [states, spaceInfo])
 
-  const loadedCount = states.filter((s) => s.loaded).length
   const failedCount = states.filter((s) => s.failed).length
   // 結果がまだ出ていない space（全体のエラー・空の表示は、これが 0 になってから決める）
   const pendingCount = states.filter((s) => !s.loaded && !s.failed).length
-  // 取引先の取得が上限（5,000 件）に達した space がある（続きがありうる）。印が無い古いキャッシュは配列の長さで決める
-  const truncated = states.some(
-    (s, i) => s.loaded && s.accounts && isTruncated(truncatedFlags[i], s.accounts.length, CRM_ACCOUNTS_MAX_ROWS)
-  )
+  // 取引先の取得が上限（5,000 件）に達した space がある（続きがありうる）。印は取得した配列に付いている。
+  // 印が無い配列（復元したキャッシュ）は配列の長さで決める
+  const truncated = states.some((s) => s.loaded && isListTruncated(s.accounts, CRM_ACCOUNTS_MAX_ROWS))
 
   let status: CrmCrossStatus
   if (!enabledForOrg) status = 'disabled'
-  else if (mineFailed || mine.isLoadingError || spaces.isLoadingError) status = 'error'
+  else if (mineFailed || spaces.isLoadingError) status = 'error'
   else if (!mineVerified) status = 'loading'
   else if (mineIds.length === 0 || targetIds.length === 0) status = 'noAccess'
   else if (!spaceInfo) status = 'loading'
-  else if (loadedCount > 0 && (companies.length > 0 || pendingCount === 0)) status = 'ready'
+  else if (companies.length > 0) status = 'ready'
   else if (pendingCount > 0) status = 'loading'
-  else status = 'error'
+  // 会社が 0 社で、結果が出そろった。全対象が成功したときだけ「取引先はまだありません」と確定し、
+  // 失敗が 1 つでも残るなら空とは言わず error（読み直せる）にする
+  else status = failedCount > 0 ? 'error' : 'ready'
 
   const retry = useCallback(async () => {
     const jobs: Array<Promise<unknown>> = []
-    if (orgId && (mineFailed || mine.isLoadingError)) jobs.push(queryClient.refetchQueries({ queryKey: crmQueryKeys.accessMine(orgId) }))
+    if (mineFailed) setAttempt((n) => n + 1)
     if (spaces.isLoadingError) jobs.push(spaces.retry())
     for (const s of states) {
       if (s.failed) jobs.push(queryClient.refetchQueries({ queryKey: crmQueryKeys.accounts(s.spaceId) }))
     }
     await Promise.all(jobs)
-  }, [queryClient, orgId, mineFailed, mine.isLoadingError, spaces, states])
+  }, [queryClient, mineFailed, spaces, states, setAttempt])
 
   return {
     status,
@@ -192,7 +202,6 @@ export interface CompanySpaceDetail {
  * enabled=false の間は取りに行かない。キーは各 space の既存のキャッシュ（商談・未完了の ToDo の画面と共有）
  */
 export function useCrmCompanyDetails(spaceIds: readonly string[], enabled: boolean) {
-  const queryClient = useQueryClient()
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null)
   if (supabaseRef.current == null) supabaseRef.current = createClient()
   const supabase = supabaseRef.current as unknown as SupabaseClient
@@ -203,15 +212,11 @@ export function useCrmCompanyDetails(spaceIds: readonly string[], enabled: boole
   const opps = useQueries({
     queries: ids.map((id) => ({
       queryKey: crmQueryKeys.opportunities(id),
-      queryFn: () => fetchOpportunities(supabase, id, (t) => recordOpportunitiesTruncated(queryClient, id, t)),
+      queryFn: () => fetchOpportunities(supabase, id),
+      structuralSharing: shareTruncatedMark,
       enabled,
     })),
     combine: (results) => results.map((r) => ({ data: r.data as CrmOpportunity[] | undefined, isError: r.isError })),
-  })
-  // 商談が上限に達したかの印（取得したときの事実。配列とは別のキー。読むだけで取りに行かない）
-  const oppFlags = useQueries({
-    queries: ids.map((id) => ({ queryKey: crmQueryKeys.opportunitiesTruncated(id), queryFn: skipToken })),
-    combine: (results) => results.map((r) => r.data as boolean | undefined),
   })
   const acts = useQueries({
     queries: ids.map((id) => ({
@@ -230,12 +235,12 @@ export function useCrmCompanyDetails(spaceIds: readonly string[], enabled: boole
       map.set(id, {
         opportunities: o?.data ?? EMPTY_OPPORTUNITIES,
         openActivities: a?.data?.rows ?? EMPTY_ACTIVITIES,
-        opportunitiesTruncated: isTruncated(oppFlags[i], o?.data?.length ?? 0, CRM_OPPORTUNITIES_MAX_ROWS),
+        opportunitiesTruncated: isListTruncated(o?.data, CRM_OPPORTUNITIES_MAX_ROWS),
         openActivitiesTruncated: a?.data?.truncated ?? false,
         isPending: enabled && (!o?.data || !a?.data) && !o?.isError && !a?.isError,
         isError: !!(o?.isError || a?.isError),
       })
     })
     return map
-  }, [ids, opps, oppFlags, acts, enabled])
+  }, [ids, opps, acts, enabled])
 }

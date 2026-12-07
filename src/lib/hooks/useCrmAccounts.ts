@@ -6,7 +6,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
-import { recordAccountsTruncated } from '@/lib/crm/fetchTruncated'
+import { markTruncated, shareTruncatedMark } from '@/lib/crm/fetchTruncated'
 import { syncActivitiesAfterAccountDelete } from '@/lib/crm/activityCache'
 import { localTimestamp } from '@/lib/crm/time'
 import type { CrmAccount, CrmAccountInsert, CrmAccountUpdate, CrmContact } from '@/types/database'
@@ -37,14 +37,10 @@ function pickServerOwned(row: Partial<CrmAccount> | null | undefined): Partial<C
 }
 
 /**
- * @param onFetched 取得が終わったとき、上限（5,000 件）に達したか（ページ間の重複を除く前の取得件数で決める）を知らせる。
- *   配列の長さで決めると、境界の重複 1 件で上限未満に見えるため。キャッシュの配列の形は変えず、印は呼び出し側が別のキーに置く
+ * 返す配列には、上限（5,000 件）に達したかの印を付ける（ページ間の重複を除く前の取得件数で決める。
+ * 配列の長さで決めると、境界の重複 1 件で上限未満に見えるため。isListTruncated で読む）
  */
-export async function fetchAccounts(
-  supabase: SupabaseClient,
-  spaceId: string,
-  onFetched?: (truncated: boolean) => void
-): Promise<CrmAccount[]> {
+export async function fetchAccounts(supabase: SupabaseClient, spaceId: string): Promise<CrmAccount[]> {
   const fetchPage = (from: number, to: number) =>
     // 上限を超える分は取りに行かない（空で返して読み切り扱いにする）
     from >= CRM_ACCOUNTS_MAX_ROWS
@@ -67,8 +63,7 @@ export async function fetchAccounts(
   const first = await countingFetch(0, PAGE_SIZE - 1)
   if (first.error) throw first.error
   const rows = await collectRemainingPages<CrmAccount>(first.data ?? [], countingFetch, PAGE_SIZE)
-  onFetched?.(fetchedCount >= CRM_ACCOUNTS_MAX_ROWS)
-  return rows.slice(0, CRM_ACCOUNTS_MAX_ROWS)
+  return markTruncated(rows.slice(0, CRM_ACCOUNTS_MAX_ROWS), fetchedCount >= CRM_ACCOUNTS_MAX_ROWS)
 }
 
 export interface CreateAccountInput extends Partial<Omit<CrmAccountInsert, 'id' | 'space_id' | 'org_id' | 'name'>> {
@@ -113,7 +108,8 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
 
   const { data, isPending, isLoadingError, error } = useQuery<CrmAccount[]>({
     queryKey,
-    queryFn: () => fetchAccounts(supabase, spaceId, (t) => recordAccountsTruncated(queryClient, spaceId, t)),
+    queryFn: () => fetchAccounts(supabase, spaceId),
+    structuralSharing: shareTruncatedMark,
     enabled: !!spaceId,
     // staleTime は既定（2 分）。タブを切り替えても取り直さない
   })

@@ -1,9 +1,12 @@
 import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderHook, waitFor, act } from '@testing-library/react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, hashKey } from '@tanstack/react-query'
+import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client'
+import type { Persister, PersistedClient } from '@tanstack/react-query-persist-client'
 import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { isListTruncated, markTruncated } from '@/lib/crm/fetchTruncated'
 
 const mocks = vi.hoisted(() => ({
   client: null as unknown,
@@ -396,7 +399,7 @@ describe('useCrmCrossAccounts — 開いたあとに復元されたキャッシ�
     expect(accountCalls(mock)).toHaveLength(0)
   })
 
-  it('開いたあとの取得が走っていないまま確認できていないとき（組織の切り替え）は、取り直しを 1 回頼む', async () => {
+  it('組織を切り替えたら、切り替え先の復元したチェックは信じず、取り直しが成功してから出す', async () => {
     mine = [{ space_id: 's1', can_write: false }]
     const mock = setup()
     const qc = newClient(Infinity)
@@ -406,16 +409,137 @@ describe('useCrmCrossAccounts — 開いたあとに復元されたキャッシ�
     })
     await waitFor(() => expect(result.current.status).toBe('ready'))
 
-    // 別の組織。そちらは保存時の古いチェックが手元にあり（取り直しの対象にならない新しさ）、取得は走っていない
+    // 別の組織。そちらは保存時の古いチェックが手元にある
     qc.setQueryData(crmQueryKeys.accessMine('org-2'), staleMine, { updatedAt: STALE_AT() })
     mine = [{ space_id: 's2', can_write: true }]
     spaceRows = [spaceRow('s1', '営業A'), spaceRow('s2', '営業B', 'org-2')]
     rerender({ org: 'org-2' })
-    await waitFor(() => expect(mock.calls.filter((c) => c.table === 'crm_space_access')).toHaveLength(2))
     await waitFor(() => expect(result.current.spaceCount).toBe(1))
     await waitFor(() => expect(result.current.status).toBe('ready'))
     expect(new Set(result.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId)))).toEqual(new Set(['s2']))
     expect(accountCalls(mock).map(spaceOf).sort()).toEqual(['s1', 's2'])
+  })
+})
+
+describe('useCrmCrossAccounts — 実際の復元（PersistQueryClientProvider）', () => {
+  const FUTURE = () => Date.now() + 24 * 60 * 60_000 // 端末の時計が戻った・保存した端末の時計が進んでいた
+  const staleMine = [
+    { space_id: 's1', can_write: false },
+    { space_id: 's2', can_write: true },
+    { space_id: 's3', can_write: true },
+  ]
+  function persistedClient(at: number): PersistedClient {
+    const entries = [
+      { queryKey: crmQueryKeys.accessMine(ORG), data: staleMine },
+      { queryKey: crmQueryKeys.accounts('s3'), data: accountsBySpace.s3 },
+    ]
+    return {
+      timestamp: Date.now(),
+      buster: '',
+      clientState: {
+        mutations: [],
+        queries: entries.map(({ queryKey, data }) => ({
+          queryKey,
+          queryHash: hashKey(queryKey),
+          state: {
+            data,
+            dataUpdateCount: 1,
+            dataUpdatedAt: at,
+            error: null,
+            errorUpdateCount: 0,
+            errorUpdatedAt: 0,
+            fetchFailureCount: 0,
+            fetchFailureReason: null,
+            fetchMeta: null,
+            isInvalidated: false,
+            status: 'success' as const,
+            fetchStatus: 'idle' as const,
+          },
+        })),
+      },
+    }
+  }
+  function persistWrap(qc: QueryClient, persister: Persister) {
+    return function Wrapper({ children }: { children: React.ReactNode }) {
+      return (
+        <PersistQueryClientProvider client={qc} persistOptions={{ persister, buster: '' }}>
+          {children}
+        </PersistQueryClientProvider>
+      )
+    }
+  }
+  const persisterOf = (restore: () => Promise<PersistedClient | undefined>): Persister => ({
+    persistClient: async () => {},
+    restoreClient: restore,
+    removeClient: async () => {},
+  })
+
+  beforeEach(() => {
+    mine = [{ space_id: 's1', can_write: false }]
+  })
+
+  it('保存時刻が未来の復元キャッシュ＋保留した取り直し: 会社を出さず、取引先も取りに行かない。取り直しが成功したら最新のチェックで出す', async () => {
+    const restoreGate = deferred()
+    const mineGate = deferred()
+    holdMine = mineGate.promise
+    const mock = setup()
+    const qc = newClient(Infinity)
+    const persister = persisterOf(async () => {
+      await restoreGate.promise
+      return persistedClient(FUTURE())
+    })
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: persistWrap(qc, persister) })
+    expect(result.current.status).toBe('loading')
+
+    restoreGate.resolve()
+    // 復元が入った（未来の時刻で、手元のチェックは s1・s2・s3 の 3 つ）
+    await waitFor(() => expect(qc.getQueryData(crmQueryKeys.accessMine(ORG))).toEqual(staleMine))
+    await new Promise((r) => setTimeout(r, 40))
+    expect(qc.getQueryState(crmQueryKeys.accessMine(ORG))?.dataUpdatedAt).toBeGreaterThan(Date.now())
+    expect(result.current.status).toBe('loading')
+    expect(result.current.companies).toEqual([])
+    expect(accountCalls(mock)).toHaveLength(0)
+
+    mineGate.resolve()
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(result.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId))).toEqual(['s1'])
+    expect(JSON.stringify(result.current.companies)).not.toContain('秘密の会社')
+    expect(accountCalls(mock).map(spaceOf)).toEqual(['s1'])
+  })
+
+  it('保存時刻が未来の復元キャッシュで、取り直しが失敗したら error（復元したチェックの会社は出さない）。読み直すと確認をやり直す', async () => {
+    failMine = true
+    const mock = setup()
+    const qc = newClient(Infinity)
+    const persister = persisterOf(async () => persistedClient(FUTURE()))
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: persistWrap(qc, persister) })
+    await waitFor(() => expect(result.current.status).toBe('error'))
+    expect(result.current.companies).toEqual([])
+    expect(accountCalls(mock)).toHaveLength(0)
+
+    failMine = false
+    await act(async () => {
+      await result.current.retry()
+    })
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(result.current.companies.flatMap((c) => c.entries.map((e) => e.spaceId))).toEqual(['s1'])
+    expect(accountCalls(mock).map(spaceOf)).toEqual(['s1'])
+  })
+
+  it('取り直しが返る前にアンマウントしても、あとから状態を書き込まない（エラーも出ない）', async () => {
+    const gate = deferred()
+    holdMine = gate.promise
+    setup()
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const qc = newClient(Infinity)
+    const { result, unmount } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(result.current.status).toBe('loading')
+    unmount()
+    gate.resolve()
+    await new Promise((r) => setTimeout(r, 40))
+    expect(err).not.toHaveBeenCalled()
+    err.mockRestore()
   })
 })
 
@@ -489,6 +613,25 @@ describe('useCrmCrossAccounts — 手元の空のキャッシュと取り直し'
 })
 
 describe('useCrmCrossAccounts — 取得の途中の状態', () => {
+  it('片方が空で確定・片方が失敗したら、空とは言わず error（会社 0 社で失敗が残る）。読み直せる', async () => {
+    accountsBySpace = { s1: [], s2: [] }
+    failAccountsFor = 's2'
+    setup()
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.status).toBe('error'))
+    expect(result.current.companies).toEqual([])
+    expect(result.current.hasError).toBe(true)
+
+    failAccountsFor = null
+    await act(async () => {
+      await result.current.retry()
+    })
+    await waitFor(() => expect(result.current.status).toBe('ready'))
+    expect(result.current.hasError).toBe(false)
+    expect(result.current.companies).toEqual([])
+  })
+
   it('1 space が失敗しても、残りが取得中なら error にしない（全部の結果が出てから決める）', async () => {
     failAccountsFor = 's1'
     const gate = deferred()
@@ -566,7 +709,7 @@ describe('useCrmCrossAccounts — 件数の上限', () => {
     expect(result.current.truncated).toBe(true)
   })
 
-  it('ページ間の重複を除いて 4,999 件になっても、取得は 5,000 件に達していたので truncated（印は別のキー・配列の形は変えない）', async () => {
+  it('ページ間の重複を除いて 4,999 件になっても、取得は 5,000 件に達していたので truncated（印は配列に付く・配列の形は変えない）', async () => {
     // 1 ページ 1,000 件 × 5 ページ。2 ページ目の先頭が 1 ページ目の末尾と同じ行（境界の重複）
     const idOf = (page: number, i: number) => (page === 0 ? i : page * 1000 + i - 1)
     mine = [{ space_id: 's1', can_write: false }]
@@ -586,33 +729,83 @@ describe('useCrmCrossAccounts — 件数の上限', () => {
     const cached = qc.getQueryData<unknown[]>(crmQueryKeys.accounts('s1'))
     expect(Array.isArray(cached)).toBe(true)
     expect(cached).toHaveLength(4999)
-    expect(qc.getQueryData(crmQueryKeys.accountsTruncated('s1'))).toBe(true)
+    // 印は取得した配列そのものに付く（配列の形・キャッシュのキーは変わらない）
+    expect(isListTruncated(cached as unknown[], 5000)).toBe(true)
     expect(result.current.truncated).toBe(true)
   })
 
-  it('復元したキャッシュ: 印が残っていれば配列が 4,999 件でも truncated。印が無い古いキャッシュは配列の長さ（5,000 件以上）で決める', async () => {
+  it('印が付いた配列は、4,999 件でも truncated・5,000 件でも切れていなければ false。印が無い配列（復元したキャッシュ）は配列の長さ（5,000 件以上）で決める', async () => {
     mine = [{ space_id: 's1', can_write: false }]
     setup()
-    const qc = newClient(Infinity)
-    qc.setQueryData(crmQueryKeys.accounts('s1'), manyAccounts(4999))
-    qc.setQueryData(crmQueryKeys.accountsTruncated('s1'), true)
-    const withFlag = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
-    await waitFor(() => expect(withFlag.result.current.status).toBe('ready'))
-    expect(withFlag.result.current.truncated).toBe(true)
-    withFlag.unmount()
+    const run = async (list: unknown[]) => {
+      const qc = newClient(Infinity)
+      qc.setQueryData(crmQueryKeys.accounts('s1'), list)
+      const r = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+      await waitFor(() => expect(r.result.current.status).toBe('ready'))
+      const truncated = r.result.current.truncated
+      r.unmount()
+      return truncated
+    }
+    expect(await run(markTruncated(manyAccounts(4999), true))).toBe(true)
+    expect(await run(manyAccounts(4999))).toBe(false)
+    expect(await run(manyAccounts(5000))).toBe(true)
+    expect(await run(markTruncated(manyAccounts(5000), false))).toBe(false)
+  })
 
-    const qc2 = newClient(Infinity)
-    qc2.setQueryData(crmQueryKeys.accounts('s1'), manyAccounts(4999))
-    const noFlag = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc2) })
-    await waitFor(() => expect(noFlag.result.current.status).toBe('ready'))
-    expect(noFlag.result.current.truncated).toBe(false)
-    noFlag.unmount()
+  it('同じ中身で取り直しても、使い回される配列に印が引き継がれる（既定の共有で印が消えない）', async () => {
+    const idOf = (page: number, i: number) => (page === 0 ? i : page * 1000 + i - 1)
+    mine = [{ space_id: 's1', can_write: false }]
+    setup((call) => {
+      if (call.table !== 'crm_accounts') return undefined
+      const [from] = opArgs(call, 'range') as number[]
+      const page = from / 1000
+      return { data: Array.from({ length: 1000 }, (_, i) => acc(`x${idOf(page, i)}`, 's1', `会社${idOf(page, i)}`)), error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.truncated).toBe(true))
+    const first = qc.getQueryData<unknown[]>(crmQueryKeys.accounts('s1'))
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: crmQueryKeys.accounts('s1') })
+    })
+    const second = qc.getQueryData<unknown[]>(crmQueryKeys.accounts('s1'))
+    expect(second).toHaveLength(4999)
+    expect(second).toBe(first) // 同じ中身なので前回の配列を使い回している
+    expect(isListTruncated(second, 5000)).toBe(true)
+    expect(result.current.truncated).toBe(true)
+  })
 
-    const qc3 = newClient(Infinity)
-    qc3.setQueryData(crmQueryKeys.accounts('s1'), manyAccounts(5000))
-    const noFlag5000 = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc3) })
-    await waitFor(() => expect(noFlag5000.result.current.status).toBe('ready'))
-    expect(noFlag5000.result.current.truncated).toBe(true)
+  it('取り消された取得が遅れて完了しても、採用されない配列の印は画面に届かない（手元の配列の印のまま）', async () => {
+    mine = [{ space_id: 's1', can_write: false }]
+    const gate = deferred()
+    let pages = 0
+    setup((call) => {
+      if (call.table !== 'crm_accounts') return undefined
+      const [from] = opArgs(call, 'range') as number[]
+      const page = from / 1000
+      return (async () => {
+        pages++
+        await gate.promise
+        return { data: Array.from({ length: 1000 }, (_, i) => acc(`n${page * 1000 + i}`, 's1', `新${page * 1000 + i}`)), error: null }
+      })()
+    })
+    const qc = newClient()
+    const local = markTruncated([acc('a1', 's1', '手元の会社')], false)
+    qc.setQueryData(crmQueryKeys.accounts('s1'), local, { updatedAt: Date.now() - 3600_000 })
+    const { result, rerender } = renderHook(() => useCrmCrossAccounts(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(pages).toBeGreaterThan(0))
+
+    // 書き込みの前などに、通信中の取得を止める（useCrmAccounts の cancelInFlightList と同じ）
+    await act(async () => {
+      await qc.cancelQueries({ queryKey: crmQueryKeys.accounts('s1') })
+    })
+    gate.resolve() // 止めた取得が遅れて終わる（5,000 件・切れた扱いの配列を返す）
+    await new Promise((r) => setTimeout(r, 60))
+    rerender() // 遅れて終わった取得が何かを書き換えていれば、描き直した結果に出る
+
+    expect(qc.getQueryData(crmQueryKeys.accounts('s1'))).toBe(local)
+    expect(result.current.companies.map((c) => c.name)).toEqual(['手元の会社'])
+    expect(result.current.truncated).toBe(false)
   })
 
   it('上限に達した space が無ければ truncated は false', async () => {
@@ -670,12 +863,11 @@ describe('useCrmCompanyDetails', () => {
     expect(result.current.get('s2')).toMatchObject({ opportunitiesTruncated: false, openActivitiesTruncated: false })
   })
 
-  it('商談の印が残っていれば 9,999 件でも切れた扱い。印が無ければ配列の長さ（10,000 件以上）で決める', () => {
+  it('商談の配列に印が付いていれば 9,999 件でも切れた扱い。印が無ければ配列の長さ（10,000 件以上）で決める', () => {
     setup()
     const qc = newClient(Infinity)
     const rows = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `o${i}`, account_id: 'zz', is_closed: false }))
-    qc.setQueryData(crmQueryKeys.opportunities('s1'), rows(9999))
-    qc.setQueryData(crmQueryKeys.opportunitiesTruncated('s1'), true)
+    qc.setQueryData(crmQueryKeys.opportunities('s1'), markTruncated(rows(9999), true))
     qc.setQueryData(crmQueryKeys.openActivities('s1'), { rows: [], truncated: false })
     qc.setQueryData(crmQueryKeys.opportunities('s2'), rows(9999))
     qc.setQueryData(crmQueryKeys.openActivities('s2'), { rows: [], truncated: false })
@@ -684,7 +876,7 @@ describe('useCrmCompanyDetails', () => {
     expect(result.current.get('s2')?.opportunitiesTruncated).toBe(false)
   })
 
-  it('商談を取得したとき、重複を除く前の件数が 10,000 件なら印を残す（配列は重複を除いた形のまま）', async () => {
+  it('商談を取得したとき、重複を除く前の件数が 10,000 件なら配列に印を付ける（配列は重複を除いた形のまま）', async () => {
     const idOf = (page: number, i: number) => (page === 0 ? i : page * 1000 + i - 1)
     setup((call) => {
       if (call.table === 'crm_opportunities') {
@@ -701,7 +893,9 @@ describe('useCrmCompanyDetails', () => {
     const qc = newClient()
     const { result } = renderHook(() => useCrmCompanyDetails(['s1'], true), { wrapper: wrap(qc) })
     await waitFor(() => expect(result.current.get('s1')?.isPending).toBe(false), { timeout: 3000 })
-    expect(qc.getQueryData<unknown[]>(crmQueryKeys.opportunities('s1'))).toHaveLength(9999)
+    const cached = qc.getQueryData<unknown[]>(crmQueryKeys.opportunities('s1'))
+    expect(cached).toHaveLength(9999)
+    expect(isListTruncated(cached, 10000)).toBe(true)
     expect(result.current.get('s1')?.opportunitiesTruncated).toBe(true)
   })
 })

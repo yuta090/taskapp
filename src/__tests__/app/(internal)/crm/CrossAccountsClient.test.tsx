@@ -173,6 +173,23 @@ describe('CrossAccountsClient', () => {
     expect(retry).toHaveBeenCalled()
   })
 
+  it('会社が 0 社で失敗が残るときは、「取引先はまだありません」を出さず、エラーと読み直すボタンだけを出す', () => {
+    mocks.cross.mockReturnValue({ status: 'error', companies: [], hasError: true, spaceCount: 2, retry })
+    const { unmount } = render(<CrossAccountsClient orgId="org1" />)
+    expect(screen.getByText('顧客を読み込めませんでした。')).toBeInTheDocument()
+    expect(screen.queryByText('取引先はまだありません')).toBeNull()
+    expect(screen.getAllByRole('button', { name: '読み直す' })).toHaveLength(1)
+    unmount()
+
+    // 万一 ready のまま失敗が残っていても、空とは言わない（エラー案内が 2 か所に出ないよう、読み直すは 1 つ）
+    mocks.cross.mockReturnValue({ status: 'ready', companies: [], hasError: true, spaceCount: 2, retry })
+    render(<CrossAccountsClient orgId="org1" />)
+    expect(screen.queryByText('取引先はまだありません')).toBeNull()
+    expect(screen.getByText('顧客を読み込めませんでした。')).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: '読み直す' })).toHaveLength(1)
+    expect(screen.queryByText('一部のプロジェクトを読み込めませんでした。')).toBeNull()
+  })
+
   it('一部だけ失敗したときは、読めた会社を出したうえで読み直すボタンを出す', () => {
     ready({ hasError: true })
     render(<CrossAccountsClient orgId="org1" />)

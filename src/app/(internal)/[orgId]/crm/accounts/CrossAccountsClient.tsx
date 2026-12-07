@@ -208,7 +208,7 @@ export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
             <div className="px-4 py-2 border-b border-gray-100 text-xs text-gray-600">{TRUNCATED_MESSAGE}</div>
           )}
 
-          {hasError && status === 'ready' && (
+          {hasError && status === 'ready' && companies.length > 0 && (
             <div role="alert" className="flex items-center gap-3 px-4 py-2 border-b border-gray-100 text-xs text-gray-600">
               <span>一部のプロジェクトを読み込めませんでした。</span>
               <button type="button" onClick={() => void retry()} className="text-indigo-ink hover:underline">
@@ -226,7 +226,8 @@ export function CrossAccountsClient({ orgId }: CrossAccountsClientProps) {
                   </div>
                 ))}
               </div>
-            ) : status === 'error' ? (
+            ) : status === 'error' || (hasError && companies.length === 0) ? (
+              // 失敗が残る 0 社は「取引先はまだありません」と言わない（空とは確定していない）
               <div className="px-4 py-8 text-sm text-gray-500">
                 <p>顧客を読み込めませんでした。</p>
                 <button type="button" onClick={() => void retry()} className="mt-2 text-indigo-ink hover:underline">
