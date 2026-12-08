@@ -4,6 +4,7 @@ import { renderHook, waitFor, act } from '@testing-library/react'
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
 import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { isCheckingCandidates as storeChecking } from '@/lib/crm/accountProjectsStore'
 import type { CrmAccountProject } from '@/types/database'
 
 const mocks = vi.hoisted(() => ({ client: null as unknown }))
@@ -1194,6 +1195,122 @@ describe('useCrmAccountProjects — 確認の世代（取り消された古い�
 
     await act(async () => { fetches[2].resolve([{ id: 'proj-new' }]); await new Promise((r) => setTimeout(r, 0)) })
     await waitFor(() => expect(result.current.a.isCheckingCandidates).toBe(false))
+  })
+})
+
+describe('useCrmAccountProjects — 購読なしで結果不明になっても確認待ちを残す', () => {
+  const SPACES_KEY = ['userSpaces', 'user-me', true]
+  type Spaces = Array<{ id: string }>
+
+  function mountSpaces(qc: QueryClient, fetches: Array<{ resolve: (v: Spaces) => void; reject: (e: Error) => void }>) {
+    const queryFn = () => new Promise<Spaces>((resolve, reject) => { fetches.push({ resolve, reject }) })
+    return renderHook(() => useQuery({ queryKey: SPACES_KEY, queryFn }), { wrapper: wrap(qc) })
+  }
+
+  it('候補の初回取得中に作成 → 購読をすべて外す → 結果不明: 確認待ちを記録し、先行取得が終わっても解除せず、再 mount の確認成功で解除する', async () => {
+    const releases: Array<(v: unknown) => void> = []
+    vi.stubGlobal('fetch', vi.fn(() => new Promise((r) => { releases.push(r) })))
+    setup([])
+    const qc = newClient()
+    const fetches: Array<{ resolve: (v: Spaces) => void; reject: (e: Error) => void }> = []
+    const spaces = mountSpaces(qc, fetches)
+    const first = render(qc)
+    await waitFor(() => expect(first.result.current.isPending).toBe(false))
+    await waitFor(() => expect(fetches).toHaveLength(1))
+
+    let p: Promise<unknown> = Promise.resolve()
+    act(() => { p = first.result.current.createProjectAndLink('開発') })
+    // 画面を離れる（候補の購読もすべて外れる）
+    spaces.unmount()
+    first.unmount()
+
+    await act(async () => { releases[0]({ ok: false, status: 503, json: async () => ({}) }); await p })
+    expect(storeChecking(qc, 'user-me')).toBe(true)
+
+    // 先に走っていた取得が終わっても、解除しない
+    await act(async () => { fetches[0].resolve([]); await new Promise((r) => setTimeout(r, 0)) })
+    expect(storeChecking(qc, 'user-me')).toBe(true)
+    // その場で取り直す取得も、失敗したままなら残る
+    await waitFor(() => expect(fetches.length).toBeGreaterThanOrEqual(2))
+    await act(async () => { fetches[fetches.length - 1].reject(new Error('down')); await new Promise((r) => setTimeout(r, 0)) })
+    expect(storeChecking(qc, 'user-me')).toBe(true)
+
+    // 開き直す（フックの mount）。そこでの確認の取得が成功したら解除する
+    const before = fetches.length
+    const spaces2 = mountSpaces(qc, fetches)
+    const second = render(qc)
+    expect(second.result.current.isCheckingCandidates).toBe(true)
+    await waitFor(() => expect(fetches.length).toBeGreaterThan(before))
+    await act(async () => { fetches[fetches.length - 1].resolve([{ id: 'proj-new' }]); await new Promise((r) => setTimeout(r, 0)) })
+    await waitFor(() => expect(second.result.current.isCheckingCandidates).toBe(false))
+    spaces2.unmount()
+  })
+
+  it('候補の取得そのものが無い（誰も読んだことがない）ときも確認待ちを記録する。あとで候補を読む画面が mount されたら、取り直して解除する', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network') }))
+    setup([])
+    const qc = newClient()
+    const first = render(qc)
+    await waitFor(() => expect(first.result.current.isPending).toBe(false))
+    await act(async () => { await first.result.current.createProjectAndLink('開発') })
+    first.unmount()
+    expect(storeChecking(qc, 'user-me')).toBe(true)
+
+    const fetches: Array<{ resolve: (v: Spaces) => void; reject: (e: Error) => void }> = []
+    const spaces = mountSpaces(qc, fetches)
+    await waitFor(() => expect(fetches.length).toBeGreaterThanOrEqual(1))
+    const second = render(qc)
+    expect(second.result.current.isCheckingCandidates).toBe(true)
+    await act(async () => { fetches[fetches.length - 1].resolve([{ id: 'proj-new' }]); await new Promise((r) => setTimeout(r, 0)) })
+    await waitFor(() => expect(second.result.current.isCheckingCandidates).toBe(false))
+    spaces.unmount()
+  })
+})
+
+describe('useCrmAccountProjects — 作成済みで結び付け失敗は画面をまたいで残す', () => {
+  it('応答の前に画面を外し、結び付けが失敗しても、開き直すと「結び直す」の元（作成済みのプロジェクト）が復元され、「作る」は API を呼ばずに断る', async () => {
+    let release: (v: unknown) => void = () => {}
+    const fetchMock = vi.fn(() => new Promise((r) => { release = r }))
+    vi.stubGlobal('fetch', fetchMock)
+    let failInsert = true
+    const mock = setup([], (call) => (hasOp(call, 'insert') && failInsert ? { data: null, error: { code: '42501', message: 'rls' } } : { data: null, error: null }))
+    const qc = newClient()
+    const first = render(qc)
+    await waitFor(() => expect(first.result.current.isPending).toBe(false))
+    expect(first.result.current.unlinkedProject).toBeNull()
+    let p: Promise<unknown> = Promise.resolve()
+    act(() => { p = first.result.current.createProjectAndLink('開発') })
+    first.unmount()
+    await act(async () => { release({ ok: true, status: 200, json: async () => ({ space: { id: 'proj-new', name: '開発' } }) }); await p })
+
+    const second = render(qc)
+    await waitFor(() => expect(second.result.current.isPending).toBe(false))
+    expect(second.result.current.unlinkedProject).toEqual({ id: 'proj-new', name: '開発' })
+    // 「作る」は通らない（別のプロジェクトを作らせない）。結び直すための情報を返す
+    let blocked: Awaited<ReturnType<typeof second.result.current.createProjectAndLink>> = { ok: true, project: { id: '', name: '' } }
+    await act(async () => { blocked = await second.result.current.createProjectAndLink('開発') })
+    expect(blocked).toMatchObject({ ok: false, createdProject: { id: 'proj-new', name: '開発' } })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // 結び直しが成功したら消える
+    failInsert = false
+    await act(async () => { await second.result.current.createProjectAndLink('開発', { id: 'proj-new', name: '開発' }) })
+    await waitFor(() => expect(second.result.current.unlinkedProject).toBeNull())
+    expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(2)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('別の取引先には出ない（取引先ごとに持つ）', async () => {
+    stubCreateApi(200, { space: { id: 'proj-new', name: '開発' } })
+    setup([], (call) => (hasOp(call, 'insert') ? { data: null, error: { code: '42501', message: 'rls' } } : { data: null, error: null }))
+    const qc = newClient()
+    const a = render(qc, 'acc-a')
+    await waitFor(() => expect(a.result.current.isPending).toBe(false))
+    await act(async () => { await a.result.current.createProjectAndLink('開発') })
+    expect(a.result.current.unlinkedProject).toEqual({ id: 'proj-new', name: '開発' })
+    const b = render(qc, 'acc-b')
+    await waitFor(() => expect(b.result.current.isPending).toBe(false))
+    expect(b.result.current.unlinkedProject).toBeNull()
   })
 })
 

@@ -338,3 +338,27 @@ describe('AccountProjectsSection — 取引先が変わったときの「プロ�
     expect(screen.queryByRole('alert')).toBeNull()
   })
 })
+
+describe('AccountProjectsSection — 作成済みで結べなかったプロジェクトの復元（画面を開き直したあと）', () => {
+  type CreateResult = Awaited<ReturnType<NonNullable<AccountProjectsSectionData['create']>['onCreate']>>
+  type OnCreate = (name: string, resume?: { id: string; name: string }) => Promise<CreateResult>
+
+  it('relink があるときは「プロジェクトを作る」を出さず、結び直す操作だけ出す。押すと作らず、作成済みのプロジェクトへ結ぶ', async () => {
+    const onCreate = vi.fn<OnCreate>(async () => null)
+    render(
+      <AccountProjectsSection
+        items={[]}
+        canEdit
+        create={{ accountId: 'acc-1', initialName: '商談', disabledReason: 'プロジェクトの候補を確認しています', relink: { id: 'p9', name: '導入 A' }, onCreate }}
+      />
+    )
+    expect(screen.queryByRole('button', { name: 'プロジェクトを作る' })).toBeNull()
+    expect(screen.getByText(/導入 A/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを結び直す' }))
+    expect(screen.getByRole('textbox', { name: 'プロジェクト名' })).toHaveValue('導入 A')
+    expect(screen.getByRole('textbox', { name: 'プロジェクト名' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: '作る' })).toBeNull()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '結び直す' })) })
+    expect(onCreate).toHaveBeenCalledWith('導入 A', { id: 'p9', name: '導入 A' })
+  })
+})

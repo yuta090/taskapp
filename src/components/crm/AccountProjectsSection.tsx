@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import { Plus, X as XIcon } from '@phosphor-icons/react'
 import { INPUT_CLASS } from '@/components/crm/InspectorField'
+import { linkFailureMessage } from '@/lib/crm/accountProjects'
 
 /** 節に並べる、結んだプロジェクト 1 件 */
 export interface AccountProjectItem {
@@ -44,6 +45,11 @@ export interface AccountProjectsSectionData {
     initialName: string
     /** 空でなければ押せない。その理由を出す（取引先が空のとき） */
     disabledReason: string | null
+    /**
+     * 作れたが結べていないプロジェクト（画面を開き直しても残っている分。無ければ null）。
+     * ある間は「プロジェクトを作る」を出さず、このプロジェクトへ結び直す操作だけにする
+     */
+    relink?: { id: string; name: string } | null
     onCreate: (
       name: string,
       resume?: { id: string; name: string }
@@ -103,7 +109,9 @@ export function AccountProjectsSection({
     setFormAccountId(null)
   }
   // 今の取引先のぶんの再試行だけを有効にする
-  const activeResume = resume && resume.accountId === accountId ? resume : null
+  // 画面を開き直しても残っている結び直し（ストアから渡される）も、同じ扱いにする
+  const storedResume = create?.relink && accountId != null ? { ...create.relink, accountId } : null
+  const activeResume = resume && resume.accountId === accountId ? resume : storedResume
 
   const openCreate = () => {
     if (accountId == null) return
@@ -232,13 +240,17 @@ export function AccountProjectsSection({
             <>
               <button
                 type="button"
-                disabled={create.disabledReason != null}
+                disabled={create.disabledReason != null && !storedResume}
                 onClick={openCreate}
                 className="h-7 rounded-md px-2.5 text-xs font-medium bg-surface text-gray-700 border border-gray-200 hover:bg-gray-50 transition-colors disabled:opacity-50 disabled:hover:bg-surface disabled:cursor-default"
               >
-                プロジェクトを作る
+                {storedResume ? 'プロジェクトを結び直す' : 'プロジェクトを作る'}
               </button>
-              {create.disabledReason != null && <p className="text-xs text-gray-500">{create.disabledReason}</p>}
+              {storedResume ? (
+                <p className="text-xs text-gray-500">{linkFailureMessage(storedResume.name)}</p>
+              ) : (
+                create.disabledReason != null && <p className="text-xs text-gray-500">{create.disabledReason}</p>
+              )}
             </>
           )}
           {creating && (

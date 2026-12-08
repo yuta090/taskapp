@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
-import { hashKey, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { hashKey, skipToken, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
@@ -12,13 +12,17 @@ import {
   beginCandidateCheck,
   beginPendingLink,
   claimCandidateFetch,
+  clearUnlinkedProject,
   endCandidateFetch,
   getCreatingProject,
   getPendingLinks,
+  getUnlinkedProject,
   isCheckingCandidates as readCheckingCandidates,
   isPendingLink,
+  setUnlinkedProject,
   subscribeAccountProjectsStore,
   trackCreatingProject,
+  type UnlinkedProject,
 } from '@/lib/crm/accountProjectsStore'
 import type { CrmAccountProject, CrmAccountProjectInsert } from '@/types/database'
 
@@ -81,7 +85,9 @@ function fetchCandidatesFromServer(queryClient: QueryClient, userId: string, gen
   const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
     if (event.type === 'updated' && event.query.queryHash === hash && event.action.type === 'success' && !event.action.manual) served = true
   })
-  queryClient.fetchQuery({ queryKey, staleTime: 0 }).then(
+  // 購読が無いと、fetchQuery は取得の関数を引き継がない（Missing queryFn）。キャッシュに残っている取得の関数を明示して渡す
+  const existing = queryClient.getQueryCache().find({ queryKey, exact: true })?.options.queryFn
+  queryClient.fetchQuery({ queryKey, ...(existing && existing !== skipToken ? { queryFn: existing } : {}), staleTime: 0 }).then(
     () => {
       unsubscribe()
       endCandidateFetch(queryClient, userId, generation, served)
@@ -133,6 +139,11 @@ export interface UseCrmAccountProjectsResult {
    * この間は「作る」を押せなくする（候補に作ったプロジェクトが出るのを待たずに作り直すと、二重に作ってしまう）
    */
   isCheckingCandidates: boolean
+  /**
+   * 作れたが結べなかったプロジェクト（userId × 営業 space × 取引先ごとに画面をまたいで共有する。無ければ null）。
+   * ある間は、新しく作る操作を通さず、このプロジェクトへ結び直す操作だけにする。結べたら消える
+   */
+  unlinkedProject: UnlinkedProject | null
   /** 取引先に、同じ組織のプロジェクト（space）を結ぶ */
   linkProject: (projectSpaceId: string) => Promise<void>
   /** 結びつきを外す（プロジェクトそのものは消えない） */
@@ -377,15 +388,23 @@ export function useCrmAccountProjects({
   }, [queryClient, enabled, meId, isCheckingCandidates])
 
   const checkCandidates = useCallback(async (): Promise<void> => {
-    // 取り直せる候補の取得が無ければ待つものは無い（誰も候補を読んでいない）。次に使われるときに取り直すよう、古くだけしておく
-    const query = meId ? queryClient.getQueryCache().find({ queryKey: candidatesKey(meId), exact: true }) : undefined
-    if (!meId || !query || query.isDisabled() || !query.options.queryFn) {
+    // 誰が作ったか分からないときは、確認の記録を置く先が無い（次に使われるときに取り直すよう、古くだけしておく）
+    if (!meId) {
       void queryClient.invalidateQueries({ queryKey: ['userSpaces'] })
       return
     }
+    // 購読の有無・取得の有無にかかわらず、確認待ちを先に記録する（確認の取得が成功するまで「作る」を止める）
     const generation = beginCandidateCheck(queryClient, meId)
     // 初回の取得が走っているときは invalidate だけだと作る前のリクエストを使い回すので、取り消してから取り直す
     await queryClient.cancelQueries({ queryKey: candidatesKey(meId), exact: true })
+    const query = queryClient.getQueryCache().find({ queryKey: candidatesKey(meId), exact: true })
+    const queryFn = query?.options.queryFn
+    if (!queryFn || queryFn === skipToken) {
+      // 取り直す手段が無い（誰も候補を読んだことがない）。確認待ちのまま残し、次にフックが mount されたときの確認の取得で解除する
+      endCandidateFetch(queryClient, meId, generation, false)
+      void queryClient.invalidateQueries({ queryKey: ['userSpaces'] })
+      return
+    }
     // 取り直しが終わるのは待たない（画面を「作っています」のまま止めない）
     fetchCandidatesFromServer(queryClient, meId, generation)
   }, [queryClient, meId])
@@ -393,10 +412,28 @@ export function useCrmAccountProjects({
   // 作っている最中の呼び出しは、userId × 営業 space × 取引先ごとにストアへ置く（別の取引先の呼び出しに、前の取引先向けの結果を返さない。
   // フックを作り直しても（別の画面へ行って同じ取引先を開き直す）残るので、2 本目の POST を出さない）
 
+  // 作れたが結べなかったプロジェクト。画面を閉じても、開き直したときに「結び直す」を復元できるよう、ストアで持つ
+  const unlinkedProject = useSyncExternalStore(
+    subscribeStore,
+    () => getUnlinkedProject(queryClient, meId ?? '', spaceId, accountId),
+    () => null
+  )
+  // 一覧に出た（別の経路で結べた・取り直しで見えた）なら、結び直しの元は要らない
+  useEffect(() => {
+    if (unlinkedProject && links.some((r) => r.project_space_id === unlinkedProject.id)) {
+      clearUnlinkedProject(queryClient, meId ?? '', spaceId, accountId, unlinkedProject.id)
+    }
+  }, [queryClient, meId, spaceId, accountId, unlinkedProject, links])
+
   const createProjectAndLink = useCallback(
     (rawName: string, existing?: { id: string; name: string }): Promise<CreateProjectAndLinkResult> => {
       const inflight = getCreatingProject<CreateProjectAndLinkResult>(queryClient, meId ?? '', spaceId, accountId)
       if (inflight) return inflight
+      // 作れたが結べていないプロジェクトがあるときは、新しく作らない（別のプロジェクトを作らせず、結び直しへ戻す）
+      const unlinked = getUnlinkedProject(queryClient, meId ?? '', spaceId, accountId)
+      if (!existing && unlinked) {
+        return Promise.resolve({ ok: false, message: linkFailureMessage(unlinked.name), createdProject: unlinked })
+      }
       // 候補を確認している間は作らない（画面でも止めているが、連打・別の経路からも作らせない）。結ぶだけの再試行は止めない
       if (!existing && readCheckingCandidates(queryClient, meId)) {
         return Promise.resolve({ ok: false, message: CHECKING_CANDIDATES_MESSAGE })
@@ -408,7 +445,10 @@ export function useCrmAccountProjects({
         if (existing) {
           // 作成済みのプロジェクトへ結ぶだけ（再試行）。すでに結んであれば、何もせず成功にする
           project = existing
-          if (readList().some((r) => r.project_space_id === project.id)) return { ok: true, project }
+          if (readList().some((r) => r.project_space_id === project.id)) {
+            clearUnlinkedProject(queryClient, meId ?? '', spaceId, accountId, project.id)
+            return { ok: true, project }
+          }
         } else {
           try {
             const res = await fetch('/api/spaces/create-with-preset', {
@@ -447,8 +487,11 @@ export function useCrmAccountProjects({
         try {
           await linkProject(project.id)
         } catch {
+          // 画面を閉じていても結び直せるよう、作成済みのプロジェクトを残す
+          setUnlinkedProject(queryClient, meId ?? '', spaceId, accountId, project)
           return { ok: false, message: linkFailureMessage(project.name), createdProject: project }
         }
+        clearUnlinkedProject(queryClient, meId ?? '', spaceId, accountId, project.id)
         return { ok: true, project }
       }
 
@@ -465,6 +508,7 @@ export function useCrmAccountProjects({
     isLoadingError,
     error: error ?? null,
     isCheckingCandidates,
+    unlinkedProject,
     linkProject,
     unlinkProject,
     createProjectAndLink,

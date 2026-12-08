@@ -24,8 +24,16 @@ interface Store {
   generation: Map<string, number>
   /** 進行中の作成（userId × 営業 space × 取引先）。応答を処理し終えるまで残る */
   creating: Map<string, Promise<unknown>>
+  /** 作れたが結べなかったプロジェクト（userId × 営業 space × 取引先）。結び直しに成功するまで残る */
+  unlinked: Map<string, UnlinkedProject>
   /** 自分の権限を変えた space（営業 space の id）。確認し直しが成功するまで LeftNav は取引先の行を伏せる。変わるたびに別の Map */
   selfAccess: ReadonlyMap<string, SelfAccessHold>
+}
+
+/** 作れたが結べなかったプロジェクト（結び直しの元） */
+export interface UnlinkedProject {
+  id: string
+  name: string
 }
 
 /** pending: 変更の応答待ちの数。epoch: 変更が終わった時点の取得の通し番号（これより後に始まった成功の取得で確認し直せたことになる） */
@@ -47,6 +55,7 @@ function storeOf(queryClient: QueryClient): Store {
       running: new Set(),
       generation: new Map(),
       creating: new Map(),
+      unlinked: new Map(),
       selfAccess: NO_HOLDS,
     }
     stores.set(queryClient, store)
@@ -155,6 +164,30 @@ export function trackCreatingProject<T>(queryClient: QueryClient, userId: string
   }
   promise.then(release, release)
   return promise
+}
+
+/** 作れたが結べなかったプロジェクト（無ければ null）。フックを作り直しても同じ値（同じ参照）が返る */
+export function getUnlinkedProject(queryClient: QueryClient, userId: string, spaceId: string, accountId: string): UnlinkedProject | null {
+  return storeOf(queryClient).unlinked.get(creatingKey(userId, spaceId, accountId)) ?? null
+}
+
+/** 作れたが結べなかったプロジェクトを残す（結び直しに成功するまで、同じ取引先で「作る」を通さない） */
+export function setUnlinkedProject(queryClient: QueryClient, userId: string, spaceId: string, accountId: string, project: UnlinkedProject): void {
+  const store = storeOf(queryClient)
+  const key = creatingKey(userId, spaceId, accountId)
+  const current = store.unlinked.get(key)
+  if (current && current.id === project.id && current.name === project.name) return
+  store.unlinked.set(key, { id: project.id, name: project.name })
+  emit(store)
+}
+
+/** 結べた（または、すでに結んであった）ので消す。別のプロジェクトのものが残っているときは消さない */
+export function clearUnlinkedProject(queryClient: QueryClient, userId: string, spaceId: string, accountId: string, projectId: string): void {
+  const store = storeOf(queryClient)
+  const key = creatingKey(userId, spaceId, accountId)
+  if (store.unlinked.get(key)?.id !== projectId) return
+  store.unlinked.delete(key)
+  emit(store)
 }
 
 /** 自分の権限を変えた space の一覧（変わるたびに別の Map。変わらない間は同じ値） */

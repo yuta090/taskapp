@@ -146,6 +146,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     pendingIds: projectPendingIds,
     isPending: projectLinksPending,
     isCheckingCandidates: projectCandidatesChecking,
+    unlinkedProject,
     linkProject,
     unlinkProject,
     createProjectAndLink,
@@ -450,6 +451,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
                 : projectCandidatesChecking
                   ? 'プロジェクトの候補を確認しています。確認できると、もう一度作れます'
                   : null,
+              relink: unlinkedProject,
               onCreate: async (name, resume) => {
                 const result = await createProjectAndLink(name, resume)
                 if (result.ok) return null
@@ -644,6 +646,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     projectPendingIds,
     projectLinksPending,
     projectCandidatesChecking,
+    unlinkedProject,
     userSpaces,
     linkProject,
     unlinkProject,
