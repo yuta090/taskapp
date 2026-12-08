@@ -60,8 +60,15 @@ export function linkFailureMessage(projectName: string): string {
   return `プロジェクト「${projectName}」は作りました。結べませんでした。取引先のプロジェクトの節から結び直してください`
 }
 
-/** 結び直しが DB に断られた（プロジェクトの削除・メンバーでなくなった）ときの文。取りやめれば、新しく作れる */
-export function linkRejectedMessage(projectName: string): string {
+/**
+ * 結び直しが DB に断られたときの文。
+ * 23503 は結ぶ先のプロジェクトが無い（取りやめれば、新しく作れる）。
+ * 42501 は納品プロジェクトのメンバー資格・営業 space の編集権限・二要素認証のどれでも起きるので、原因を決めず権限の確認を案内する
+ */
+export function linkRejectedMessage(projectName: string, code?: string): string {
+  if (code === '42501') {
+    return '権限が足りず結べませんでした。納品プロジェクトのメンバーか、営業 space の編集権限、二要素認証を確認してください。'
+  }
   return `プロジェクト「${projectName}」は結べません。削除されたか、メンバーでなくなった可能性があります。「このプロジェクトを結ばずに閉じる」を押すと、新しく作れます`
 }
 

@@ -262,6 +262,7 @@ describe('useCrmInspector — 結んだプロジェクトの行・作って結�
           projectsSection: {
             create: {
               disabledReason: string | null
+              relinkPending?: boolean
               onDiscard: () => void
               onCreate: (
                 name: string,
@@ -330,7 +331,7 @@ describe('useCrmInspector — 結んだプロジェクトの行・作って結�
     it('結び直しが DB に断られたときは、その理由の文を返す。取りやめは discardUnlinked を呼ぶ', async () => {
       const created = { id: 'p9', name: '導入' }
       const discardUnlinked = vi.fn()
-      const createProjectAndLink = vi.fn().mockResolvedValue({ ok: false, message: '結べませんでした', createdProject: created, linkRejected: true })
+      const createProjectAndLink = vi.fn().mockResolvedValue({ ok: false, message: '結べませんでした', createdProject: created, linkRejected: true, linkRejectedCode: '23503' })
       h.projects.mockReturnValue(projectsResult({ createProjectAndLink, discardUnlinked }))
       renderHarness({ kind: 'opportunity', id: 'o1' })
       await screen.findByTestId('opportunity-inspector')
@@ -339,6 +340,25 @@ describe('useCrmInspector — 結んだプロジェクトの行・作って結�
       expect(out).toMatchObject({ created, message: expect.stringContaining('メンバーでなくなった') })
       createOf().onDiscard()
       expect(discardUnlinked).toHaveBeenCalledTimes(1)
+    })
+
+    it('42501 で断られたときは、権限を確認する案内を返す（新規作成へ誘導しない）', async () => {
+      const created = { id: 'p9', name: '導入' }
+      const createProjectAndLink = vi.fn().mockResolvedValue({ ok: false, message: '結べませんでした', createdProject: created, linkRejected: true, linkRejectedCode: '42501' })
+      h.projects.mockReturnValue(projectsResult({ createProjectAndLink }))
+      renderHarness({ kind: 'opportunity', id: 'o1' })
+      await screen.findByTestId('opportunity-inspector')
+
+      const out = await createOf().onCreate('導入', created)
+      expect(out).toMatchObject({ created, message: expect.stringContaining('営業 space の編集権限、二要素認証を確認') })
+      expect((out as { message: string }).message).not.toContain('新しく作れ')
+    })
+
+    it('結び直しの応答待ち（isRelinking）の間は、画面へ relinkPending を渡す', async () => {
+      h.projects.mockReturnValue(projectsResult({ isRelinking: true, unlinkedProject: { id: 'p9', name: '導入' } }))
+      renderHarness({ kind: 'opportunity', id: 'o1' })
+      await screen.findByTestId('opportunity-inspector')
+      expect(createOf().relinkPending).toBe(true)
     })
   })
 })

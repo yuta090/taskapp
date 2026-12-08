@@ -4,6 +4,7 @@ import {
   accountPagePath,
   createProjectFailureMessage,
   linkFailureMessage,
+  linkRejectedMessage,
   linkableProjects,
   projectNameOf,
 } from '@/lib/crm/accountProjects'
@@ -75,5 +76,18 @@ describe('linkFailureMessage（作ったが結べなかったとき）', () => {
     const m = linkFailureMessage('開発 A')
     expect(m).toContain('開発 A')
     expect(m).toContain('結べませんでした。取引先のプロジェクトの節から結び直してください')
+  })
+})
+
+describe('linkRejectedMessage（結び直しが DB に断られたとき）', () => {
+  it('42501（原因を特定できない）は権限の確認を案内し、新規作成へは誘導しない', () => {
+    const m = linkRejectedMessage('開発 A', '42501')
+    expect(m).toBe('権限が足りず結べませんでした。納品プロジェクトのメンバーか、営業 space の編集権限、二要素認証を確認してください。')
+    expect(m).not.toContain('新しく作れ')
+  })
+  it('23503（結ぶ先が無い）は、今の案内のまま', () => {
+    const m = linkRejectedMessage('開発 A', '23503')
+    expect(m).toContain('開発 A')
+    expect(m).toContain('新しく作れます')
   })
 })

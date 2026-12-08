@@ -147,6 +147,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     isPending: projectLinksPending,
     isCheckingCandidates: projectCandidatesChecking,
     unlinkedProject,
+    isRelinking: projectRelinking,
     discardUnlinked,
     linkProject,
     unlinkProject,
@@ -453,12 +454,13 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
                   ? 'プロジェクトの候補を確認しています。確認できると、もう一度作れます'
                   : null,
               relink: unlinkedProject,
+              relinkPending: projectRelinking,
               onCreate: async (name, resume) => {
                 const result = await createProjectAndLink(name, resume)
                 if (result.ok) return null
                 if (!result.createdProject) return result.message
                 // 結び直しが DB に断られたときは、その理由（取りやめれば作り直せる）を出す
-                return { message: result.linkRejected ? linkRejectedMessage(result.createdProject.name) : result.message, created: result.createdProject }
+                return { message: result.linkRejected ? linkRejectedMessage(result.createdProject.name, result.linkRejectedCode) : result.message, created: result.createdProject }
               },
               onDiscard: discardUnlinked,
             },
@@ -651,6 +653,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     projectLinksPending,
     projectCandidatesChecking,
     unlinkedProject,
+    projectRelinking,
     discardUnlinked,
     userSpaces,
     linkProject,

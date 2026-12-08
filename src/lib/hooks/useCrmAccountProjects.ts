@@ -58,12 +58,12 @@ function isUnknownLinkOutcome(err: unknown): boolean {
 }
 
 /**
- * 結び直しが DB に確定して断られたか（結ぶ先のプロジェクトが無い 23503・メンバーでなくなった 42501）。
+ * 結び直しが DB に確定して断られたときの code（結ぶ先のプロジェクトが無い 23503・権限が足りない 42501。それ以外は null）。
  * 通信の失敗や一意制約違反とは違い、結び直しを繰り返しても通らない
  */
-function isRejectedLink(err: unknown): boolean {
+function rejectedLinkCode(err: unknown): '23503' | '42501' | null {
   const code = (err as { code?: unknown } | null)?.code
-  return code === '23503' || code === '42501'
+  return code === '23503' || code === '42501' ? code : null
 }
 
 function toError(err: unknown, fallback: string): Error {
@@ -138,7 +138,7 @@ export interface UseCrmAccountProjectsOptions {
 export type CreateProjectAndLinkResult =
   | { ok: true; project: { id: string; name: string } }
   /** createdProject は、プロジェクトは作れたが結べなかったときだけ入る（再試行は、これを渡して結ぶだけにする） */
-  | { ok: false; message: string; createdProject?: { id: string; name: string }; linkRejected?: boolean }
+  | { ok: false; message: string; createdProject?: { id: string; name: string }; linkRejected?: boolean; linkRejectedCode?: '23503' | '42501' }
 
 export interface UseCrmAccountProjectsResult {
   links: CrmAccountProject[]
@@ -158,7 +158,9 @@ export interface UseCrmAccountProjectsResult {
    * ある間は、新しく作る操作を通さず、このプロジェクトへ結び直す操作だけにする。結べたら消える
    */
   unlinkedProject: UnlinkedProject | null
-  /** 「結び直す」の記録を消して、新しく作れるようにする（作ったプロジェクトは消えない。画面から明示的に取りやめたときだけ呼ぶ） */
+  /** 「結び直す」の記録のプロジェクトへ結ぶ INSERT の応答をまだ処理し終えていない間 true（この間は取りやめられない。フックを作り直しても残る） */
+  isRelinking: boolean
+  /** 「結び直す」の記録を消して、新しく作れるようにする（作ったプロジェクトは消えない。画面から明示的に取りやめたときだけ呼ぶ。応答待ちの間は何もしない） */
   discardUnlinked: () => void
   /** 取引先に、同じ組織のプロジェクト（space）を結ぶ */
   linkProject: (projectSpaceId: string) => Promise<void>
@@ -417,27 +419,49 @@ export function useCrmAccountProjects({
     if (generation !== null) fetchCandidatesFromServer(queryClient, meId, generation)
   }, [queryClient, enabled, meId, isCheckingCandidates])
 
-  const checkCandidates = useCallback(async (): Promise<void> => {
-    // 誰が作ったか分からないときは、確認の記録を置く先が無い（次に使われるときに取り直すよう、古くだけしておく）
-    if (!meId) {
-      void queryClient.invalidateQueries({ queryKey: ['userSpaces'] })
-      return
-    }
-    // 購読の有無・取得の有無にかかわらず、確認待ちを先に記録する（確認の取得が成功するまで「作る」を止める）
-    const generation = beginCandidateCheck(queryClient, meId)
-    // 初回の取得が走っているときは invalidate だけだと作る前のリクエストを使い回すので、取り消してから取り直す
-    await queryClient.cancelQueries({ queryKey: candidatesKey(meId), exact: true })
-    const query = queryClient.getQueryCache().find({ queryKey: candidatesKey(meId), exact: true })
-    const queryFn = query?.options.queryFn
-    if (!queryFn || queryFn === skipToken) {
-      // 取り直す手段が無い（誰も候補を読んだことがない）。確認待ちのまま残し、次にフックが mount されたときの確認の取得で解除する
-      endCandidateFetch(queryClient, meId, generation, false)
-      void queryClient.invalidateQueries({ queryKey: ['userSpaces'] })
-      return
-    }
-    // 取り直しが終わるのは待たない（画面を「作っています」のまま止めない）
-    fetchCandidatesFromServer(queryClient, meId, generation)
-  }, [queryClient, meId])
+  // 確認の世代を取ったあと、候補をサーバーから取り直す（取り直しが終わるのは待たない）
+  const fetchCandidatesChecked = useCallback(
+    (userId: string, generation: number): void => {
+      const query = queryClient.getQueryCache().find({ queryKey: candidatesKey(userId), exact: true })
+      const queryFn = query?.options.queryFn
+      if (!queryFn || queryFn === skipToken) {
+        // 取り直す手段が無い（誰も候補を読んだことがない）。確認待ちのまま残し、次にフックが mount されたときの確認の取得で解除する
+        endCandidateFetch(queryClient, userId, generation, false)
+        void queryClient.invalidateQueries({ queryKey: ['userSpaces'] })
+        return
+      }
+      fetchCandidatesFromServer(queryClient, userId, generation)
+    },
+    [queryClient]
+  )
+
+  // 候補（space の一覧）を取り直す手順は 1 つ。「作れたかどうか分からない」（check: true）も「作れた」も、ここを通る。
+  // 確認待ち（どの取引先のものでも、この userId に残っているもの）があるときは、取り消した取得を新しい世代の確認として追跡し直す
+  // （invalidate だけだと、取り直しが成功しても確認に引き継がれず、「確認しています」が残る）。無ければ従来どおり古くするだけ
+  const refreshCandidates = useCallback(
+    async ({ check }: { check: boolean }): Promise<void> => {
+      // 誰が作ったか分からないときは、確認の記録を置く先が無い（次に使われるときに取り直すよう、古くしておく）
+      if (!meId) {
+        await queryClient.cancelQueries({ queryKey: ['userSpaces'] })
+        void queryClient.invalidateQueries({ queryKey: ['userSpaces'], refetchType: 'active' })
+        return
+      }
+      const spacesKey = ['userSpaces', meId]
+      // 購読の有無・取得の有無にかかわらず、確認待ちを先に記録する（確認の取得が成功するまで「作る」を止める）
+      const generation = check || readCheckingCandidates(queryClient, meId) ? beginCandidateCheck(queryClient, meId) : null
+      // 初回の取得が走っているときは invalidate だけだと作る前のリクエストを使い回すので、取り消してから取り直す
+      await queryClient.cancelQueries({ queryKey: spacesKey })
+      if (generation === null) {
+        void queryClient.invalidateQueries({ queryKey: spacesKey, refetchType: 'active' })
+        return
+      }
+      // 候補は確認の取得で取り直す。ほかの space の一覧（キーが違うもの）は、従来どおり古くする
+      const candidatesHash = hashKey(candidatesKey(meId))
+      void queryClient.invalidateQueries({ queryKey: spacesKey, refetchType: 'active', predicate: (q) => q.queryHash !== candidatesHash })
+      fetchCandidatesChecked(meId, generation)
+    },
+    [queryClient, meId, fetchCandidatesChecked]
+  )
 
   // 作っている最中の呼び出しは、userId × 営業 space × 取引先ごとにストアへ置く（別の取引先の呼び出しに、前の取引先向けの結果を返さない。
   // フックを作り直しても（別の画面へ行って同じ取引先を開き直す）残るので、2 本目の POST を出さない）
@@ -455,10 +479,16 @@ export function useCrmAccountProjects({
     }
   }, [queryClient, meId, spaceId, accountId, unlinkedProject, links, pendingLinks, confirmedRows])
 
-  const discardUnlinked = useCallback(
-    () => discardUnlinkedProject(queryClient, meId ?? '', spaceId, accountId),
-    [queryClient, meId, spaceId, accountId]
+  // 記録のプロジェクトへ結ぶ INSERT の応答待ちの間は、取りやめられない（応答が失敗したとき、取りやめた記録を戻してしまうため）
+  const isRelinking = useMemo(
+    () => unlinkedProject != null && isPendingLink(pendingLinks, '', unlinkedProject.id),
+    [unlinkedProject, pendingLinks]
   )
+  const discardUnlinked = useCallback(() => {
+    const current = getUnlinkedProject(queryClient, meId ?? '', spaceId, accountId)
+    if (current && isPendingLink(getPendingLinks(queryClient, spaceId, accountId), '', current.id)) return
+    discardUnlinkedProject(queryClient, meId ?? '', spaceId, accountId)
+  }, [queryClient, meId, spaceId, accountId])
 
   const createProjectAndLink = useCallback(
     (rawName: string, existing?: { id: string; name: string }): Promise<CreateProjectAndLinkResult> => {
@@ -493,7 +523,7 @@ export function useCrmAccountProjects({
             })
             // 5xx は、作ったあとだったかもしれないので、応答が無いときと同じに扱う（確定した失敗は 4xx だけ）
             if (isUnknownCreateStatus(res.status)) {
-              await checkCandidates()
+              await refreshCandidates({ check: true })
               return { ok: false, message: CREATE_PROJECT_UNKNOWN_MESSAGE }
             }
             // 本文が読めなくても、ここでは例外にしない（HTTP が成功なら、サーバーでは作られているかもしれない）
@@ -503,7 +533,7 @@ export function useCrmAccountProjects({
             }
             if (!body?.space?.id) {
               // 成功のステータスなのに、本文が途切れた・作った id が無い。作られたか分からないので、応答が無いときと同じに扱う
-              await checkCandidates()
+              await refreshCandidates({ check: true })
               return { ok: false, message: CREATE_PROJECT_UNKNOWN_MESSAGE }
             }
             project = { id: body.space.id, name: body.space.name ?? name }
@@ -511,23 +541,30 @@ export function useCrmAccountProjects({
             // 応答が無い。サーバーでは作られているかもしれない（作ったあとに応答を失った）ので、space の一覧を取り直して候補に出す。
             // 作成 API は何度呼んでも同じプロジェクトを返す作りではないため、勝手に再送せず、候補から選んで結ぶ案内を返す。
             // 取り直しが成功するまで「作る」は押せない
-            await checkCandidates()
+            await refreshCandidates({ check: true })
             return { ok: false, message: CREATE_PROJECT_UNKNOWN_MESSAGE }
           }
 
           // 作ったプロジェクトは、結べなくても space の一覧（LeftNav）に出す。
           // 候補の初回取得が進行中だと、invalidate だけでは作る前のリクエストを使い回すので、先に取り消してから古くする
-          const spacesKey = meId ? ['userSpaces', meId] : ['userSpaces']
-          await queryClient.cancelQueries({ queryKey: spacesKey })
-          void queryClient.invalidateQueries({ queryKey: spacesKey, refetchType: 'active' })
+          await refreshCandidates({ check: false })
         }
 
         try {
           await linkProject(project.id)
         } catch (err) {
-          // 画面を閉じていても結び直せるよう、作成済みのプロジェクトを残す（通信の失敗では消さない）
-          setUnlinkedProject(queryClient, meId ?? '', spaceId, accountId, project)
-          return { ok: false, message: linkFailureMessage(project.name), createdProject: project, ...(isRejectedLink(err) ? { linkRejected: true } : {}) }
+          // 画面を閉じていても結び直せるよう、作成済みのプロジェクトを残す（通信の失敗では消さない）。
+          // 結び直し（existing）のときは、応答を待つ間に取りやめられた記録を復活させない（今も同じプロジェクトの記録があるときだけ更新する）
+          if (!existing || getUnlinkedProject(queryClient, meId ?? '', spaceId, accountId)?.id === project.id) {
+            setUnlinkedProject(queryClient, meId ?? '', spaceId, accountId, project)
+          }
+          const rejected = rejectedLinkCode(err)
+          return {
+            ok: false,
+            message: linkFailureMessage(project.name),
+            createdProject: project,
+            ...(rejected ? { linkRejected: true, linkRejectedCode: rejected } : {}),
+          }
         }
         clearUnlinkedProject(queryClient, meId ?? '', spaceId, accountId, project.id)
         return { ok: true, project }
@@ -536,7 +573,7 @@ export function useCrmAccountProjects({
       // 応答の処理（結果不明なら、確認の開始）が済んだあとに外す
       return trackCreatingProject(queryClient, meId ?? '', spaceId, accountId, run())
     },
-    [orgId, spaceId, accountId, meId, queryClient, linkProject, readList, confirmedRows, checkCandidates]
+    [orgId, spaceId, accountId, meId, queryClient, linkProject, readList, confirmedRows, refreshCandidates]
   )
 
   return {
@@ -547,6 +584,7 @@ export function useCrmAccountProjects({
     error: error ?? null,
     isCheckingCandidates,
     unlinkedProject,
+    isRelinking,
     discardUnlinked,
     linkProject,
     unlinkProject,

@@ -50,6 +50,8 @@ export interface AccountProjectsSectionData {
      * ある間は「プロジェクトを作る」を出さず、このプロジェクトへ結び直す操作だけにする
      */
     relink?: { id: string; name: string } | null
+    /** 結び直しの応答を待っている間 true。この間は取りやめられない（応答が失敗したとき、取りやめた記録を戻してしまうため） */
+    relinkPending?: boolean
     onCreate: (
       name: string,
       resume?: { id: string; name: string }
@@ -260,7 +262,12 @@ export function AccountProjectsSection({
                 <>
                   <p className="text-xs text-gray-500">{linkFailureMessage(storedResume.name)}</p>
                   {create.onDiscard && (
-                    <button type="button" onClick={discardResume} className="text-xs text-gray-500 underline underline-offset-2 hover:text-gray-900">
+                    <button
+                      type="button"
+                      disabled={create.relinkPending}
+                      onClick={discardResume}
+                      className="text-xs text-gray-500 underline underline-offset-2 hover:text-gray-900 disabled:opacity-50"
+                    >
                       このプロジェクトを結ばずに閉じる
                     </button>
                   )}
@@ -312,7 +319,7 @@ export function AccountProjectsSection({
                 {activeResume && create.onDiscard && (
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || create.relinkPending}
                     onClick={discardResume}
                     className="text-xs text-gray-500 underline underline-offset-2 hover:text-gray-900 disabled:opacity-50"
                   >
