@@ -137,6 +137,30 @@ describe('useCrmAccountProjects — 結ぶ（楽観的）', () => {
   })
 })
 
+describe('useCrmAccountProjects — 返事を待つ間に一覧が取り直されたとき', () => {
+  it('楽観行が DB の一覧で置き換わって消えていたら、INSERT が通ったあとに取り直す', async () => {
+    const d = deferred()
+    const mock = setup([link({ id: 'a' })], () => d.promise)
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.links).toHaveLength(1))
+
+    let p: Promise<unknown> = Promise.resolve()
+    act(() => { p = result.current.linkProject('proj-new') })
+    await waitFor(() => expect(result.current.links).toHaveLength(2))
+    const added = result.current.links[1]
+    // 開き直しなどで取り直しが走り、楽観行が DB の一覧（まだ新しい行が無い）で置き換わった
+    act(() => { qc.setQueryData(crmQueryKeys.accountProjects(SPACE, ACC), [link({ id: 'a' })]) })
+    const readsBefore = mock.calls.filter(isRead).length
+
+    await act(async () => {
+      d.resolve({ data: { ...added }, error: null })
+      await p
+    })
+    await waitFor(() => expect(mock.calls.filter(isRead).length).toBeGreaterThan(readsBefore))
+  })
+})
+
 describe('useCrmAccountProjects — 初回の読み込み中に結んで失敗したら、空にせず取り直す', () => {
   async function failDuringFirstLoad(insert: () => Result | Promise<Result>) {
     const first = deferred()

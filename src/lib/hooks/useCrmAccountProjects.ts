@@ -199,6 +199,8 @@ export function useCrmAccountProjects({
       }
 
       const serverOwned = pickServerOwned(created as CrmAccountProject | null)
+      // 返事を待つ間に取り直しが走ると楽観行は消えている。そのときは取り直して新しい行を見せる
+      const stillCached = readList().some((r) => r.id === id)
       patchList((rows) =>
         rows.map((r) => {
           if (r.id !== id) return r
@@ -207,7 +209,7 @@ export function useCrmAccountProjects({
           return settled
         })
       )
-      void markListStale(neverLoaded)
+      void markListStale(neverLoaded || !stillCached)
       void markOrgStale()
     },
     [spaceId, orgId, accountId, meId, supabase, readList, patchList, cancelInFlightList, markListStale, markOrgStale]
