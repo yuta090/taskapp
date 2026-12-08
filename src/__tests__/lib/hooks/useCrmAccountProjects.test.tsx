@@ -2242,6 +2242,53 @@ describe('useCrmAccountProjects — 作って結ぶの途中で同じ組を手�
     expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(1)
     await waitFor(() => expect(hook.result.current.links.filter((r) => r.project_space_id === 'proj-new')).toHaveLength(1))
   })
+
+  it('手動の INSERT が作る API の応答より先に確定していたら、作って結ぶは ok: true。INSERT は 1 回だけ・結び直しの記録は無い', async () => {
+    const { hook, mock, db, apiGate, insertGate, getCreate, getManual } = await raceSetup()
+    // 手動の INSERT が先に成功して確定する
+    await act(async () => {
+      const inserted = link({ id: 'a', project_space_id: 'proj-new' })
+      db.push(inserted)
+      insertGate.resolve({ data: inserted, error: null })
+      await getManual()
+    })
+    await waitFor(() => expect(hook.result.current.links.filter((r) => r.project_space_id === 'proj-new')).toHaveLength(1))
+    expect(hook.result.current.pendingIds.size).toBe(0)
+
+    // そのあとで作る API の応答が返る
+    let out: Awaited<ReturnType<typeof hook.result.current.createProjectAndLink>> = { ok: false, message: '' }
+    await act(async () => {
+      apiGate.resolve()
+      out = await getCreate()
+    })
+    expect(out).toEqual({ ok: true, project: { id: 'proj-new', name: '開発' } })
+    expect(hook.result.current.unlinkedProject).toBeNull()
+    expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(1)
+    expect(hook.result.current.links.filter((r) => r.project_space_id === 'proj-new')).toHaveLength(1)
+  })
+})
+
+describe('useCrmAccountProjects — 応答待ちの登録は、処理の前で例外が出ても残らない', () => {
+  it('doLink の try に入る前（id の生成）で例外が出ても、同じ組の 2 回目は新しく INSERT を送って成功する', async () => {
+    const { mock } = setupDb([])
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+
+    const spy = vi.spyOn(crypto, 'randomUUID').mockImplementationOnce(() => { throw new Error('uuid down') })
+    try {
+      let first: unknown
+      await act(async () => { first = await result.current.linkProject('proj-x').catch((e) => e) })
+      expect(first).toBeInstanceOf(Error)
+      expect((first as Error).message).toBe('uuid down')
+      expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(0)
+
+      await act(async () => { await result.current.linkProject('proj-x') })
+      expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(1)
+      await waitFor(() => expect(result.current.links.filter((r) => r.project_space_id === 'proj-x')).toHaveLength(1))
+    } finally {
+      spy.mockRestore()
+    }
+  })
 })
 
 describe('useCrmAccountProjectsByProject — 展開中のプロジェクトの結びつき（LeftNav 用）', () => {

@@ -390,7 +390,7 @@ export function useCrmAccountProjects({
   )
 
   const doLink = useCallback(
-    async (projectSpaceId: string, releaseResult: () => void): Promise<void> => {
+    async (projectSpaceId: string): Promise<void> => {
       const id = crypto.randomUUID()
       const now = localTimestamp()
       const payload: CrmAccountProjectInsert = {
@@ -445,7 +445,6 @@ export function useCrmAccountProjects({
         void markOrgStale(projectSpaceId)
       } finally {
         endPending()
-        releaseResult()
       }
     },
     [queryClient, spaceId, orgId, accountId, meId, supabase, patchList, cancelInFlightList, findLinked, settleWrite, markOrgStale]
@@ -458,8 +457,16 @@ export function useCrmAccountProjects({
       const inflight = getPendingLinkResult(queryClient, spaceId, accountId, projectSpaceId)
       if (inflight) return inflight
       if (confirmedRows(readList()).some((r) => r.project_space_id === projectSpaceId)) return Promise.reject(new Error('このプロジェクトはすでに結んであります'))
+      // 応答待ちの登録は、doLink を始めたあとに置く。解除は処理全体を包む finally で行い、
+      // 最初の await より前（id の生成など）で例外が出ても、拒否済みの結果を残さない
       let release: () => void = () => {}
-      const result = doLink(projectSpaceId, () => release())
+      const result = (async () => {
+        try {
+          await doLink(projectSpaceId)
+        } finally {
+          release()
+        }
+      })()
       release = setPendingLinkResult(queryClient, spaceId, accountId, projectSpaceId, result)
       return result
     },
@@ -618,11 +625,6 @@ export function useCrmAccountProjects({
         if (existing) {
           // 作成済みのプロジェクトへ結ぶだけ（再試行）。すでに結んであれば、何もせず成功にする
           project = existing
-          // 同じ組の応答待ちがあるときは、下の linkProject がその結果を待って返す（成功なら ok: true、失敗なら結び直しの記録を残して ok: false）
-          if (confirmedRows(readList()).some((r) => r.project_space_id === project.id)) {
-            clearUnlinkedProject(queryClient, meId ?? '', spaceId, accountId, project.id)
-            return { ok: true, project }
-          }
         } else {
           try {
             const res = await fetch('/api/spaces/create-with-preset', {
@@ -657,6 +659,14 @@ export function useCrmAccountProjects({
           // 作ったプロジェクトは、結べなくても space の一覧（LeftNav）に出す。
           // 候補の初回取得が進行中だと、invalidate だけでは作る前のリクエストを使い回すので、先に取り消してから古くする
           await refreshCandidates({ check: false })
+        }
+
+        // すでに結んである（取得結果か確定した行にある）なら、何もせず成功にする。
+        // 作成 API の応答を待つ間に手動で結んで先に確定していた場合も同じ（linkProject は確定済みの行を重複として拒否するため）。
+        // 同じ組の応答待ちがあるときは、下の linkProject がその結果を待って返す（成功なら ok: true、失敗なら結び直しの記録を残して ok: false）
+        if (confirmedRows(readList()).some((r) => r.project_space_id === project.id)) {
+          clearUnlinkedProject(queryClient, meId ?? '', spaceId, accountId, project.id)
+          return { ok: true, project }
         }
 
         try {
