@@ -27,6 +27,11 @@ vi.mock('@/components/crm/CustomFieldDefsSettings', () => ({
 vi.mock('@/components/crm/PicklistSettings', () => ({
   PicklistSettings: ({ canRead }: { canRead: boolean }) => <div data-testid="picklist-settings-stub" data-can-read={String(canRead)} />,
 }))
+vi.mock('@/components/crm/SalesforceConnectionSettings', () => ({
+  SalesforceConnectionSettings: ({ canWrite }: { canWrite: boolean }) => (
+    <div data-testid="sf-connection-settings-stub" data-can-write={String(canWrite)} />
+  ),
+}))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 
 const ME = 'user-me'
