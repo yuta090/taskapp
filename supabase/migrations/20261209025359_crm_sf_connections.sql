@@ -19,7 +19,7 @@
 --   refresh_token_encrypted は authenticated に grant しない（select * も 42501 になる）。
 --   トークンの列を返す definer 関数・ビューは作らない。Realtime の publication に入れない。
 --   change_log では列名が encrypted で終わるので [redacted] になる。
---   conn_id・token_version・refresh_lock_until・refresh_lock_owner（接続の識別子・Refresh Token Rotation の世代番号・借りの期限と持ち主）も authenticated に grant しない。
+--   conn_id・token_version・refresh_lock_until・refresh_lock_owner・refresh_sent_at（接続の識別子・Refresh Token Rotation の世代番号・借りの期限と持ち主）も authenticated に grant しない。
 --
 -- 冪等: create table if not exists・add column if not exists・制約は名前つき・crm_attach と grant は毎回やり直す。
 -- 当て方: 新しい表を作るだけ。既存の表・行は変えない。migration とコードの順番は問わない（コードが先でも表が無いだけ）。
@@ -79,13 +79,18 @@ create table if not exists public.crm_sf_connections (
 --   条件付きの書き込みは conn_id と token_version の両方で絞る（つなぎ直しの update では conn_id を変えない）。
 -- token_version: トークンを書き換えるたびに 1 増やす世代番号（暗号文を比較条件にしないため）。
 -- refresh_lock_until / refresh_lock_owner: 更新を送る前に取る「借り」の期限と持ち主（同じ接続の更新を 1 本に絞る）。
--- どれも authenticated に grant しない（下の列指定の grant に入れない）。
+-- どれも（refresh_sent_at も）authenticated に grant しない（下の列指定の grant に入れない）。
 alter table public.crm_sf_connections add column if not exists conn_id uuid not null default gen_random_uuid();
 alter table public.crm_sf_connections add column if not exists token_version bigint not null default 1;
 alter table public.crm_sf_connections add column if not exists refresh_lock_until timestamptz;
 alter table public.crm_sf_connections add column if not exists refresh_lock_owner uuid;
+-- refresh_sent_at: SF へ更新を送る直前に付ける印（crm_sf_begin_refresh）。結果が分かったら外す。
+--   印が残ったまま借りが切れた行は、結果の分からない世代なので、古いトークンを二度と送らず needs_reauth（refresh_unknown）にする。
+alter table public.crm_sf_connections add column if not exists refresh_sent_at timestamptz;
 
 -- 更新の「借り」を取る。期限は DB の now() で判定する（アプリの時計に依らない）。取れたら true。
+--   送信の印（refresh_sent_at）がある行には借りを渡さない。印が残ったまま借りが切れた行は、
+--   結果の分からない世代なので needs_reauth（refresh_unknown）にして false を返す。
 -- service role のルートだけが呼ぶ。
 create or replace function public.crm_sf_acquire_refresh_lock(
   p_space uuid, p_conn uuid, p_version bigint, p_owner uuid, p_seconds int
@@ -101,12 +106,29 @@ begin
     raise exception 'invalid lock arguments';
   end if;
   update public.crm_sf_connections
+     set status = 'needs_reauth',
+         last_error_code = 'refresh_unknown',
+         refresh_lock_until = null,
+         refresh_lock_owner = null,
+         refresh_sent_at = null
+   where space_id = p_space
+     and conn_id = p_conn
+     and token_version = p_version
+     and status = 'active'
+     and refresh_sent_at is not null
+     and (refresh_lock_until is null or refresh_lock_until < now());
+  get diagnostics n = row_count;
+  if n > 0 then
+    return false;
+  end if;
+  update public.crm_sf_connections
      set refresh_lock_until = now() + make_interval(secs => p_seconds),
          refresh_lock_owner = p_owner
    where space_id = p_space
      and conn_id = p_conn
      and token_version = p_version
      and status = 'active'
+     and refresh_sent_at is null
      and (refresh_lock_until is null or refresh_lock_until < now());
   get diagnostics n = row_count;
   return n = 1;
@@ -114,6 +136,34 @@ end;
 $$;
 revoke all on function public.crm_sf_acquire_refresh_lock(uuid, uuid, bigint, uuid, int) from public, anon, authenticated;
 grant execute on function public.crm_sf_acquire_refresh_lock(uuid, uuid, bigint, uuid, int) to service_role;
+
+-- SF へ送る直前に印（refresh_sent_at）を付ける。持ち主・世代・conn_id が合い、借りが DB の now() でまだ有効で、
+-- 印が無く、active のときだけ true。SF へ送るのは true のときだけ。service role のルートだけが呼ぶ。
+create or replace function public.crm_sf_begin_refresh(
+  p_space uuid, p_conn uuid, p_version bigint, p_owner uuid
+) returns boolean
+language plpgsql
+security invoker
+set search_path = public, pg_temp
+as $$
+declare
+  n int;
+begin
+  update public.crm_sf_connections
+     set refresh_sent_at = now()
+   where space_id = p_space
+     and conn_id = p_conn
+     and token_version = p_version
+     and status = 'active'
+     and refresh_lock_owner = p_owner
+     and refresh_lock_until > now()
+     and refresh_sent_at is null;
+  get diagnostics n = row_count;
+  return n = 1;
+end;
+$$;
+revoke all on function public.crm_sf_begin_refresh(uuid, uuid, bigint, uuid) from public, anon, authenticated;
+grant execute on function public.crm_sf_begin_refresh(uuid, uuid, bigint, uuid) to service_role;
 
 comment on table public.crm_sf_connections is
   'CRM の Salesforce の接続（space ごとに 1 行）。refresh_token_encrypted は authenticated に grant しない。書くのは service role のルートだけ';

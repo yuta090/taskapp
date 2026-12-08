@@ -31,14 +31,18 @@ type Lock = { until: number; owner: string } | null
 type MemRepo = SfConnRepo & {
   rows: Map<string, SfConnRow>
   locks: Map<string, Lock>
+  /** 送信の印（refresh_sent_at）が付いている space */
+  sent: Set<string>
   clock: { now: number }
   insertError?: string
   replaceError?: string
+  beginError?: string
   calls: string[]
 }
 function memRepo(initial?: SfConnRow): MemRepo {
   const rows = new Map<string, SfConnRow>()
   const locks = new Map<string, Lock>()
+  const sent = new Set<string>()
   if (initial) {
     rows.set(initial.spaceId, { ...initial })
     locks.set(initial.spaceId, null)
@@ -51,10 +55,12 @@ function memRepo(initial?: SfConnRow): MemRepo {
   const repo: MemRepo = {
     rows,
     locks,
+    sent,
     clock: { now: Date.parse('2026-12-09T00:00:00.000Z') },
     calls: [],
     insertError: undefined,
     replaceError: undefined,
+    beginError: undefined,
     async read(spaceId: string) {
       const r = rows.get(spaceId)
       return r ? { ...r } : null
@@ -74,19 +80,24 @@ function memRepo(initial?: SfConnRow): MemRepo {
       if (!r || r.sfOrgId !== sfOrgId) return { count: 0, error: null }
       rows.set(key.spaceId, { ...r, ...fields, connId: r.connId, tokenVersion: key.version + 1 })
       locks.set(key.spaceId, null)
+      sent.delete(key.spaceId)
       return { count: 1, error: null }
     },
     async deleteConnection(key: SfConnKey) {
       if (!hit(key)) return { count: 0, error: null }
       rows.delete(key.spaceId)
       locks.delete(key.spaceId)
+      sent.delete(key.spaceId)
       return { count: 1, error: null }
     },
-    async markNeedsReauth(key: SfConnKey, owner: string, code: string) {
+    async markNeedsReauth(key: SfConnKey, owner: string | null, code: string) {
+      repo.calls.push(`needs_reauth:${code}`)
       const r = hit(key)
-      if (!r || r.status !== 'active' || locks.get(key.spaceId)?.owner !== owner) return { count: 0, error: null }
+      if (!r || r.status !== 'active') return { count: 0, error: null }
+      if (owner !== null && locks.get(key.spaceId)?.owner !== owner) return { count: 0, error: null }
       rows.set(key.spaceId, { ...r, status: 'needs_reauth', lastErrorCode: code })
       locks.set(key.spaceId, null)
+      sent.delete(key.spaceId)
       return { count: 1, error: null }
     },
     async acquireRefreshLock(key: SfConnKey, owner: string, seconds: number) {
@@ -94,8 +105,28 @@ function memRepo(initial?: SfConnRow): MemRepo {
       const r = hit(key)
       const lock = locks.get(key.spaceId) ?? null
       if (!r || r.status !== 'active') return { count: 0, error: null }
-      if (lock !== null && lock.until >= repo.clock.now) return { count: 0, error: null }
+      const expired = lock === null || lock.until < repo.clock.now
+      if (sent.has(key.spaceId)) {
+        // 送信済みの行には借りを渡さない。借りが切れていたら結果の分からない世代として needs_reauth
+        if (expired) {
+          rows.set(key.spaceId, { ...r, status: 'needs_reauth', lastErrorCode: 'refresh_unknown' })
+          locks.set(key.spaceId, null)
+          sent.delete(key.spaceId)
+        }
+        return { count: 0, error: null }
+      }
+      if (!expired) return { count: 0, error: null }
       locks.set(key.spaceId, { until: repo.clock.now + seconds * 1000, owner })
+      return { count: 1, error: null }
+    },
+    async beginRefresh(key: SfConnKey, owner: string) {
+      repo.calls.push('begin')
+      if (repo.beginError) return { count: 0, error: repo.beginError }
+      const r = hit(key)
+      const lock = locks.get(key.spaceId) ?? null
+      if (!r || r.status !== 'active' || sent.has(key.spaceId)) return { count: 0, error: null }
+      if (!lock || lock.owner !== owner || lock.until < repo.clock.now) return { count: 0, error: null }
+      sent.add(key.spaceId)
       return { count: 1, error: null }
     },
     async replaceToken(key: SfConnKey, owner: string, newEnc: string) {
@@ -105,12 +136,14 @@ function memRepo(initial?: SfConnRow): MemRepo {
       if (!r || locks.get(key.spaceId)?.owner !== owner) return { count: 0, error: null }
       rows.set(key.spaceId, { ...r, refreshTokenEncrypted: newEnc, tokenVersion: key.version + 1 })
       locks.set(key.spaceId, null)
+      sent.delete(key.spaceId)
       return { count: 1, error: null }
     },
     async releaseRefreshLock(key: SfConnKey, owner: string) {
       repo.calls.push('release')
       if (!hit(key) || locks.get(key.spaceId)?.owner !== owner) return { count: 0, error: null }
       locks.set(key.spaceId, null)
+      sent.delete(key.spaceId)
       return { count: 1, error: null }
     },
   }
@@ -364,65 +397,69 @@ describe('saveSfConnection', () => {
     expect(f).toHaveBeenCalledTimes(1)
   })
 
-  describe('保存の成否が分からないとき', () => {
+  describe('保存の成否（DB が断ったと確定できるか）', () => {
     const okFetch = () => vi.fn(async () => new Response('', { status: 200 }))
+    const sentTokens = (f: ReturnType<typeof vi.fn>) =>
+      f.mock.calls.map((c) => bodyOf(c[1] as RequestInit).get('token'))
 
-    it('更新がエラーでも、読み直して自分の暗号文があれば保存できたとみなす（revoke は古いトークンだけ）', async () => {
+    it('更新を DB が断った（SQLSTATE）なら、新しいトークンを revoke して save_failed', async () => {
+      const repo = memRepo(row())
+      repo.updateConnection = async () => ({ count: 0, error: '42501' })
+      const f = okFetch()
+      expect(await saveSfConnection(repo, input, deps(f))).toEqual({ ok: false, code: 'save_failed' })
+      expect(sentTokens(f)).toEqual(['new-rt'])
+    })
+
+    it('挿入を DB が断った（SQLSTATE・PGRST）なら、新しいトークンを revoke して save_failed', async () => {
+      const empty = memRepo()
+      empty.insertError = 'XX000'
+      const g = okFetch()
+      expect(await saveSfConnection(empty, input, deps(g))).toEqual({ ok: false, code: 'save_failed' })
+      expect(sentTokens(g)).toEqual(['new-rt'])
+
+      const postgrest = memRepo()
+      postgrest.insertError = 'PGRST301'
+      const h = okFetch()
+      expect(await saveSfConnection(postgrest, input, deps(h))).toEqual({ ok: false, code: 'save_failed' })
+      expect(sentTokens(h)).toEqual(['new-rt'])
+    })
+
+    it('コードの無いエラー（通信の失敗など）は結果が分からないので revoke しない。読み直して決めない', async () => {
       const repo = memRepo(row())
       const orig = repo.updateConnection
       repo.updateConnection = async (...a) => {
         await orig(...a)
         return { count: 0, error: 'error' } // 書けたが応答が失われた
       }
-      const sent: string[] = []
-      const f = vi.fn(async (_u: string, init?: RequestInit) => {
-        sent.push(bodyOf(init).get('token') ?? '')
-        return new Response('', { status: 200 })
-      })
-      expect(await saveSfConnection(repo, input, deps(f as unknown as typeof fetch))).toEqual({ ok: true })
-      expect(sent).toEqual(['old-rt'])
+      const f = okFetch()
+      expect(await saveSfConnection(repo, input, deps(f))).toEqual({ ok: false, code: 'save_failed' })
+      expect(f).not.toHaveBeenCalled()
+      // 古いトークンも取り消さない（保存済みの新しいトークンを守る）
+      expect(repo.rows.get(SPACE)?.refreshTokenEncrypted).toBe('enc:new-rt')
+
+      const empty = memRepo()
+      empty.insertError = 'error'
+      const g = okFetch()
+      expect(await saveSfConnection(empty, input, deps(g))).toEqual({ ok: false, code: 'save_failed' })
+      expect(g).not.toHaveBeenCalled()
     })
 
-    it('挿入が例外でも、読み直して自分の暗号文があれば ok（revoke しない）', async () => {
-      const repo = memRepo()
-      const orig = repo.insert
-      repo.insert = async (r) => {
-        await orig(r)
+    it('更新・挿入が例外でも結果は分からないので revoke せず save_failed', async () => {
+      const repo = memRepo(row())
+      repo.updateConnection = async () => {
         throw new Error('timeout')
       }
       const f = okFetch()
-      expect(await saveSfConnection(repo, input, deps(f))).toEqual({ ok: true })
-      expect(f).not.toHaveBeenCalled()
-    })
-
-    it('エラーで、読み直すと自分の暗号文ではない（または行が無い）と確かめられたら revoke する', async () => {
-      const repo = memRepo(row())
-      repo.updateConnection = async () => ({ count: 0, error: 'error' })
-      const f = okFetch()
       expect(await saveSfConnection(repo, input, deps(f))).toEqual({ ok: false, code: 'save_failed' })
-      expect(f).toHaveBeenCalledTimes(1)
-      const [, init] = f.mock.calls[0] as unknown as [string, RequestInit]
-      expect(bodyOf(init).get('token')).toBe('new-rt')
+      expect(f).not.toHaveBeenCalled()
 
       const empty = memRepo()
-      empty.insertError = 'XX000'
+      empty.insert = async () => {
+        throw new Error('timeout')
+      }
       const g = okFetch()
       expect(await saveSfConnection(empty, input, deps(g))).toEqual({ ok: false, code: 'save_failed' })
-      expect(g).toHaveBeenCalledTimes(1)
-    })
-
-    it('読み直しも失敗したら revoke せず save_failed', async () => {
-      const repo = memRepo(row())
-      repo.updateConnection = async () => ({ count: 0, error: 'error' })
-      const origRead = repo.read
-      let n = 0
-      repo.read = async (s) => {
-        if (n++ > 0) throw new Error('db')
-        return origRead(s)
-      }
-      const f = okFetch()
-      expect(await saveSfConnection(repo, input, deps(f))).toEqual({ ok: false, code: 'save_failed' })
-      expect(f).not.toHaveBeenCalled()
+      expect(g).not.toHaveBeenCalled()
     })
   })
 
@@ -498,6 +535,32 @@ describe('disconnectSf', () => {
     const d = deps(f as unknown as typeof fetch, { decrypt: async () => { throw new Error('rpc') } })
     expect(await disconnectSf(repo, SPACE, d)).toEqual({ ok: true, revoked: false })
     expect(repo.rows.has(SPACE)).toBe(false)
+    expect(f).not.toHaveBeenCalled()
+  })
+
+  it('削除がエラー・例外で結果が分からないとき、復号できたトークンは revoke してから failed を返す', async () => {
+    const tokens = (f: ReturnType<typeof vi.fn>) => f.mock.calls.map((c) => bodyOf(c[1] as RequestInit).get('token'))
+    for (const impl of [
+      async () => ({ count: 0, error: 'error' }),
+      async () => ({ count: 0, error: '57014' }),
+      async (): Promise<{ count: number; error: string | null }> => {
+        throw new Error('timeout')
+      },
+    ]) {
+      const repo = memRepo(row())
+      repo.deleteConnection = impl
+      const f = vi.fn(async () => new Response('', { status: 200 }))
+      expect(await disconnectSf(repo, SPACE, deps(f as unknown as typeof fetch))).toEqual({ ok: false, code: 'failed' })
+      expect(tokens(f)).toEqual(['old-rt'])
+    }
+  })
+
+  it('削除が分からなくて、復号もできなかったら revoke は送れず failed', async () => {
+    const repo = memRepo(row())
+    repo.deleteConnection = async () => ({ count: 0, error: 'error' })
+    const f = vi.fn()
+    const d = deps(f as unknown as typeof fetch, { decrypt: async () => { throw new Error('rpc') } })
+    expect(await disconnectSf(repo, SPACE, d)).toEqual({ ok: false, code: 'failed' })
     expect(f).not.toHaveBeenCalled()
   })
 
@@ -611,24 +674,176 @@ describe('getSfAccessToken', () => {
     expect(repo.rows.get(SPACE)?.refreshTokenEncrypted).toBe('enc:rt2')
   })
 
-  it('差し替えの保存が失敗しても成功を返さない（1 回だけやり直し、だめなら temporary）', async () => {
-    const repo = memRepo(row())
-    repo.replaceError = 'error'
-    const f = vi.fn(async () =>
-      json(200, { access_token: 'at2', refresh_token: 'rt2', instance_url: 'https://acme.my.salesforce.com' }),
-    )
-    expect(await getSfAccessToken(repo, SPACE, deps(f))).toEqual({ ok: false, code: 'temporary' })
-    expect(repo.calls.filter((c) => c === 'replace')).toHaveLength(2)
+  describe('送信の印（refresh_sent_at）', () => {
+    const rotated = async () =>
+      json(200, { access_token: 'at2', refresh_token: 'rt2', instance_url: 'https://acme.my.salesforce.com' })
+
+    it('更新を送る直前に印を付ける（借りを取った後・復号の後）。印が付いてから送る', async () => {
+      const repo = memRepo(row())
+      const seen: boolean[] = []
+      const f = vi.fn(async () => {
+        seen.push(repo.sent.has(SPACE))
+        return rotated()
+      })
+      expect((await getSfAccessToken(repo, SPACE, deps(f))).ok).toBe(true)
+      expect(seen).toEqual([true])
+      expect(repo.calls.slice(0, 2)).toEqual(['acquire', 'begin'])
+    })
+
+    it('印を付けられなかったら（false）送らず、借りを外して temporary', async () => {
+      const repo = memRepo(row())
+      const orig = repo.beginRefresh
+      repo.beginRefresh = async (...a) => {
+        repo.locks.set(SPACE, { until: repo.clock.now - 1, owner: 'x' }) // 借りの期限が切れていた
+        return orig(...a)
+      }
+      const f = vi.fn(rotated)
+      expect(await getSfAccessToken(repo, SPACE, deps(f))).toEqual({ ok: false, code: 'temporary' })
+      expect(f).not.toHaveBeenCalled()
+      expect(repo.sent.has(SPACE)).toBe(false)
+    })
+
+    it('印を付ける DB 呼び出しがエラー・例外でも送らず temporary', async () => {
+      const repo = memRepo(row())
+      repo.beginError = '57014'
+      const f = vi.fn(rotated)
+      expect(await getSfAccessToken(repo, SPACE, deps(f))).toEqual({ ok: false, code: 'temporary' })
+      expect(f).not.toHaveBeenCalled()
+
+      const repo2 = memRepo(row())
+      repo2.beginRefresh = async () => {
+        throw new Error('db')
+      }
+      expect(await getSfAccessToken(repo2, SPACE, deps(f))).toEqual({ ok: false, code: 'temporary' })
+      expect(f).not.toHaveBeenCalled()
+    })
+
+    it('差し替えを保存できたら印も借りも外れる（replaceToken が外す）', async () => {
+      const repo = memRepo(row())
+      expect((await getSfAccessToken(repo, SPACE, deps(vi.fn(rotated)))).ok).toBe(true)
+      expect(repo.sent.has(SPACE)).toBe(false)
+      expect(repo.locks.get(SPACE)).toBeNull()
+    })
+
+    it('Rotation でなく新しいトークンが来なかったときも印を外す', async () => {
+      const repo = memRepo(row())
+      const f = vi.fn(async () => json(200, { access_token: 'at2', instance_url: 'https://acme.my.salesforce.com' }))
+      expect((await getSfAccessToken(repo, SPACE, deps(f))).ok).toBe(true)
+      expect(repo.sent.has(SPACE)).toBe(false)
+    })
+
+    it.each([
+      ['429', async () => new Response('', { status: 429 })],
+      ['5xx', async () => new Response('', { status: 503 })],
+      ['invalid_client', async () => json(400, { error: 'invalid_client' })],
+    ])('%s は SF が差し替えていないので、印も借りも外して次回に回す', async (_l, impl) => {
+      const repo = memRepo(row())
+      await getSfAccessToken(repo, SPACE, deps(vi.fn(impl) as unknown as typeof fetch))
+      expect(repo.sent.has(SPACE)).toBe(false)
+      expect(repo.locks.get(SPACE)).toBeNull()
+      expect(repo.rows.get(SPACE)?.status).toBe('active')
+    })
+
+    it('通信の失敗・打ち切りは結果が分からないので、印も借りも残して temporary', async () => {
+      const repo = memRepo(row())
+      const f = vi.fn(async () => {
+        throw new Error('timeout')
+      })
+      expect(await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch))).toEqual({ ok: false, code: 'temporary' })
+      expect(repo.sent.has(SPACE)).toBe(true)
+      expect(repo.locks.get(SPACE)).not.toBeNull()
+      expect(repo.calls).not.toContain('release')
+    })
+
+    it('印が残ったまま借りが切れたら、二度と送らず needs_reauth（refresh_unknown）にする', async () => {
+      const repo = memRepo(row())
+      const f = vi.fn(async () => {
+        throw new Error('timeout')
+      })
+      await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch))
+      expect(f).toHaveBeenCalledTimes(1)
+      // 借りの期限内は、ほかの更新も送らない
+      expect(await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch))).toEqual({ ok: false, code: 'temporary' })
+      expect(f).toHaveBeenCalledTimes(1)
+      // 期限が切れたら、同じ世代の古いトークンは送り直さない
+      repo.clock.now += 31_000
+      expect((await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch))).ok).toBe(false)
+      expect(f).toHaveBeenCalledTimes(1)
+      expect(repo.rows.get(SPACE)?.status).toBe('needs_reauth')
+      expect(repo.rows.get(SPACE)?.lastErrorCode).toBe('refresh_unknown')
+      expect(await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch))).toEqual({ ok: false, code: 'needs_reauth' })
+      expect(f).toHaveBeenCalledTimes(1)
+    })
+
+    it('200 でも本文が読めないときは結果が分からないので、印も借りも残す', async () => {
+      const repo = memRepo(row())
+      const f = vi.fn(async () => new Response('not json', { status: 200 }))
+      expect(await getSfAccessToken(repo, SPACE, deps(f))).toEqual({ ok: false, code: 'temporary' })
+      expect(repo.sent.has(SPACE)).toBe(true)
+    })
   })
 
-  it('差し替えの保存が 0 件でも成功を返さない（保存先が残っていれば revoke しない）', async () => {
-    const repo = memRepo(row())
-    repo.replaceToken = async () => ({ count: 0, error: null })
-    const f = vi.fn(async () =>
-      json(200, { access_token: 'at2', refresh_token: 'rt2', instance_url: 'https://acme.my.salesforce.com' }),
-    )
-    expect(await getSfAccessToken(repo, SPACE, deps(f))).toEqual({ ok: false, code: 'temporary' })
-    expect(f).toHaveBeenCalledTimes(1)
+  describe('受け取った新しいトークンを 2 回保存できなかったとき', () => {
+    const rotatedFetch = () =>
+      vi.fn(async (url: string) => {
+        if (String(url).endsWith('/revoke')) return new Response('', { status: 200 })
+        return json(200, { access_token: 'at2', refresh_token: 'rt2', instance_url: 'https://acme.my.salesforce.com' })
+      })
+    const revokedTokens = (f: ReturnType<typeof vi.fn>) =>
+      f.mock.calls
+        .filter((c) => String(c[0]).endsWith('/revoke'))
+        .map((c) => bodyOf(c[1] as RequestInit).get('token'))
+
+    it('保存がエラー: 1 回だけやり直し、新しいトークンを revoke し、同じ世代なら needs_reauth（rotation_save_failed）', async () => {
+      const repo = memRepo(row())
+      repo.replaceError = 'error'
+      const f = rotatedFetch()
+      const onNeedsReauth = vi.fn()
+      expect(await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch, { onNeedsReauth }))).toEqual({
+        ok: false,
+        code: 'needs_reauth',
+      })
+      expect(repo.calls.filter((c) => c === 'replace')).toHaveLength(2)
+      expect(revokedTokens(f)).toEqual(['rt2'])
+      expect(repo.rows.get(SPACE)?.status).toBe('needs_reauth')
+      expect(repo.rows.get(SPACE)?.lastErrorCode).toBe('rotation_save_failed')
+      expect(repo.sent.has(SPACE)).toBe(false)
+      expect(onNeedsReauth).toHaveBeenCalledWith(expect.anything(), 'rotation_save_failed')
+    })
+
+    it('保存が 0 件でも同じ（行は同じ世代のまま）', async () => {
+      const repo = memRepo(row())
+      repo.replaceToken = async () => ({ count: 0, error: null })
+      const f = rotatedFetch()
+      expect(await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch))).toEqual({ ok: false, code: 'needs_reauth' })
+      expect(revokedTokens(f)).toEqual(['rt2'])
+      expect(repo.rows.get(SPACE)?.lastErrorCode).toBe('rotation_save_failed')
+    })
+
+    it('持ち主だけが変わった（借りを他に取られた）ときも revoke し、行は needs_reauth（持ち主で絞らない）', async () => {
+      const repo = memRepo(row())
+      const f = vi.fn(async (url: string) => {
+        if (String(url).endsWith('/revoke')) return new Response('', { status: 200 })
+        repo.locks.set(SPACE, { until: repo.clock.now + 30_000, owner: 'other' })
+        return json(200, { access_token: 'at2', refresh_token: 'rt2', instance_url: 'https://acme.my.salesforce.com' })
+      })
+      expect(await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch))).toEqual({ ok: false, code: 'needs_reauth' })
+      expect(revokedTokens(f)).toEqual(['rt2'])
+      expect(repo.rows.get(SPACE)?.lastErrorCode).toBe('rotation_save_failed')
+      expect(repo.rows.get(SPACE)?.refreshTokenEncrypted).toBe('enc:old-rt')
+    })
+
+    it('needs_reauth にする書き込みが失敗しても revoke は済ませ、temporary（印が残るので次は送られない）', async () => {
+      const repo = memRepo(row())
+      repo.replaceError = 'error'
+      repo.markNeedsReauth = async () => {
+        throw new Error('db')
+      }
+      const f = rotatedFetch()
+      expect(await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch))).toEqual({ ok: false, code: 'temporary' })
+      expect(revokedTokens(f)).toEqual(['rt2'])
+      expect(repo.sent.has(SPACE)).toBe(true)
+    })
   })
 
   describe('更新の途中で保存先を失ったとき', () => {
@@ -667,14 +882,6 @@ describe('getSfAccessToken', () => {
       expect(revokedTokens(g)).toEqual(['rt2'])
     })
 
-    it('借りを他に取られただけ（行は同じ版）なら revoke しない', async () => {
-      const repo = memRepo(row())
-      const f = rotatedFetch(repo, () => repo.locks.set(SPACE, { until: repo.clock.now + 30_000, owner: 'other' }))
-      expect(await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch))).toEqual({ ok: false, code: 'temporary' })
-      expect(revokedTokens(f)).toEqual([])
-      expect(repo.rows.get(SPACE)?.refreshTokenEncrypted).toBe('enc:old-rt')
-    })
-
     it('応答だけが失われて保存は済んでいたら、成功にして revoke しない', async () => {
       const repo = memRepo(row())
       const orig = repo.replaceToken
@@ -703,13 +910,14 @@ describe('getSfAccessToken', () => {
     })
   })
 
-  it('差し替えは借りの持ち主だけができる（期限切れで他が借りを取っていたら 0 件）', async () => {
+  it('差し替えは借りの持ち主だけができる（他が借りを取っていたら差し替えない）', async () => {
     const repo = memRepo(row())
-    const f = vi.fn(async () => {
+    const f = vi.fn(async (url: string) => {
+      if (String(url).endsWith('/revoke')) return new Response('', { status: 200 })
       repo.locks.set(SPACE, { until: repo.clock.now + 30_000, owner: 'other' })
       return json(200, { access_token: 'at2', refresh_token: 'rt2', instance_url: 'https://acme.my.salesforce.com' })
     })
-    expect(await getSfAccessToken(repo, SPACE, deps(f))).toEqual({ ok: false, code: 'temporary' })
+    expect((await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch))).ok).toBe(false)
     expect(repo.rows.get(SPACE)?.refreshTokenEncrypted).toBe('enc:old-rt')
   })
 
@@ -746,13 +954,14 @@ describe('getSfAccessToken', () => {
     )
     const encFail = memRepo(row())
     const r1 = await getSfAccessToken(encFail, SPACE, deps(f, { encrypt: async () => { throw new Error('rpc') } }))
-    expect(r1).toEqual({ ok: false, code: 'temporary' })
+    expect(r1.ok).toBe(false)
     expect(encFail.rows.get(SPACE)?.refreshTokenEncrypted).toBe('enc:old-rt')
     const saveThrow = memRepo(row())
     saveThrow.replaceToken = async () => {
       throw new Error('db')
     }
-    expect(await getSfAccessToken(saveThrow, SPACE, deps(f))).toEqual({ ok: false, code: 'temporary' })
+    expect((await getSfAccessToken(saveThrow, SPACE, deps(f))).ok).toBe(false)
+    expect(saveThrow.rows.get(SPACE)?.refreshTokenEncrypted).toBe('enc:old-rt')
   })
 
   it('差し替えの保存が 1 回目で失敗しても、やり直しで通れば成功', async () => {
@@ -788,7 +997,6 @@ describe('getSfAccessToken', () => {
 
   it.each([
     ['5xx', async () => new Response('', { status: 503 })],
-    ['通信の失敗', async () => { throw new Error('net') }],
     ['invalid_client', async () => json(400, { error: 'invalid_client' })],
     ['invalid_grant', async () => json(400, { error: 'invalid_grant' })],
   ])('%s でも借りを外す', async (_l, impl) => {
@@ -949,8 +1157,12 @@ describe('supabaseSfConnRepo（DB の比較条件）', () => {
     await repo.releaseRefreshLock(KEY, OWNER)
     await repo.deleteConnection(KEY)
     await repo.updateConnection(KEY, SF_ORG, { refreshTokenEncrypted: 'enc:new' })
+    await repo.markNeedsReauth(KEY, null, 'rotation_save_failed')
+    expect(ops[5].filters.map((f) => f[0])).not.toContain('refresh_lock_owner')
+    expect(ops[5].filters).toContainEqual(['conn_id', 'eq', CONN])
+    expect(ops[5].filters).toContainEqual(['token_version', 'eq', 3])
     for (const op of ops.slice(0, 3)) expect(op.filters).toContainEqual(['refresh_lock_owner', 'eq', OWNER])
-    for (const op of ops.slice(3)) expect(op.filters.map((f) => f[0])).not.toContain('refresh_lock_owner')
+    for (const op of ops.slice(3, 5)) expect(op.filters.map((f) => f[0])).not.toContain('refresh_lock_owner')
   })
 
   it('トークンを書き換える update は世代番号を +1 し、借りと持ち主を外す。conn_id は変えない', async () => {
@@ -962,12 +1174,14 @@ describe('supabaseSfConnRepo（DB の比較条件）', () => {
       token_version: 4,
       refresh_lock_until: null,
       refresh_lock_owner: null,
+      refresh_sent_at: null,
     })
     expect(ops[1].payload).toMatchObject({
       refresh_token_encrypted: 'enc:new2',
       token_version: 4,
       refresh_lock_until: null,
       refresh_lock_owner: null,
+      refresh_sent_at: null,
     })
     expect(ops[1].payload).not.toHaveProperty('conn_id')
   })
@@ -977,6 +1191,28 @@ describe('supabaseSfConnRepo（DB の比較条件）', () => {
     await repo.insert(row({ connId: CONN_NEW }))
     expect(ops[0].kind).toBe('insert')
     expect(ops[0].payload).toMatchObject({ conn_id: CONN_NEW, token_version: 1 })
+  })
+
+  it('借りを外す・needs_reauth は送信の印も外す', async () => {
+    const { ops, repo } = recorder()
+    await repo.releaseRefreshLock(KEY, OWNER)
+    await repo.markNeedsReauth(KEY, OWNER, 'invalid_grant')
+    expect(ops[0].payload).toEqual({ refresh_lock_until: null, refresh_lock_owner: null, refresh_sent_at: null })
+    expect(ops[1].payload).toMatchObject({ status: 'needs_reauth', refresh_sent_at: null })
+  })
+
+  it('送信の印は DB の関数で付ける。true なら 1 件、false・エラーなら 0 件', async () => {
+    const t = recorder()
+    expect(await t.repo.beginRefresh(KEY, OWNER)).toEqual({ count: 1, error: null })
+    expect(t.rpcs).toEqual([
+      { fn: 'crm_sf_begin_refresh', args: { p_space: SPACE, p_conn: CONN, p_version: 3, p_owner: OWNER } },
+    ])
+    expect(t.ops).toHaveLength(0)
+    expect(await recorder({ data: false, error: null }).repo.beginRefresh(KEY, OWNER)).toEqual({ count: 0, error: null })
+    expect(await recorder({ data: true, error: { code: '42501' } }).repo.beginRefresh(KEY, OWNER)).toEqual({
+      count: 0,
+      error: '42501',
+    })
   })
 
   it('借りは DB の関数で取る（時刻は渡さない）。true なら 1 件、false・エラーなら 0 件', async () => {
