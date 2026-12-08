@@ -8,15 +8,16 @@
  * - 同じ接続の更新は 1 本に絞る。更新を送る前に「借り」（refresh_lock_until・refresh_lock_owner）を取り、取れなければ temporary。
  *   借りは DB の関数 crm_sf_acquire_refresh_lock が DB の時刻で取る（期限 30 秒）。差し替え・借りを外す・needs_reauth は、借りの持ち主も条件に付ける。
  * - 送る直前に crm_sf_begin_refresh で「送信した」印（refresh_sent_at）を DB に付け、true のときだけ送る。
- *   結果が分かったら印を外す: 200 で差し替えを保存できた・429 と 503（SF は差し替えていない）・invalid_client など。invalid_grant は needs_reauth。
- *   通信の失敗・打ち切り・429 と 503 以外の 5xx（500・502・504 など。SF 側で処理済みかもしれない）は結果が分からないので、印も借りも残して temporary を返す。
+ *   結果が分かったら印を外す: 200 で新しい refresh_token を保存できた・429（SF は受け付けていない）・invalid_client など。invalid_grant は needs_reauth。
+ *   通信の失敗・打ち切り・5xx（503 を含む。SF 側で処理済みかもしれない）・新しい refresh_token の無い 200 は結果が分からないので、
+ *   印も借りも残して temporary を返す（新しい refresh_token の無い 200 は rotation_missing として運営にも知らせる）。
  *   印が残ったまま借りの期限が切れた行は、crm_sf_acquire_refresh_lock が needs_reauth（refresh_unknown）にして借りを渡さない。
  *   結果の分からない世代の古いトークンを送り直すと、保存済みの最新のトークンまで失効するので、二度と送らない（つなぎ直しで直る）。
  * - DB の比較条件は暗号文でなく、接続の識別子（conn_id・行を作るたびに新しく発行）と世代番号（token_version）の両方。
  *   切断のあとに作り直した行は世代番号が 1 に戻るので、世代番号だけでは古い切断が新しい行を消せる。
  *   トークンを書き換える update は世代番号を必ず +1 し、conn_id は変えない。
  * - つなぐときの保存の成否は、書き込みが成り立たなかったと確定するコード（dbRefused）のときだけ新しいトークンを revoke する。
- *   SQLSTATE のクラス 22・23・42 と PGRST1xx・PGRST2xx だけ。08・57・40 など、通信の失敗・コードなし・例外は結果が分からないので revoke せず save_failed。トークンは SF 側に残るが、どこにも保存されず誰も持たない。
+ *   どのコードを確定とみなすかは dbRefused のコメントにまとめた。それ以外・通信の失敗・コードなし・例外は結果が分からないので revoke せず save_failed。トークンは SF 側に残るが、どこにも保存されず誰も持たない。
  *   保存済みかもしれないトークンを revoke して、失効したトークンを持つ active 行を作るよりよい。
  * - 更新で受け取った新しいトークンを 2 回保存できなかったら、読み直さず先に needs_reauth（rotation_save_failed）を書き込みとして当てる。
  *   書けたら行は締め切れた（遅れて届く差し替えは借りの持ち主の条件で 0 件になる）ので、新しいトークンを revoke する。
