@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useRef } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
@@ -26,6 +26,16 @@ const EMPTY_ACCOUNTS: CrmAccount[] = []
 
 /** DB が決める列。更新が返ってきたら、これだけを手元の行へ取り込む（通信中に直した別の項目を消さないため） */
 const SERVER_OWNED_KEYS = ['updated_at', 'updated_by', 'created_by', 'created_at', 'phone_digits'] as const
+
+/**
+ * LeftNav の「取引先: 〇〇」の一覧（取引先名を埋め込んで持つ）を、取引先の改名・削除が確定したあとに取り直す。
+ * 確定前に始まった取得は止めてから古くする（結果をまだ持たない初回の取得は、invalidate だけだと先行のリクエストを使い回し、
+ * 旧名・消えた取引先へのリンクが届いてしまう）
+ */
+async function refreshLeftNavLinks(queryClient: QueryClient, orgId: string): Promise<void> {
+  await queryClient.cancelQueries({ queryKey: crmQueryKeys.accountProjectsByOrg(orgId) })
+  await queryClient.invalidateQueries({ queryKey: crmQueryKeys.accountProjectsByOrg(orgId) })
+}
 
 function pickServerOwned(row: Partial<CrmAccount> | null | undefined): Partial<CrmAccount> {
   const out: Record<string, unknown> = {}
@@ -311,7 +321,7 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
       void markListStale(neverLoaded)
       // LeftNav の「取引先: 〇〇」は取引先の名前を結びつきの一覧に埋め込んで持つ。名前が変わったら、旧名を出し続けないよう古くする
       if (keys.includes('name')) {
-        void queryClient.invalidateQueries({ queryKey: crmQueryKeys.accountProjectsByOrg(orgId) })
+        void refreshLeftNavLinks(queryClient, orgId)
         // 一覧に無い取引先を 1 件だけ読んだ結果（useCrmAccountById）にも旧名が残るため、同じく古くする
         void queryClient.invalidateQueries({ queryKey: crmQueryKeys.search('account-by-id', spaceId, id) })
       }
@@ -371,7 +381,7 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
       const byIdKey = crmQueryKeys.search('account-by-id', spaceId, id)
       void queryClient.cancelQueries({ queryKey: byIdKey })
       queryClient.removeQueries({ queryKey: byIdKey })
-      void queryClient.invalidateQueries({ queryKey: crmQueryKeys.accountProjectsByOrg(orgId) })
+      void refreshLeftNavLinks(queryClient, orgId)
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [queryClient, spaceId, orgId, supabase, patchList, cancelInFlightList, markListStale]

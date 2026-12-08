@@ -1,7 +1,7 @@
 'use client'
 
-import { useCallback, useMemo, useRef } from 'react'
-import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
@@ -11,6 +11,8 @@ import { CREATE_PROJECT_UNKNOWN_MESSAGE, createProjectFailureMessage, linkFailur
 import type { CrmAccountProject, CrmAccountProjectInsert } from '@/types/database'
 
 const TABLE = 'crm_account_projects'
+
+const CHECKING_CANDIDATES_MESSAGE = 'プロジェクトの候補を確認しています。確認できてからもう一度お試しください'
 
 // 読み込み中に毎レンダー新しい [] を返すと、呼び出し側の useMemo / useEffect の依存が毎回変わるため共有定数にする
 const EMPTY_LINKS: CrmAccountProject[] = []
@@ -48,66 +50,18 @@ function toError(err: unknown, fallback: string): Error {
   return err instanceof Error ? err : new Error((err as { message?: string } | null)?.message ?? fallback)
 }
 
+/** 作る API が 502・503・504 を返した。ゲートウェイが返したもので、作ったあとだったかもしれない（結果が分からない） */
+function isGatewayStatus(status: number): boolean {
+  return status === 502 || status === 503 || status === 504
+}
+
 /**
- * 確定した書き込み（DB が受けた追加・外し）を、短い間だけ覚えておく。
- * 取得結果を一覧に反映するときは、常に「取得結果 ＋ 確定済みの追加 − 確定済みの外し」で合わせる
- * （書き込みの前に読み始めた取得が、あとから届いて、確定した結果を戻さないため）。
- * QueryClient とキーごとに持つ（フックのインスタンスでなく、画面を移っても残る）
+ * 結んだ行を一覧へ入れる。楽観行（optimisticId）があればその位置に置き換え、無ければ末尾に足す。
+ * 同じ id・同じプロジェクトの行は 1 つにする
  */
-const SETTLED_TTL_MS = 60_000
-
-interface SettledOps {
-  adds: Map<string, { row: CrmAccountProject; at: number }>
-  removes: Map<string, number>
-}
-
-const settledByClient = new WeakMap<QueryClient, Map<string, SettledOps>>()
-
-function settledOpsFor(client: QueryClient, key: readonly unknown[]): SettledOps {
-  let byKey = settledByClient.get(client)
-  if (!byKey) {
-    byKey = new Map()
-    settledByClient.set(client, byKey)
-  }
-  const id = JSON.stringify(key)
-  let ops = byKey.get(id)
-  if (!ops) {
-    ops = { adds: new Map(), removes: new Map() }
-    byKey.set(id, ops)
-  }
-  const now = Date.now()
-  for (const [k, v] of ops.adds) if (now - v.at > SETTLED_TTL_MS) ops.adds.delete(k)
-  for (const [k, at] of ops.removes) if (now - at > SETTLED_TTL_MS) ops.removes.delete(k)
-  return ops
-}
-
-function recordSettledAdd(client: QueryClient, key: readonly unknown[], row: CrmAccountProject) {
-  const ops = settledOpsFor(client, key)
-  ops.removes.delete(row.id)
-  ops.adds.set(row.id, { row, at: Date.now() })
-}
-
-function recordSettledRemove(client: QueryClient, key: readonly unknown[], id: string) {
-  const ops = settledOpsFor(client, key)
-  ops.adds.delete(id)
-  ops.removes.set(id, Date.now())
-}
-
-function isSettledRemoved(client: QueryClient, key: readonly unknown[], id: string): boolean {
-  return settledOpsFor(client, key).removes.has(id)
-}
-
-/** 取得結果 ＋ 確定済みの追加 − 確定済みの外し */
-function applySettled(client: QueryClient, key: readonly unknown[], fetched: CrmAccountProject[]): CrmAccountProject[] {
-  const ops = settledOpsFor(client, key)
-  if (ops.adds.size === 0 && ops.removes.size === 0) return fetched
-  const kept = fetched.filter((r) => !ops.removes.has(r.id))
-  const extra: CrmAccountProject[] = []
-  for (const { row } of ops.adds.values()) {
-    if (kept.some((r) => r.id === row.id || r.project_space_id === row.project_space_id)) continue
-    extra.push(row)
-  }
-  return extra.length === 0 && kept.length === fetched.length ? fetched : [...kept, ...extra]
+function placeRow(rows: CrmAccountProject[], optimisticId: string, row: CrmAccountProject): CrmAccountProject[] {
+  const rest = rows.filter((r) => r.id === optimisticId || (r.id !== row.id && r.project_space_id !== row.project_space_id))
+  return rest.some((r) => r.id === optimisticId) ? rest.map((r) => (r.id === optimisticId ? row : r)) : [...rest, row]
 }
 
 export interface UseCrmAccountProjectsOptions {
@@ -136,6 +90,11 @@ export interface UseCrmAccountProjectsResult {
   isPending: boolean
   isLoadingError: boolean
   error: Error | null
+  /**
+   * 作ったかどうか分からない失敗のあと、space の候補を取り直している間（取り直しが成功するまで）true。
+   * この間は「作る」を押せなくする（候補に作ったプロジェクトが出るのを待たずに作り直すと、二重に作ってしまう）
+   */
+  isCheckingCandidates: boolean
   /** 取引先に、同じ組織のプロジェクト（space）を結ぶ */
   linkProject: (projectSpaceId: string) => Promise<void>
   /** 結びつきを外す（プロジェクトそのものは消えない） */
@@ -185,7 +144,7 @@ export function useCrmAccountProjects({
 
   const { data, isPending, isLoadingError, error } = useQuery<CrmAccountProject[]>({
     queryKey,
-    queryFn: async () => applySettled(queryClient, queryKey, await fetchLinks(supabase, spaceId, accountId)),
+    queryFn: () => fetchLinks(supabase, spaceId, accountId),
     enabled: enabled && !!spaceId && !!accountId,
   })
 
@@ -212,26 +171,25 @@ export function useCrmAccountProjects({
     [queryClient, spaceId, accountId]
   )
 
-  // 書く前に、通信中の取得を止める（遅れて届いた古い一覧で、書いた結果を上書きさせない）。
-  // 戻り値は「一覧をまだ一度も読めていなかったか」。最初の読み込みを止めたときは書き終えたあとに取り直す
-  const cancelInFlightList = useCallback(async (): Promise<boolean> => {
-    const neverLoaded = queryClient.getQueryState(queryKey)?.data === undefined
-    await queryClient.cancelQueries({ queryKey })
-    return neverLoaded
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queryClient, spaceId, accountId])
-  // 書き込みの返事が来たとき、いま走っている取得を止める。その取得は書き込みが DB に入る前に始まっていて、
-  // 古い一覧を持って返事のあとに届き、確定した結果（結んだ行・外した行）を戻してしまうため。戻り値は「止めた取得があったか」
-  const cancelRunningFetch = useCallback(async (): Promise<boolean> => {
-    const running = queryClient.isFetching({ queryKey }) > 0
-    if (running) await queryClient.cancelQueries({ queryKey })
-    return running
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queryClient, spaceId, accountId])
-  const markListStale = useCallback(
-    (refetchNow: boolean) => queryClient.invalidateQueries({ queryKey, refetchType: refetchNow ? 'active' : 'none' }),
+  // 書く前に、通信中の取得を止める（遅れて届いた古い一覧で、書いた結果を上書きさせない）
+  const cancelInFlightList = useCallback(
+    () => queryClient.cancelQueries({ queryKey }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [queryClient, spaceId, accountId]
+  )
+  // 書き込みが確定したときの手順は 1 つ。
+  // ① 確定前に始まった取得を捨てる（書き込みが DB に入る前の一覧が、あとから届いて確定した結果を戻さないため）
+  // ② 確定した結果だけを手元の一覧へ反映する（apply が null なら反映せず、取り直しだけ行う）
+  // ③ 取り直す（画面に出ているものだけ。確定後に始まる取得は DB の今の状態を返すので、そのまま使う。他の人の変更もここで入る）
+  const settleWrite = useCallback(
+    async (apply: ((rows: CrmAccountProject[]) => CrmAccountProject[]) | null): Promise<void> => {
+      await queryClient.cancelQueries({ queryKey })
+      if (apply) patchList(apply)
+      void queryClient.invalidateQueries({ queryKey, refetchType: 'active' })
+    },
+    // queryKey は spaceId・accountId から決まる
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [queryClient, spaceId, accountId, patchList]
   )
   // LeftNav の「取引先: 〇〇」は組織・プロジェクトごとの一覧から出す。書き込みが確定したら、そのプロジェクトの取得を止めてから古くする
   // （結果をまだ持たない初回の取得は、invalidate だけだと先行のリクエストを使い回し、書き込み前の一覧が届いてしまう）。
@@ -246,33 +204,18 @@ export function useCrmAccountProjects({
     [queryClient, orgId]
   )
 
-  // 結んだ結果が分からないとき、DB の一覧を読んで、同じ取引先とプロジェクトの組があるか確かめる。あれば、そのプロジェクトの行だけを
-  // 手元の一覧へ取り込む（照合の取得は待つ間に古くなるので、一覧全体は置き換えない。別の確定行を消さず、外した行も戻さない）。
+  // 結んだ結果が分からないとき、DB の一覧を読んで、同じ取引先とプロジェクトの組があればその行を返す。
   // 読めなかったときは「無かった」と同じに扱う（呼び出し側が元のエラーを返す）
-  const confirmLinked = useCallback(
-    async (projectSpaceId: string, optimisticId: string): Promise<boolean> => {
+  const findLinked = useCallback(
+    async (projectSpaceId: string): Promise<CrmAccountProject | null> => {
       try {
         const fetched = await fetchLinks(supabase, spaceId, accountId)
-        const found = fetched.find((r) => r.project_space_id === projectSpaceId)
-        if (!found) return false
-        await cancelRunningFetch()
-        // 照合の間に外されていたら、取り込まない（外した行は復活させない）
-        if (isSettledRemoved(queryClient, queryKey, found.id)) return true
-        recordSettledAdd(queryClient, queryKey, found)
-        patchList((rows) => {
-          // 楽観行の位置に DB の行を置く（楽観行が無ければ末尾）。同じプロジェクトの行は 1 つにする
-          const hadOptimistic = rows.some((r) => r.id === optimisticId)
-          const rest = rows.filter((r) => r.id !== found.id && r.project_space_id !== projectSpaceId || r.id === optimisticId)
-          return hadOptimistic ? rest.map((r) => (r.id === optimisticId ? found : r)) : [...rest, found]
-        })
-        return true
+        return fetched.find((r) => r.project_space_id === projectSpaceId) ?? null
       } catch {
-        return false
+        return null
       }
     },
-    // queryKey は spaceId・accountId から決まる
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [queryClient, supabase, spaceId, accountId, cancelRunningFetch, patchList]
+    [supabase, spaceId, accountId]
   )
 
   const linkProject = useCallback(
@@ -298,7 +241,7 @@ export function useCrmAccountProjects({
         __pending: true,
       }
 
-      const neverLoaded = await cancelInFlightList()
+      await cancelInFlightList()
       patchList((rows) => [...rows, optimistic])
 
       let created: unknown
@@ -309,48 +252,32 @@ export function useCrmAccountProjects({
       } catch (err) {
         // 応答が無い・一意制約違反は、DB に入ったかどうか分からない（入ったあとに応答を失った・別の画面で先に結んだ）。
         // DB の一覧を見て、同じ取引先とプロジェクトの組があれば成功として扱う（結び直しで同じ失敗を繰り返さない）
-        if (isUnknownLinkOutcome(err) && (await confirmLinked(projectSpaceId, id))) {
+        const found = isUnknownLinkOutcome(err) ? await findLinked(projectSpaceId) : null
+        if (found) {
+          await settleWrite((rows) => placeRow(rows, id, found))
           void markOrgStale(projectSpaceId)
           return
         }
-        // エラー返却も通信の例外も同じ。楽観行を戻し、最初の読み込みを止めていたなら取り直す（空配列を確定させない）
-        patchList((rows) => rows.filter((r) => r.id !== id))
-        void markListStale(neverLoaded)
+        // エラー返却も通信の例外も同じ。楽観行を戻して取り直す（最初の読み込みを止めていたときも、空配列を確定させない）
+        await settleWrite((rows) => rows.filter((r) => r.id !== id))
         throw toError(err, 'プロジェクトを結べませんでした')
       }
 
       const serverOwned = pickServerOwned(created as CrmAccountProject | null)
       const settled: CrmAccountProject = { ...payload, ...optimistic, ...serverOwned }
       delete (settled as CachedLink).__pending
-      // 書き込みが DB に入る前に始まった取得は止めてから、確定した結果を反映する（止めた分は、確定のあとで取り直す）
-      const cancelled = await cancelRunningFetch()
-      // 返事を待つ間に取り直しが走ると楽観行は消えている。そのときは取り直して新しい行を見せる
-      const stillCached = readList().some((r) => r.id === id)
-      // 確定した追加として覚え、取得結果が先に届いて行が消えていても戻す（以後の取得にも「結んだ」ことを反映する）
-      recordSettledAdd(queryClient, queryKey, settled)
-      patchList((rows) =>
-        rows.some((r) => r.id === id)
-          ? rows.map((r) => {
-              if (r.id !== id) return r
-              const merged: CachedLink = { ...r, ...serverOwned }
-              delete merged.__pending
-              return merged
-            })
-          : [...rows, settled]
-      )
-      void markListStale(neverLoaded || !stillCached || cancelled)
+      // 返事を待つ間に取り直しが走って楽観行が消えていても、確定した行を足す
+      await settleWrite((rows) => placeRow(rows, id, settled))
       void markOrgStale(projectSpaceId)
     },
-    // queryKey は spaceId・accountId から決まる
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [spaceId, orgId, accountId, meId, queryClient, supabase, readList, patchList, cancelInFlightList, cancelRunningFetch, confirmLinked, markListStale, markOrgStale]
+    [spaceId, orgId, accountId, meId, supabase, readList, patchList, cancelInFlightList, findLinked, settleWrite, markOrgStale]
   )
 
   const unlinkProject = useCallback(
     async (id: string): Promise<void> => {
       // 追加の返事を待っている行は外せない（delete が先に処理されて 0 行になり、あとから insert が入って食い違うため）
       if ((readList().find((r) => r.id === id) as CachedLink | undefined)?.__pending) throw new Error('追加の反映が済むまで外せません')
-      const neverLoaded = await cancelInFlightList()
+      await cancelInFlightList()
       const rows = readList()
       const index = rows.findIndex((r) => r.id === id)
       const removed = index >= 0 ? rows[index] : null
@@ -359,34 +286,66 @@ export function useCrmAccountProjects({
 
       const { data: deleted, error: err } = await supabase.from(TABLE).delete().eq('id', id).select('id')
       if (err) {
-        if (removed) {
-          // 元の位置へ戻す（別の変更で件数が変わっていても範囲に収める）
-          patchList((list) => {
-            if (list.some((r) => r.id === id)) return list
-            const next = [...list]
-            next.splice(Math.min(index, next.length), 0, removed)
-            return next
-          })
-        }
+        // 元の位置へ戻す（別の変更で件数が変わっていても範囲に収める）
+        await settleWrite(
+          removed
+            ? (list) => {
+                if (list.some((r) => r.id === id)) return list
+                const next = [...list]
+                next.splice(Math.min(index, next.length), 0, removed)
+                return next
+              }
+            : null
+        )
         throw toError(err, '外せませんでした')
       }
-      // 0 行の delete は、権限が変わった・先に別の画面で外れた、のどちらか。手元の一覧を DB に合わせて取り直す
+      // 0 行の delete は、権限が変わった・先に別の画面で外れた、のどちらか。反映せず、DB に合わせて取り直す
       if (Array.isArray(deleted) && deleted.length === 0) {
-        void queryClient.invalidateQueries({ queryKey })
+        await settleWrite(null)
       } else {
-        // 外す前に始まった取得は止める（外す前の一覧が届いて、外した行が戻らないように）。止めた分は、確定のあとで取り直す
-        const cancelled = await cancelRunningFetch()
-        // 返事より先に外す前の一覧が届いて行が戻っていたら、確定した外しとして消し直す（以後の取得にも反映する）
-        recordSettledRemove(queryClient, queryKey, id)
-        patchList((list) => (list.some((r) => r.id === id) ? list.filter((r) => r.id !== id) : list))
-        void markListStale(neverLoaded || cancelled)
+        await settleWrite((list) => (list.some((r) => r.id === id) ? list.filter((r) => r.id !== id) : list))
       }
       void markOrgStale(removed?.project_space_id)
     },
-    // queryKey は spaceId・accountId から決まる（readList などが依存で持っている）
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [queryClient, supabase, readList, patchList, cancelInFlightList, cancelRunningFetch, markListStale, markOrgStale]
+    [supabase, readList, patchList, cancelInFlightList, settleWrite, markOrgStale]
   )
+
+  // 作ったかどうか分からない失敗のあと、space の候補（['userSpaces']）を取り直し、成功するまで「作る」を止める。
+  // 取り直しが失敗したままでも解けるよう、どこかで ['userSpaces'] の取得が成功したときにも解く
+  // （確認の始めに、先に走っていた取得は取り消してあるので、そのあとに成功した取得は必ず確認の後に始まったもの）
+  const [isCheckingCandidates, setIsCheckingCandidates] = useState(false)
+  const checkingRef = useRef(false)
+  const stopWatchingRef = useRef<(() => void) | null>(null)
+  useEffect(
+    () => () => {
+      stopWatchingRef.current?.()
+      stopWatchingRef.current = null
+    },
+    []
+  )
+  const checkCandidates = useCallback(async (): Promise<void> => {
+    // 取り直せる候補の取得が 1 つも無ければ待つものは無い。次に使われるときに取り直すよう、古くだけしておく
+    const refetchable = queryClient.getQueryCache().findAll({ queryKey: ['userSpaces'] }).some((q) => !q.isDisabled() && !!q.options.queryFn)
+    if (!refetchable) {
+      void queryClient.invalidateQueries({ queryKey: ['userSpaces'] })
+      return
+    }
+    checkingRef.current = true
+    setIsCheckingCandidates(true)
+    // 初回の取得が走っているときは invalidate だけだと作る前のリクエストを使い回すので、取り消してから取り直す
+    await queryClient.cancelQueries({ queryKey: ['userSpaces'] })
+    stopWatchingRef.current?.()
+    const stop = queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== 'updated' || event.action.type !== 'success' || event.query.queryKey[0] !== 'userSpaces') return
+      stop()
+      if (stopWatchingRef.current === stop) stopWatchingRef.current = null
+      checkingRef.current = false
+      setIsCheckingCandidates(false)
+    })
+    stopWatchingRef.current = stop
+    // 取り直しが終わるのは待たない（画面を「作っています」のまま止めない）。失敗した間は止めたまま、あとで取得が成功したとき（上の購読）に解く
+    void queryClient.refetchQueries({ queryKey: ['userSpaces'] }).catch(() => {})
+  }, [queryClient])
 
   // 作っている最中の呼び出しは、取引先ごとに持つ（別の取引先の呼び出しに、前の取引先向けの結果を返さない）
   const creatingRef = useRef<Map<string, Promise<CreateProjectAndLinkResult>>>(new Map())
@@ -395,6 +354,10 @@ export function useCrmAccountProjects({
     (rawName: string, existing?: { id: string; name: string }): Promise<CreateProjectAndLinkResult> => {
       const inflight = creatingRef.current.get(accountId)
       if (inflight) return inflight
+      // 候補を確認している間は作らない（画面でも止めているが、連打・別の経路からも作らせない）。結ぶだけの再試行は止めない
+      if (!existing && checkingRef.current) {
+        return Promise.resolve({ ok: false, message: CHECKING_CANDIDATES_MESSAGE })
+      }
 
       const run = async (): Promise<CreateProjectAndLinkResult> => {
         const name = rawName.trim()
@@ -410,6 +373,11 @@ export function useCrmAccountProjects({
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ name, presetGenre: 'blank', orgId }),
             })
+            // 502・503・504 は、ゲートウェイが返したもの。作ったあとだったかもしれないので、応答が無いときと同じに扱う
+            if (isGatewayStatus(res.status)) {
+              await checkCandidates()
+              return { ok: false, message: CREATE_PROJECT_UNKNOWN_MESSAGE }
+            }
             // 本文が読めなくても、ここでは例外にしない（HTTP が成功なら、サーバーでは作られているかもしれない）
             const body = (await res.json().catch(() => null)) as { code?: string; space?: { id?: string; name?: string } } | null
             if (!res.ok) {
@@ -417,14 +385,15 @@ export function useCrmAccountProjects({
             }
             if (!body?.space?.id) {
               // 成功のステータスなのに、本文が途切れた・作った id が無い。作られたか分からないので、応答が無いときと同じに扱う
-              void queryClient.invalidateQueries({ queryKey: ['userSpaces'] })
+              await checkCandidates()
               return { ok: false, message: CREATE_PROJECT_UNKNOWN_MESSAGE }
             }
             project = { id: body.space.id, name: body.space.name ?? name }
           } catch {
             // 応答が無い。サーバーでは作られているかもしれない（作ったあとに応答を失った）ので、space の一覧を取り直して候補に出す。
-            // 作成 API は何度呼んでも同じプロジェクトを返す作りではないため、勝手に再送せず、候補から選んで結ぶ案内を返す
-            void queryClient.invalidateQueries({ queryKey: ['userSpaces'] })
+            // 作成 API は何度呼んでも同じプロジェクトを返す作りではないため、勝手に再送せず、候補から選んで結ぶ案内を返す。
+            // 取り直しが成功するまで「作る」は押せない
+            await checkCandidates()
             return { ok: false, message: CREATE_PROJECT_UNKNOWN_MESSAGE }
           }
 
@@ -446,7 +415,7 @@ export function useCrmAccountProjects({
       creatingRef.current.set(accountId, promise)
       return promise
     },
-    [orgId, accountId, queryClient, linkProject, readList]
+    [orgId, accountId, queryClient, linkProject, readList, checkCandidates]
   )
 
   return {
@@ -455,6 +424,7 @@ export function useCrmAccountProjects({
     isPending: !!spaceId && !!accountId && isPending && !data,
     isLoadingError,
     error: error ?? null,
+    isCheckingCandidates,
     linkProject,
     unlinkProject,
     createProjectAndLink,

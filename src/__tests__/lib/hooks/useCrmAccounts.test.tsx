@@ -500,6 +500,36 @@ describe('useCrmAccounts — LeftNav に出す結びつき（取引先名・取�
     expect(qc.getQueryState(byProjectKey)?.isInvalidated).toBe(true)
   })
 
+  it('取引先の名前の変更が確定したら、確定前に始まった LeftNav 用の取得（初回で結果なし）は止める。旧名の応答が後から届いても入れない', async () => {
+    setupRows(account({ id: 'a', name: '新しい名前' }))
+    const qc = newClient()
+    let resolveStale: (rows: unknown[]) => void = () => {}
+    void qc.fetchQuery({ queryKey: byProjectKey, queryFn: () => new Promise<unknown[]>((r) => { resolveStale = r }) }).catch(() => {})
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(2))
+    expect(qc.getQueryState(byProjectKey)?.fetchStatus).toBe('fetching')
+
+    await act(async () => { await result.current.updateAccount('a', { name: '新しい名前' }) })
+    await waitFor(() => expect(qc.getQueryState(byProjectKey)?.fetchStatus).toBe('idle'))
+    await act(async () => { resolveStale([{ id: 'l1', accountName: '旧名' }]); await Promise.resolve() })
+    expect(qc.getQueryData(byProjectKey)).toBeUndefined()
+  })
+
+  it('取引先の削除が確定したら、確定前に始まった LeftNav 用の取得（初回で結果なし）は止める。削除前の応答が後から届いても入れない', async () => {
+    setupRows()
+    const qc = newClient()
+    let resolveStale: (rows: unknown[]) => void = () => {}
+    void qc.fetchQuery({ queryKey: byProjectKey, queryFn: () => new Promise<unknown[]>((r) => { resolveStale = r }) }).catch(() => {})
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(2))
+    expect(qc.getQueryState(byProjectKey)?.fetchStatus).toBe('fetching')
+
+    await act(async () => { await result.current.deleteAccount('a') })
+    await waitFor(() => expect(qc.getQueryState(byProjectKey)?.fetchStatus).toBe('idle'))
+    await act(async () => { resolveStale([{ id: 'l1', accountId: 'a', accountName: '取引先' }]); await Promise.resolve() })
+    expect(qc.getQueryData(byProjectKey)).toBeUndefined()
+  })
+
   it('名前以外の変更では、LeftNav 用の結びつきを取り直さない', async () => {
     setupRows(account({ id: 'a', owner_id: 'x' }))
     const qc = newClient()

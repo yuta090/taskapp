@@ -145,6 +145,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     links: projectLinks,
     pendingIds: projectPendingIds,
     isPending: projectLinksPending,
+    isCheckingCandidates: projectCandidatesChecking,
     linkProject,
     unlinkProject,
     createProjectAndLink,
@@ -444,7 +445,11 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
             create: {
               accountId: opportunity.account_id,
               initialName: opportunity.name,
-              disabledReason: opportunity.account_id ? null : '取引先を決めると、プロジェクトを作れます',
+              disabledReason: !opportunity.account_id
+                ? '取引先を決めると、プロジェクトを作れます'
+                : projectCandidatesChecking
+                  ? 'プロジェクトの候補を確認しています。確認できると、もう一度作れます'
+                  : null,
               onCreate: async (name, resume) => {
                 const result = await createProjectAndLink(name, resume)
                 if (result.ok) return null
@@ -638,6 +643,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     projectLinks,
     projectPendingIds,
     projectLinksPending,
+    projectCandidatesChecking,
     userSpaces,
     linkProject,
     unlinkProject,

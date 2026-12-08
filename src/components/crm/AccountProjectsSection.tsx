@@ -123,7 +123,8 @@ export function AccountProjectsSection({
     const trimmed = name.trim()
     // 結ぶ先の取引先がこの操作の間ずっと同じかを、始めた時点の id で確かめる
     const startedFor = accountId
-    if (!create || startedFor == null || (!activeResume && trimmed === '') || busyRef.current) return
+    // 作れない理由（候補の確認中など）があるときは、作る操作だけ止める（作ったプロジェクトへ結び直すのは止めない）
+    if (!create || startedFor == null || (!activeResume && (trimmed === '' || create.disabledReason != null)) || busyRef.current) return
     busyRef.current = true
     setBusy(true)
     setError(null)
@@ -266,7 +267,7 @@ export function AccountProjectsSection({
               <div className="flex items-center gap-2">
                 <button
                   type="submit"
-                  disabled={busy || accountId == null || (!activeResume && name.trim() === '')}
+                  disabled={busy || accountId == null || (!activeResume && (name.trim() === '' || create.disabledReason != null))}
                   className="h-7 rounded-md px-2.5 text-xs font-medium bg-indigo-600 text-white hover:bg-indigo-500 transition-colors disabled:opacity-50 disabled:cursor-default"
                 >
                   {busy ? (activeResume ? '結んでいます…' : '作っています…') : activeResume ? '結び直す' : '作る'}
@@ -280,6 +281,7 @@ export function AccountProjectsSection({
                   やめる
                 </button>
               </div>
+              {!activeResume && create.disabledReason != null && <p className="text-xs text-gray-500">{create.disabledReason}</p>}
               {error && (
                 <p role="alert" className="text-xs text-red-600">
                   {error}

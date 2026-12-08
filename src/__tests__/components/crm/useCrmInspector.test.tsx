@@ -132,6 +132,7 @@ function projectsResult(over: Record<string, unknown> = {}) {
     links: h.EMPTY,
     pendingIds: h.EMPTY_SET,
     isPending: false,
+    isCheckingCandidates: false,
     linkProject: vi.fn(),
     unlinkProject: vi.fn(),
     createProjectAndLink: vi.fn(),
@@ -260,6 +261,7 @@ describe('useCrmInspector — 結んだプロジェクトの行・作って結�
         h.inspectorProps.current as {
           projectsSection: {
             create: {
+              disabledReason: string | null
               onCreate: (
                 name: string,
                 resume?: { id: string; name: string }
@@ -286,6 +288,19 @@ describe('useCrmInspector — 結んだプロジェクトの行・作って結�
       await screen.findByTestId('opportunity-inspector')
       await expect(createOf().onCreate('導入')).resolves.toBeNull()
       expect(createProjectAndLink).toHaveBeenCalledWith('導入', undefined)
+    })
+
+    it('候補を確認している間は、作れない理由を渡す。確認できたら理由は消える', async () => {
+      h.projects.mockReturnValue(projectsResult({ isCheckingCandidates: true }))
+      renderHarness({ kind: 'opportunity', id: 'o1' })
+      await screen.findByTestId('opportunity-inspector')
+      expect(createOf().disabledReason).toContain('候補を確認しています')
+    })
+
+    it('候補を確認していなければ、作れない理由は無い', async () => {
+      renderHarness({ kind: 'opportunity', id: 'o1' })
+      await screen.findByTestId('opportunity-inspector')
+      expect(createOf().disabledReason).toBeNull()
     })
 
     it('作れなかったときは文だけ返す', async () => {

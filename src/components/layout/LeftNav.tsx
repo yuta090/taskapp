@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback, useContext, useMemo, memo, useRef } from 'react'
 import { useParams, usePathname, useRouter, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
+import { useQueryClient } from '@tanstack/react-query'
 import {
   Tray,
   Target,
@@ -58,6 +59,9 @@ import { resetSetupChecklist } from '@/components/onboarding/SetupChecklist'
 import { useHydrated } from '@/lib/hooks/useHydrated'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccountProjectsByProject } from '@/lib/hooks/useCrmAccountProjects'
+import { useFetchEpoch, useSettledFetch } from '@/lib/hooks/useFetchEpoch'
+import { refetchAfter } from '@/lib/crm/fetchTracker'
+import { crmQueryKeys } from '@/lib/crm/queryKeys'
 import { accountPagePath } from '@/lib/crm/accountProjects'
 import { useCrmCrossSpaces } from '@/lib/hooks/useCrmCrossSpaces'
 import { isCrmEnabledForOrg } from '@/lib/crm/access'
@@ -233,15 +237,24 @@ function CrmAccountLinkNavItems({
   isActive: (href: string, defaultActive: boolean) => boolean
   onNavigate?: (href: string) => void
 }) {
-  // 開いたとき・タブに戻ったときにチェックを取り直す（外された営業の行を、次に開くまで出し続けない）
-  const { rows: access, isError: accessError, dataUpdatedAt: accessCheckedAt } = useCrmAccessMine(orgId, { refreshOnOpen: true })
-  // 権限の確認が、開いた時刻（タブに戻った時刻）より後に成功するまでは、前回のキャッシュの権限を信じない。
-  // 確認中・オフラインで取得が止まっている間に、外された営業の取引先名・URL を出し続けないため（取引先の行だけが少し遅れて出る）
-  const [openedAt, setOpenedAt] = useState(() => Date.now())
+  // 開いたとき・タブに戻ったときにチェックを取り直す（外された営業の行を、次に開くまで出し続けない）。
+  // 取り直しは自分で行う（fetchOnMountByCaller）。「きっかけ（epoch）より後に始まった取得」だけを確認として使うため、
+  // きっかけより前に始まった古い取得（権限を取り消す前に始まったもの）が後から成功しても、取引先名・URL は出さない
+  const queryClient = useQueryClient()
+  const {
+    rows: access,
+    isError: accessError,
+    refetch: refetchAccess,
+  } = useCrmAccessMine(orgId, { refreshOnOpen: true, fetchOnMountByCaller: true })
+  const { epoch, advance } = useFetchEpoch(queryClient, orgId)
+  useEffect(() => {
+    void refetchAfter(queryClient, crmQueryKeys.accessMine(orgId), epoch, (options) => refetchAccess(options))
+  }, [queryClient, orgId, epoch, refetchAccess])
+  // タブ・ウィンドウに戻ったとき。visibilitychange を伴わない focus だけの復帰でも、権限を取り直す
   useEffect(() => {
     const onReturn = () => {
       if (document.visibilityState === 'hidden') return
-      setOpenedAt(Date.now())
+      advance()
     }
     window.addEventListener('focus', onReturn)
     document.addEventListener('visibilitychange', onReturn)
@@ -249,8 +262,11 @@ function CrmAccountLinkNavItems({
       window.removeEventListener('focus', onReturn)
       document.removeEventListener('visibilitychange', onReturn)
     }
-  }, [])
-  const accessConfirmed = accessCheckedAt >= openedAt
+  }, [advance])
+  // きっかけ以降に始まった取得が成功するまでは、前回のキャッシュの権限を信じない
+  // （確認中・オフラインで取得が止まっている間に、外された営業の取引先名・URL を出し続けないため。取引先の行だけが少し遅れて出る）
+  const accessSettled = useSettledFetch(queryClient, crmQueryKeys.accessMine(orgId))
+  const accessConfirmed = !!accessSettled && accessSettled.ok && accessSettled.start > epoch
   const { rows } = useCrmAccountProjectsByProject(orgId, projectSpaceId, { enabled: access.length > 0 })
   // 出すのは、今のチェックで読める営業の space の行だけ。対応表はメモリのキャッシュを返し続けるため（取り直しが失敗しても残る）、
   // 同じセッションでチェックを外された営業の取引先名・リンクが残らないよう、最新のチェックで絞る。

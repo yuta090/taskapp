@@ -1,7 +1,7 @@
 import React from 'react'
 import { afterEach, describe, it, expect, vi } from 'vitest'
 import { renderHook, waitFor, act } from '@testing-library/react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
 import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
 import type { CrmAccountProject } from '@/types/database'
@@ -58,6 +58,33 @@ function setup(rows: CrmAccountProject[], write: (call: RecordedCall) => Result 
   return mock
 }
 
+/**
+ * DB の中身を持つモック。insert は行を足し、delete は行を消す（確定後の取り直しが、DB の今の状態を返す）。
+ * write が値を返した呼び出しは、それに従う（DB の中身 db は write からも書き換えられる）
+ */
+function setupDb(initial: CrmAccountProject[], write?: (call: RecordedCall, db: CrmAccountProject[]) => Result | Promise<Result> | undefined) {
+  const db = [...initial]
+  const mock = makeSupabaseMock((call) => {
+    if (isRead(call)) return { data: db.map((r) => ({ ...r })), error: null }
+    const custom = write?.(call, db)
+    if (custom) return custom
+    if (hasOp(call, 'insert')) {
+      const stored = link(opArgs(call, 'insert')?.[0] as CrmAccountProject)
+      db.push(stored)
+      return { data: stored, error: null }
+    }
+    if (hasOp(call, 'delete')) {
+      const id = opArgs(call, 'eq')?.[1] as string
+      const i = db.findIndex((r) => r.id === id)
+      if (i >= 0) db.splice(i, 1)
+      return { data: i >= 0 ? [{ id }] : [], error: null }
+    }
+    return { data: null, error: null }
+  })
+  mocks.client = mock.client
+  return { mock, db }
+}
+
 const render = (qc: QueryClient, accountId = ACC, enabled = true) =>
   renderHook(() => useCrmAccountProjects({ spaceId: SPACE, orgId: ORG, accountId, meId: 'user-me', enabled }), {
     wrapper: wrap(qc),
@@ -92,7 +119,9 @@ describe('useCrmAccountProjects — 読み込み', () => {
 describe('useCrmAccountProjects — 結ぶ（楽観的）', () => {
   it('通信の前に末尾へ出る。DB の列だけ返事で差し替わり、組織の一覧を古くする', async () => {
     const d = deferred()
-    const mock = setup([link({ id: 'a' })], () => d.promise)
+    const { mock } = setupDb([link({ id: 'a' })], (call, db) =>
+      hasOp(call, 'insert') ? d.promise.then((r) => { db.push(r.data as CrmAccountProject); return r }) : undefined
+    )
     const qc = newClient()
     const byOrg = crmQueryKeys.accountProjectsByProject(ORG, 'proj-x')
     qc.setQueryData(byOrg, [])
@@ -264,11 +293,12 @@ describe('useCrmAccountProjects — 確定した書き込みは、どの順で�
     const insert = deferred()
     const earlyRead = deferred()
     let reads = 0
+    let inserted: CrmAccountProject | null = null
     const mock = makeSupabaseMock((call) => {
       if (isRead(call)) {
         reads += 1
         if (reads === 2) return earlyRead.promise
-        return { data: [link({ id: 'a' })], error: null }
+        return { data: inserted ? [link({ id: 'a' }), inserted] : [link({ id: 'a' })], error: null }
       }
       return insert.promise
     })
@@ -283,11 +313,42 @@ describe('useCrmAccountProjects — 確定した書き込みは、どの順で�
     const added = result.current.links[1]
     act(() => { void qc.refetchQueries({ queryKey: crmQueryKeys.accountProjects(SPACE, ACC) }) })
     await waitFor(() => expect(reads).toBe(2))
+    // INSERT の返事より先に、結ぶ前の一覧が届いて、楽観行が消える
     await act(async () => { earlyRead.resolve({ data: [link({ id: 'a' })], error: null }); await Promise.resolve() })
     await waitFor(() => expect(cached(qc).map((r) => r.id)).toEqual(['a']))
 
+    // 返事のあとは、確定した行を足し、確定後の取り直しで DB と一致する
+    inserted = { ...added }
     await act(async () => { insert.resolve({ data: { ...added }, error: null }); await p })
-    expect(cached(qc).map((r) => r.id)).toEqual(['a', added.id])
+    await waitFor(() => expect(reads).toBeGreaterThanOrEqual(3))
+    await waitFor(() => expect(cached(qc).map((r) => r.id)).toEqual(['a', added.id]))
+  })
+
+  it('結ぶ: 取得が確定のあとに始まったなら、その結果（他の人が外した行を含まない）をそのまま使う。外された行を足し戻さない', async () => {
+    const { db } = setupDb([link({ id: 'a' })])
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.links).toHaveLength(1))
+
+    await act(async () => { await result.current.linkProject('proj-new') })
+    await waitFor(() => expect(cached(qc).map((r) => r.project_space_id)).toEqual(['proj-a', 'proj-new']))
+    // そのあとで別の利用者が、結んだ行を外した。確定後に始まる取得は、DB の今の状態を返す
+    db.splice(db.findIndex((r) => r.project_space_id === 'proj-new'), 1)
+    await act(async () => { await qc.refetchQueries({ queryKey: crmQueryKeys.accountProjects(SPACE, ACC) }) })
+    expect(cached(qc).map((r) => r.project_space_id)).toEqual(['proj-a'])
+  })
+
+  it('外す: 取得が確定のあとに始まったなら、その結果（他の人が足した行を含む）をそのまま使う', async () => {
+    const { db } = setupDb([link({ id: 'a' }), link({ id: 'b' })])
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.links).toHaveLength(2))
+
+    await act(async () => { await result.current.unlinkProject('a') })
+    await waitFor(() => expect(cached(qc).map((r) => r.id)).toEqual(['b']))
+    db.push(link({ id: 'c' }))
+    await act(async () => { await qc.refetchQueries({ queryKey: crmQueryKeys.accountProjects(SPACE, ACC) }) })
+    expect(cached(qc).map((r) => r.id)).toEqual(['b', 'c'])
   })
 })
 
@@ -296,17 +357,28 @@ describe('useCrmAccountProjects — 結果が分からない結びの照合は�
     const confirmRead = deferred()
     let reads = 0
     let inserts = 0
+    // 1 回目の INSERT は DB に入ったあとで応答を失う（通信例外）。照合の取得（2 回目の読み）は、止めたまま古い一覧を返す
+    const db = [link({ id: 'a' })]
     const mock = makeSupabaseMock((call) => {
       if (isRead(call)) {
         reads += 1
         if (reads === 2) return confirmRead.promise
-        return { data: [link({ id: 'a' })], error: null }
+        return { data: db.map((r) => ({ ...r })), error: null }
       }
-      if (hasOp(call, 'delete')) return { data: [{ id: 'a' }], error: null }
+      if (hasOp(call, 'delete')) {
+        const i = db.findIndex((r) => r.id === 'a')
+        if (i >= 0) db.splice(i, 1)
+        return { data: [{ id: 'a' }], error: null }
+      }
       inserts += 1
-      if (inserts === 1) return Promise.reject(new Error('network down'))
       const row = opArgs(call, 'insert')?.[0] as { id: string }
-      return { data: { ...link({ id: row.id, project_space_id: 'proj-b' }) }, error: null }
+      if (inserts === 1) {
+        db.push(link({ id: 'srv-1', project_space_id: 'proj-new' }))
+        return Promise.reject(new Error('network down'))
+      }
+      const stored = link({ id: row.id, project_space_id: 'proj-b' })
+      db.push(stored)
+      return { data: { ...stored }, error: null }
     })
     mocks.client = mock.client
     return { confirmRead }
@@ -328,7 +400,8 @@ describe('useCrmAccountProjects — 結果が分からない結びの照合は�
       confirmRead.resolve({ data: [link({ id: 'a' }), link({ id: 'srv-1', project_space_id: 'proj-new' })], error: null })
       await p1
     })
-    expect(cached(qc).map((r) => r.project_space_id).sort()).toEqual(['proj-a', 'proj-b', 'proj-new'].sort())
+    // 照合の取得は古い一覧だが、確定した行だけを取り込み、確定後の取り直しで DB と一致する
+    await waitFor(() => expect(cached(qc).map((r) => r.project_space_id).sort()).toEqual(['proj-a', 'proj-b', 'proj-new'].sort()))
   })
 
   it('照合の取得を待つ間に別の行を外していても、その行は復活しない', async () => {
@@ -347,7 +420,8 @@ describe('useCrmAccountProjects — 結果が分からない結びの照合は�
       confirmRead.resolve({ data: [link({ id: 'a' }), link({ id: 'srv-1', project_space_id: 'proj-new' })], error: null })
       await p1
     })
-    expect(cached(qc).map((r) => r.id)).toEqual(['srv-1'])
+    // 外した行は、照合の古い一覧からは戻らず、確定後の取り直しで DB と一致する
+    await waitFor(() => expect(cached(qc).map((r) => r.id)).toEqual(['srv-1']))
   })
 })
 
@@ -503,7 +577,7 @@ describe('useCrmAccountProjects — 初回の読み込み中に結んで失敗�
     expect(result.current.pendingIds.size).toBe(0)
   })
 
-  it('一覧を読めたあとの失敗（DB が断った）では、行を戻すだけで取り直しは走らせない（古い印だけ付ける）', async () => {
+  it('一覧を読めたあとの失敗（DB が断った）でも、行を戻したあとに取り直して DB と一致させる', async () => {
     const mock = setup([link({ id: 'a' })], () => ({ data: null, error: { code: '42501', message: 'rls' } }))
     const qc = newClient()
     const { result } = render(qc)
@@ -511,8 +585,8 @@ describe('useCrmAccountProjects — 初回の読み込み中に結んで失敗�
     const readsBefore = mock.calls.filter(isRead).length
     await act(async () => { await result.current.linkProject('proj-new').catch(() => {}) })
     expect(result.current.links.map((r) => r.id)).toEqual(['a'])
-    expect(mock.calls.filter(isRead)).toHaveLength(readsBefore)
-    expect(qc.getQueryState(crmQueryKeys.accountProjects(SPACE, ACC))?.isInvalidated).toBe(true)
+    await waitFor(() => expect(mock.calls.filter(isRead).length).toBeGreaterThan(readsBefore))
+    expect(result.current.links.map((r) => r.id)).toEqual(['a'])
   })
 })
 
@@ -617,21 +691,29 @@ describe('useCrmAccountProjects — 追加の反映中は外せない・0 行の
     await waitFor(() => expect(result.current.links.map((r) => r.id)).toEqual(['a', 'b']))
   })
 
-  it('delete が 1 行消したときは取り直さない', async () => {
-    const mock = setup([link({ id: 'a' }), link({ id: 'b' })], () => ({ data: [{ id: 'a' }], error: null }))
+  it('delete が 1 行消したときも、確定のあとに取り直す（確定後に始まる取得が DB の今の状態を返す）', async () => {
+    const { mock } = setupDb([link({ id: 'a' }), link({ id: 'b' })])
     const { result } = render(newClient())
     await waitFor(() => expect(result.current.links).toHaveLength(2))
     const readsBefore = mock.calls.filter(isRead).length
     await act(async () => { await result.current.unlinkProject('a') })
+    await waitFor(() => expect(mock.calls.filter(isRead).length).toBeGreaterThan(readsBefore))
     await waitFor(() => expect(result.current.links.map((r) => r.id)).toEqual(['b']))
-    expect(mock.calls.filter(isRead).length).toBe(readsBefore)
   })
 })
 
 describe('useCrmAccountProjects — 取得中に書いたとき、遅れて届いた取得結果で戻さない', () => {
-  it('読み込みの途中で外しても、遅れて届いた一覧で復活しない', async () => {
+  it('読み込みの途中で外しても、外す前に始まった取得の一覧（遅れて届く）で復活しない。確定後の取り直しで DB と一致する', async () => {
     const read = deferred()
-    const mock = makeSupabaseMock((call) => (isRead(call) ? read.promise : { data: null, error: null }))
+    let reads = 0
+    const mock = makeSupabaseMock((call) => {
+      if (isRead(call)) {
+        reads += 1
+        // 外す前に始まった取得は止めておき、確定後に始まる取得は DB の今の状態（a は消えた）を返す
+        return reads === 1 ? read.promise : { data: [link({ id: 'b' })], error: null }
+      }
+      return { data: [{ id: 'a' }], error: null }
+    })
     mocks.client = mock.client
     const qc = newClient()
     qc.setQueryData(crmQueryKeys.accountProjects(SPACE, ACC), [link({ id: 'a' }), link({ id: 'b' })])
@@ -639,7 +721,8 @@ describe('useCrmAccountProjects — 取得中に書いたとき、遅れて届�
     const { result } = render(qc)
     await act(async () => { await result.current.unlinkProject('a') })
     await act(async () => { read.resolve({ data: [link({ id: 'a' }), link({ id: 'b' })], error: null }); await Promise.resolve() })
-    expect(cached(qc).map((r) => r.id)).toEqual(['b'])
+    await waitFor(() => expect(reads).toBeGreaterThanOrEqual(2))
+    await waitFor(() => expect(cached(qc).map((r) => r.id)).toEqual(['b']))
   })
 })
 
@@ -652,7 +735,7 @@ function stubCreateApi(status: number, body: unknown) {
 describe('useCrmAccountProjects — プロジェクトを作って結ぶ', () => {
   it('blank で作る API を呼んでから結ぶ。名前の前後の空白は除き、space の一覧を古くする', async () => {
     const fetchMock = stubCreateApi(200, { space: { id: 'proj-new', name: '開発' } })
-    const mock = setup([])
+    const { mock } = setupDb([])
     const qc = newClient()
     const spacesKey = ['userSpaces', 'user-me', true]
     qc.setQueryData(spacesKey, [])
@@ -799,6 +882,117 @@ describe('useCrmAccountProjects — プロジェクトを作って結ぶ', () =>
       await Promise.all([a, b])
     })
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('useCrmAccountProjects — 作れたか分からないとき、候補を取り直すまで「作る」を止める', () => {
+  const SPACES_KEY = ['userSpaces', 'user-me', true]
+  type Spaces = Array<{ id: string }>
+
+  /** 候補（['userSpaces']）の取得を、テストから止めたり流したりできる形で一緒に描く */
+  function renderWithSpaces(qc: QueryClient) {
+    const fetches: Array<{ resolve: (v: Spaces) => void; reject: (e: Error) => void; signalAborted: () => boolean }> = []
+    const queryFn = ({ signal }: { signal: AbortSignal }) =>
+      new Promise<Spaces>((resolve, reject) => {
+        fetches.push({ resolve, reject, signalAborted: () => signal.aborted })
+      })
+    const hook = renderHook(
+      () => {
+        useQuery({ queryKey: SPACES_KEY, queryFn })
+        return useCrmAccountProjects({ spaceId: SPACE, orgId: ORG, accountId: ACC, meId: 'user-me', enabled: true })
+      },
+      { wrapper: wrap(qc) }
+    )
+    return { ...hook, fetches }
+  }
+
+  const unknownCases: Array<[string, () => void]> = [
+    ['通信の例外', () => { vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network') })) }],
+    ['本文が無い（2xx）', () => { stubCreateApi(200, null) }],
+    ['作った id が無い（2xx）', () => { stubCreateApi(200, {}) }],
+    ['502', () => { stubCreateApi(502, {}) }],
+    ['503', () => { stubCreateApi(503, {}) }],
+    ['504', () => { stubCreateApi(504, {}) }],
+  ]
+
+  it.each(unknownCases)('%s: 先に走っていた候補の取得を取り消して取り直し、成功するまで isCheckingCandidates が続く', async (_label, stub) => {
+    stub()
+    setup([])
+    const qc = newClient()
+    const { result, fetches } = renderWithSpaces(qc)
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    await waitFor(() => expect(fetches).toHaveLength(1))
+    expect(result.current.isCheckingCandidates).toBe(false)
+
+    let out: { ok: boolean; message?: string } = { ok: true }
+    await act(async () => { out = await result.current.createProjectAndLink('開発') })
+    expect(out.ok).toBe(false)
+    expect(out.message).toContain('プロジェクトが作られた可能性があります')
+    // 作る前に始まっていた取得（1 回目）は取り消され、新しい取得（2 回目）が始まる
+    await waitFor(() => expect(fetches).toHaveLength(2))
+    expect(fetches[0].signalAborted()).toBe(true)
+    expect(result.current.isCheckingCandidates).toBe(true)
+
+    // 取り消された古い取得が届いても解けない
+    await act(async () => { fetches[0].resolve([]); await Promise.resolve() })
+    expect(result.current.isCheckingCandidates).toBe(true)
+
+    await act(async () => { fetches[1].resolve([{ id: 'proj-new' }]); await Promise.resolve() })
+    await waitFor(() => expect(result.current.isCheckingCandidates).toBe(false))
+  })
+
+  it('取り直しが失敗している間は止めたまま。あとで候補の取得が成功したら解ける', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network') }))
+    setup([])
+    const qc = newClient()
+    const { result, fetches } = renderWithSpaces(qc)
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    await waitFor(() => expect(fetches).toHaveLength(1))
+
+    await act(async () => { await result.current.createProjectAndLink('開発') })
+    await waitFor(() => expect(fetches).toHaveLength(2))
+    await act(async () => { fetches[1].reject(new Error('down')); await Promise.resolve() })
+    await waitFor(() => expect(qc.getQueryState(SPACES_KEY)?.status).toBe('error'))
+    expect(result.current.isCheckingCandidates).toBe(true)
+
+    await act(async () => { void qc.refetchQueries({ queryKey: SPACES_KEY }) })
+    await waitFor(() => expect(fetches).toHaveLength(3))
+    await act(async () => { fetches[2].resolve([]); await Promise.resolve() })
+    await waitFor(() => expect(result.current.isCheckingCandidates).toBe(false))
+  })
+
+  it('確認している間の「作る」は API を呼ばずに断る。結ぶだけの再試行は止めない', async () => {
+    const fetchMock = vi.fn(async () => { throw new Error('network') })
+    vi.stubGlobal('fetch', fetchMock)
+    setupDb([])
+    const qc = newClient()
+    const { result, fetches } = renderWithSpaces(qc)
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    await waitFor(() => expect(fetches).toHaveLength(1))
+    await act(async () => { await result.current.createProjectAndLink('開発') })
+    await waitFor(() => expect(result.current.isCheckingCandidates).toBe(true))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    let blocked: { ok: boolean; message?: string } = { ok: true }
+    await act(async () => { blocked = await result.current.createProjectAndLink('開発') })
+    expect(blocked.ok).toBe(false)
+    expect(blocked.message).toContain('候補を確認しています')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    let retry: { ok: boolean } = { ok: false }
+    await act(async () => { retry = await result.current.createProjectAndLink('開発', { id: 'proj-x', name: '開発' }) })
+    expect(retry.ok).toBe(true)
+  })
+
+  it('作れたと分かったとき（2xx で id あり）は止めない', async () => {
+    stubCreateApi(200, { space: { id: 'proj-new', name: '開発' } })
+    setupDb([])
+    const qc = newClient()
+    const { result, fetches } = renderWithSpaces(qc)
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    await waitFor(() => expect(fetches).toHaveLength(1))
+    await act(async () => { await result.current.createProjectAndLink('開発') })
+    expect(result.current.isCheckingCandidates).toBe(false)
   })
 })
 

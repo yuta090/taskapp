@@ -207,6 +207,54 @@ describe('AccountProjectsSection — プロジェクトを作る（商談の Ins
   })
 })
 
+describe('AccountProjectsSection — 候補を確認している間は作れない', () => {
+  type CreateResult = Awaited<ReturnType<NonNullable<AccountProjectsSectionData['create']>['onCreate']>>
+  type OnCreate = (name: string, resume?: { id: string; name: string }) => Promise<CreateResult>
+  const REASON = 'プロジェクトの候補を確認しています。確認できると、もう一度作れます'
+
+  function section(disabledReason: string | null, onCreate: OnCreate) {
+    return <AccountProjectsSection items={[]} canEdit create={{ accountId: 'acc-1', initialName: '新規導入の商談', disabledReason, onCreate }} />
+  }
+
+  it('理由があるあいだ「プロジェクトを作る」は押せず、理由を出す。解けたら押せる', () => {
+    const onCreate = vi.fn(async () => null)
+    const view = render(section(REASON, onCreate))
+    expect(screen.getByRole('button', { name: 'プロジェクトを作る' })).toBeDisabled()
+    expect(screen.getByText(REASON)).toBeInTheDocument()
+    view.rerender(section(null, onCreate))
+    expect(screen.getByRole('button', { name: 'プロジェクトを作る' })).toBeEnabled()
+  })
+
+  it('作る形が開いているときに理由が付いたら、「作る」は押せず、Enter でも送らない。解けたら送れる', async () => {
+    const onCreate = vi.fn(async () => null)
+    const view = render(section(null, onCreate))
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    view.rerender(section(REASON, onCreate))
+    expect(screen.getByRole('button', { name: '作る' })).toBeDisabled()
+    expect(screen.getByText(REASON)).toBeInTheDocument()
+    await act(async () => { fireEvent.submit(screen.getByRole('textbox', { name: 'プロジェクト名' }).closest('form')!) })
+    expect(onCreate).not.toHaveBeenCalled()
+
+    view.rerender(section(null, onCreate))
+    expect(screen.getByRole('button', { name: '作る' })).toBeEnabled()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '作る' })) })
+    expect(onCreate).toHaveBeenCalledTimes(1)
+  })
+
+  it('作ったプロジェクトへ結び直す操作は、理由があっても止めない', async () => {
+    const created = { id: 'p9', name: '導入 A' }
+    const onCreate = vi.fn<OnCreate>(async (_n, resume) => (resume ? null : { message: '結べませんでした', created }))
+    const view = render(section(null, onCreate))
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '作る' })) })
+    expect(await screen.findByRole('button', { name: '結び直す' })).toBeInTheDocument()
+    view.rerender(section(REASON, onCreate))
+    expect(screen.getByRole('button', { name: '結び直す' })).toBeEnabled()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '結び直す' })) })
+    expect(onCreate).toHaveBeenLastCalledWith('導入 A', created)
+  })
+})
+
 describe('AccountProjectsSection — 取引先が変わったときの「プロジェクトを作る」', () => {
   type CreateResult = Awaited<ReturnType<NonNullable<AccountProjectsSectionData['create']>['onCreate']>>
   type OnCreate = (name: string, resume?: { id: string; name: string }) => Promise<CreateResult>
