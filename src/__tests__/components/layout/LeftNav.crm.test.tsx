@@ -1,6 +1,6 @@
 import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { act, render, screen } from '@testing-library/react'
 import { LeftNav } from '@/components/layout/LeftNav'
 import { ActiveOrgContext, type ActiveOrgContextValue } from '@/lib/org/ActiveOrgProvider'
 
@@ -181,6 +181,9 @@ describe('LeftNav — 「顧客（横断）」の入口（事務所の節）', (
   })
 })
 
+// 開いた時刻より後に権限の確認が成功した、という印（開いた時刻は描画の時点なので、少し先を入れておく）
+const FRESH = Date.now() + 3_600_000
+
 describe('LeftNav — プロジェクトの下の「取引先: 〇〇」', () => {
   // 営業 sales1 のチェックがある人（対応表の行は、営業の space の分だけ出す）
   beforeEach(() => {
@@ -191,6 +194,7 @@ describe('LeftNav — プロジェクトの下の「取引先: 〇〇」', () =>
       ],
       isPending: false,
       isLoadingError: false,
+      dataUpdatedAt: FRESH,
     })
   })
 
@@ -237,7 +241,7 @@ describe('LeftNav — プロジェクトの下の「取引先: 〇〇」', () =>
   })
 
   it('同じセッションで営業 A のチェックだけ外れたら、A の取引先名とリンクを出さない（B は残る。対応表の取り直しが失敗してもメモリの古い行を出さない）', () => {
-    mockMine.mockReturnValue({ rows: [{ space_id: 'salesB', can_write: false }], isPending: false, isLoadingError: false })
+    mockMine.mockReturnValue({ rows: [{ space_id: 'salesB', can_write: false }], isPending: false, isLoadingError: false, dataUpdatedAt: FRESH })
     mockProjectLinks.mockReturnValue({
       rows: [
         link({ id: 'l1', spaceId: 'salesA', accountId: 'accA', accountName: '株式会社A' }),
@@ -262,6 +266,7 @@ describe('LeftNav — プロジェクトの下の「取引先: 〇〇」', () =>
       isPending: false,
       isLoadingError: false,
       isError: true,
+      dataUpdatedAt: FRESH,
     })
     mockProjectLinks.mockReturnValue({ rows: [link()], isPending: false, isLoadingError: false })
     const view = renderNav()
@@ -273,6 +278,7 @@ describe('LeftNav — プロジェクトの下の「取引先: 〇〇」', () =>
       isPending: false,
       isLoadingError: false,
       isError: false,
+      dataUpdatedAt: FRESH,
     })
     renderNav()
     expect(screen.getByRole('link', { name: /取引先: 株式会社A/ })).toBeInTheDocument()
@@ -284,6 +290,7 @@ describe('LeftNav — プロジェクトの下の「取引先: 〇〇」', () =>
       isPending: false,
       isLoadingError: false,
       isError: false,
+      dataUpdatedAt: FRESH,
     })
     mockProjectLinks.mockReturnValue({
       rows: [
@@ -293,10 +300,64 @@ describe('LeftNav — プロジェクトの下の「取引先: 〇〇」', () =>
       isPending: false,
       isLoadingError: false,
       isError: true,
+      dataUpdatedAt: FRESH,
     })
     renderNav()
     expect(screen.queryByText(/株式会社A/)).toBeNull()
     expect(screen.getByRole('link', { name: /取引先: ベータ商事/ })).toBeInTheDocument()
+  })
+
+  it('開いた時刻より前の確認結果しか無い間（確認中・オフラインで取得が止まっている）は、前回の権限と対応表が残っていても出さない。確認が成功したら出る', () => {
+    const rows = [{ space_id: 'space1', can_write: false }, { space_id: 'sales1', can_write: false }]
+    mockProjectLinks.mockReturnValue({ rows: [link()], isPending: false, isLoadingError: false })
+    // 確認中: 前回（開く前）の結果を持ったまま取得している
+    mockMine.mockReturnValue({ rows, isPending: false, isLoadingError: false, isError: false, isFetching: true, isPaused: false, dataUpdatedAt: Date.now() - 60_000 })
+    const view = renderNav()
+    expect(screen.queryByRole('link', { name: /取引先:/ })).toBeNull()
+
+    // オフライン: 取得が保留のまま。いつまでも出さない
+    mockMine.mockReturnValue({ rows, isPending: false, isLoadingError: false, isError: false, isFetching: false, isPaused: true, dataUpdatedAt: Date.now() - 60_000 })
+    view.unmount()
+    const offline = renderNav()
+    expect(screen.queryByRole('link', { name: /取引先:/ })).toBeNull()
+    offline.unmount()
+
+    // 開いたあとに確認が成功した
+    mockMine.mockReturnValue({ rows, isPending: false, isLoadingError: false, isError: false, dataUpdatedAt: FRESH })
+    renderNav()
+    expect(screen.getByRole('link', { name: /取引先: 株式会社A/ })).toBeInTheDocument()
+  })
+
+  it('同じ画面のまま、フォーカスが戻った時刻より前の確認結果になったら伏せる。取り直しが成功したら出る', () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const t0 = new Date('2026-12-08T10:00:00Z').getTime()
+      vi.setSystemTime(t0)
+      const rows = [{ space_id: 'space1', can_write: false }, { space_id: 'sales1', can_write: false }]
+      const mine = (dataUpdatedAt: number) => ({ rows, isPending: false, isLoadingError: false, isError: false, dataUpdatedAt })
+      mockProjectLinks.mockReturnValue({ rows: [link()], isPending: false, isLoadingError: false })
+      mockMine.mockReturnValue(mine(t0))
+      const view = renderNav()
+      expect(screen.getByRole('link', { name: /取引先: 株式会社A/ })).toBeInTheDocument()
+
+      // 時間が経ってタブに戻る。取り直しはまだ終わっていない
+      vi.setSystemTime(t0 + 5_000)
+      act(() => { window.dispatchEvent(new Event('focus')) })
+      expect(screen.queryByRole('link', { name: /取引先:/ })).toBeNull()
+
+      // 取り直しが成功（再描画）
+      mockMine.mockReturnValue(mine(t0 + 5_500))
+      view.rerender(
+        <ActiveOrgContext.Provider
+          value={{ activeOrgId: 'org1', activeOrgName: 'テスト組織', orgs: [{ orgId: 'org1', orgName: 'テスト組織', role: 'owner' }], switchOrg: vi.fn() } as unknown as ActiveOrgContextValue}
+        >
+          <LeftNav />
+        </ActiveOrgContext.Provider>
+      )
+      expect(screen.getByRole('link', { name: /取引先: 株式会社A/ })).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('開いたとき・フォーカス復帰でチェックを取り直す設定で読む（refreshOnOpen）', () => {

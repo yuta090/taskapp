@@ -70,7 +70,7 @@ export function useCrmAccessMine(
   if (supabaseRef.current == null) supabaseRef.current = createClient()
   const supabase = supabaseRef.current as unknown as SupabaseClient
 
-  const { data, isPending, isLoadingError, isError, fetchStatus, refetch } = useQuery<CrmMyAccessRow[]>({
+  const { data, dataUpdatedAt, isPending, isLoadingError, isError, fetchStatus, refetch } = useQuery<CrmMyAccessRow[]>({
     queryKey: crmQueryKeys.accessMine(orgId ?? ''),
     queryFn: async () => {
       const { user } = await getCachedUser(supabase)
@@ -108,6 +108,11 @@ export function useCrmAccessMine(
      * 権限を伏せる側（LeftNav の取引先の行）は、これが true の間は rows を信じない。次に取れたら false に戻る
      */
     isError,
+    /**
+     * 最後に取れた（成功した）時刻（ms）。取れる前は 0。「開いたあとの確認が成功したか」の判定に使う
+     * （確認中・オフラインで止まっている間は前回の時刻のまま）
+     */
+    dataUpdatedAt,
     /** 取り直す（成功・失敗の結果を返す）。開いたあとに 1 回取れたかの確認に使う */
     refetch,
   }

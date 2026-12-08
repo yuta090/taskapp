@@ -95,6 +95,16 @@ describe('useCrmAccessMine — 自分のチェック', () => {
     await waitFor(() => expect(result.current.isError).toBe(false))
   })
 
+  it('最後に取れた時刻（dataUpdatedAt）を返す。取れる前は 0', async () => {
+    setup(() => ({ data: [{ space_id: SPACE, can_write: true }], error: null }))
+    const qc = newClient()
+    const before = Date.now()
+    const { result } = renderHook(() => useCrmAccessMine(ORG), { wrapper: wrap(qc) })
+    expect(result.current.dataUpdatedAt).toBe(0)
+    await waitFor(() => expect(result.current.rows).toHaveLength(1))
+    expect(result.current.dataUpdatedAt).toBeGreaterThanOrEqual(before)
+  })
+
   it('refreshOnOpen なら、開いたとき（キャッシュが新しくても）取り直す', async () => {
     const mock = setup(() => ({ data: [{ space_id: SPACE, can_write: true }], error: null }))
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })

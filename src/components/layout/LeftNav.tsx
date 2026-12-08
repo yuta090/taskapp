@@ -234,14 +234,33 @@ function CrmAccountLinkNavItems({
   onNavigate?: (href: string) => void
 }) {
   // 開いたとき・タブに戻ったときにチェックを取り直す（外された営業の行を、次に開くまで出し続けない）
-  const { rows: access, isError: accessError } = useCrmAccessMine(orgId, { refreshOnOpen: true })
+  const { rows: access, isError: accessError, dataUpdatedAt: accessCheckedAt } = useCrmAccessMine(orgId, { refreshOnOpen: true })
+  // 権限の確認が、開いた時刻（タブに戻った時刻）より後に成功するまでは、前回のキャッシュの権限を信じない。
+  // 確認中・オフラインで取得が止まっている間に、外された営業の取引先名・URL を出し続けないため（取引先の行だけが少し遅れて出る）
+  const [openedAt, setOpenedAt] = useState(() => Date.now())
+  useEffect(() => {
+    const onReturn = () => {
+      if (document.visibilityState === 'hidden') return
+      setOpenedAt(Date.now())
+    }
+    window.addEventListener('focus', onReturn)
+    document.addEventListener('visibilitychange', onReturn)
+    return () => {
+      window.removeEventListener('focus', onReturn)
+      document.removeEventListener('visibilitychange', onReturn)
+    }
+  }, [])
+  const accessConfirmed = accessCheckedAt >= openedAt
   const { rows } = useCrmAccountProjectsByProject(orgId, projectSpaceId, { enabled: access.length > 0 })
   // 出すのは、今のチェックで読める営業の space の行だけ。対応表はメモリのキャッシュを返し続けるため（取り直しが失敗しても残る）、
   // 同じセッションでチェックを外された営業の取引先名・リンクが残らないよう、最新のチェックで絞る。
   // チェックの取り直しが失敗している間は、前回の rows が残っていても信じず何も出さない（次に取れたら出る）
   const mine = useMemo(
-    () => (accessError ? [] : rows.filter((r) => r.projectSpaceId === projectSpaceId && selectMyAccess(access, r.spaceId).canRead)),
-    [rows, access, accessError, projectSpaceId]
+    () =>
+      accessError || !accessConfirmed
+        ? []
+        : rows.filter((r) => r.projectSpaceId === projectSpaceId && selectMyAccess(access, r.spaceId).canRead),
+    [rows, access, accessError, accessConfirmed, projectSpaceId]
   )
   if (mine.length === 0) return null
   return (

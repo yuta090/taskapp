@@ -227,6 +227,166 @@ describe('useCrmAccountProjects — 書き込みの確定前に始まった取�
   })
 })
 
+describe('useCrmAccountProjects — 確定した書き込みは、どの順で取得が届いても戻らない', () => {
+  it('外す: 外す最中の取得（外す前の一覧）が DELETE の返事より先に届いても、返事のあとに外した行は消える', async () => {
+    const del = deferred()
+    const earlyRead = deferred()
+    const first = [link({ id: 'a' }), link({ id: 'b' })]
+    let reads = 0
+    const mock = makeSupabaseMock((call) => {
+      if (isRead(call)) {
+        reads += 1
+        if (reads === 1) return { data: first, error: null }
+        if (reads === 2) return earlyRead.promise
+        return { data: [link({ id: 'b' })], error: null }
+      }
+      return del.promise
+    })
+    mocks.client = mock.client
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.links).toHaveLength(2))
+
+    let p: Promise<void> = Promise.resolve()
+    act(() => { p = result.current.unlinkProject('a') })
+    await waitFor(() => expect(cached(qc).map((r) => r.id)).toEqual(['b']))
+    act(() => { void qc.refetchQueries({ queryKey: crmQueryKeys.accountProjects(SPACE, ACC) }) })
+    await waitFor(() => expect(reads).toBe(2))
+    // DELETE の返事より先に、外す前の一覧が届いて、外した行が戻る
+    await act(async () => { earlyRead.resolve({ data: first, error: null }); await Promise.resolve() })
+    await waitFor(() => expect(cached(qc).map((r) => r.id)).toEqual(['a', 'b']))
+
+    await act(async () => { del.resolve({ data: [{ id: 'a' }], error: null }); await p })
+    expect(cached(qc).map((r) => r.id)).toEqual(['b'])
+  })
+
+  it('結ぶ: 結ぶ最中の取得（結ぶ前の一覧）が INSERT の返事より先に届いて楽観行が消えても、返事のあとに結んだ行が戻る', async () => {
+    const insert = deferred()
+    const earlyRead = deferred()
+    let reads = 0
+    const mock = makeSupabaseMock((call) => {
+      if (isRead(call)) {
+        reads += 1
+        if (reads === 2) return earlyRead.promise
+        return { data: [link({ id: 'a' })], error: null }
+      }
+      return insert.promise
+    })
+    mocks.client = mock.client
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.links).toHaveLength(1))
+
+    let p: Promise<unknown> = Promise.resolve()
+    act(() => { p = result.current.linkProject('proj-new') })
+    await waitFor(() => expect(result.current.links).toHaveLength(2))
+    const added = result.current.links[1]
+    act(() => { void qc.refetchQueries({ queryKey: crmQueryKeys.accountProjects(SPACE, ACC) }) })
+    await waitFor(() => expect(reads).toBe(2))
+    await act(async () => { earlyRead.resolve({ data: [link({ id: 'a' })], error: null }); await Promise.resolve() })
+    await waitFor(() => expect(cached(qc).map((r) => r.id)).toEqual(['a']))
+
+    await act(async () => { insert.resolve({ data: { ...added }, error: null }); await p })
+    expect(cached(qc).map((r) => r.id)).toEqual(['a', added.id])
+  })
+})
+
+describe('useCrmAccountProjects — 結果が分からない結びの照合は、そのプロジェクトの行だけを取り込む', () => {
+  function setupConfirm() {
+    const confirmRead = deferred()
+    let reads = 0
+    let inserts = 0
+    const mock = makeSupabaseMock((call) => {
+      if (isRead(call)) {
+        reads += 1
+        if (reads === 2) return confirmRead.promise
+        return { data: [link({ id: 'a' })], error: null }
+      }
+      if (hasOp(call, 'delete')) return { data: [{ id: 'a' }], error: null }
+      inserts += 1
+      if (inserts === 1) return Promise.reject(new Error('network down'))
+      const row = opArgs(call, 'insert')?.[0] as { id: string }
+      return { data: { ...link({ id: row.id, project_space_id: 'proj-b' }) }, error: null }
+    })
+    mocks.client = mock.client
+    return { confirmRead }
+  }
+
+  it('照合の取得を待つ間に別の結びが確定しても、その行は消えない（照合の取得は古い一覧）', async () => {
+    const { confirmRead } = setupConfirm()
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.links).toHaveLength(1))
+
+    let p1: Promise<void> = Promise.resolve()
+    act(() => { p1 = result.current.linkProject('proj-new') })
+    await waitFor(() => expect(result.current.links).toHaveLength(2))
+    await act(async () => { await result.current.linkProject('proj-b') })
+    expect(cached(qc).map((r) => r.project_space_id)).toContain('proj-b')
+
+    await act(async () => {
+      confirmRead.resolve({ data: [link({ id: 'a' }), link({ id: 'srv-1', project_space_id: 'proj-new' })], error: null })
+      await p1
+    })
+    expect(cached(qc).map((r) => r.project_space_id).sort()).toEqual(['proj-a', 'proj-b', 'proj-new'].sort())
+  })
+
+  it('照合の取得を待つ間に別の行を外していても、その行は復活しない', async () => {
+    const { confirmRead } = setupConfirm()
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.links).toHaveLength(1))
+
+    let p1: Promise<void> = Promise.resolve()
+    act(() => { p1 = result.current.linkProject('proj-new') })
+    await waitFor(() => expect(result.current.links).toHaveLength(2))
+    await act(async () => { await result.current.unlinkProject('a') })
+    expect(cached(qc).map((r) => r.id)).not.toContain('a')
+
+    await act(async () => {
+      confirmRead.resolve({ data: [link({ id: 'a' }), link({ id: 'srv-1', project_space_id: 'proj-new' })], error: null })
+      await p1
+    })
+    expect(cached(qc).map((r) => r.id)).toEqual(['srv-1'])
+  })
+})
+
+describe('useCrmAccountProjectsByProject — 初回の取得中に結んだら、古い応答でメニューを残さない', () => {
+  it('キャッシュが空のまま先行の取得が走っていても、確定後に取り直し、先行の（結ぶ前の）応答が後から届いても新しい行が出る', async () => {
+    const staleByProject = deferred()
+    let byProjectReads = 0
+    const byProjectRow = {
+      id: 'srv-new', space_id: SPACE, account_id: ACC, project_space_id: 'proj-new', crm_accounts: { name: '株式会社A' },
+    }
+    const mock = makeSupabaseMock((call) => {
+      if (hasOp(call, 'range')) {
+        byProjectReads += 1
+        if (byProjectReads === 1) return staleByProject.promise
+        return { data: [byProjectRow], error: null }
+      }
+      if (isRead(call)) return { data: [], error: null }
+      return { data: { ...link({ id: 'srv-new', project_space_id: 'proj-new' }) }, error: null }
+    })
+    mocks.client = mock.client
+    const qc = newClient()
+    const both = renderHook(
+      () => ({
+        list: useCrmAccountProjects({ spaceId: SPACE, orgId: ORG, accountId: ACC, meId: 'user-me' }),
+        nav: useCrmAccountProjectsByProject(ORG, 'proj-new'),
+      }),
+      { wrapper: wrap(qc) }
+    )
+    await waitFor(() => expect(both.result.current.list.isPending).toBe(false))
+    await waitFor(() => expect(byProjectReads).toBe(1))
+
+    await act(async () => { await both.result.current.list.linkProject('proj-new') })
+    // 結ぶ前に始まった取得の応答が、確定のあとに届く
+    await act(async () => { staleByProject.resolve({ data: [], error: null }); await Promise.resolve() })
+    await waitFor(() => expect(both.result.current.nav.rows.map((r) => r.id)).toEqual(['srv-new']))
+    expect(byProjectReads).toBeGreaterThanOrEqual(2)
+  })
+})
+
 describe('useCrmAccountProjects — 結んだ結果が分からないとき（応答が無い・一意制約違反）は DB を見て決める', () => {
   const dbHasLink = () => [link({ id: 'a' }), link({ id: 'srv-1', project_space_id: 'proj-new' })]
 
@@ -584,6 +744,39 @@ describe('useCrmAccountProjects — プロジェクトを作って結ぶ', () =>
     await act(async () => { out = await result.current.createProjectAndLink('開発') })
     expect(out).toEqual({ ok: false, message: 'プロジェクトを作れませんでした' })
     expect(qc.getQueryState(spacesKey)?.isInvalidated).toBeFalsy()
+  })
+
+  it('HTTP は成功なのに本文が読めない（受信が途切れた）ときも結果不明として扱う。space の一覧を古くして、結ばない', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => { throw new Error('body cut') } })))
+    const mock = setup([])
+    const qc = newClient()
+    const spacesKey = ['userSpaces', 'user-me', true]
+    qc.setQueryData(spacesKey, [])
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    let out: { ok: boolean; message?: string; createdProject?: unknown } = { ok: true }
+    await act(async () => { out = await result.current.createProjectAndLink('開発') })
+    expect(out.ok).toBe(false)
+    expect(out.message).toContain('プロジェクトが作られた可能性があります')
+    expect(out.createdProject).toBeUndefined()
+    expect(qc.getQueryState(spacesKey)?.isInvalidated).toBe(true)
+    expect(writes(mock)).toHaveLength(0)
+  })
+
+  it('HTTP は成功なのに作成した id が取れないときも結果不明として扱う', async () => {
+    stubCreateApi(200, {})
+    const mock = setup([])
+    const qc = newClient()
+    const spacesKey = ['userSpaces', 'user-me', true]
+    qc.setQueryData(spacesKey, [])
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    let out: { ok: boolean; message?: string } = { ok: true }
+    await act(async () => { out = await result.current.createProjectAndLink('開発') })
+    expect(out.ok).toBe(false)
+    expect(out.message).toContain('プロジェクトが作られた可能性があります')
+    expect(qc.getQueryState(spacesKey)?.isInvalidated).toBe(true)
+    expect(writes(mock)).toHaveLength(0)
   })
 
   it('作っている最中の 2 回目は、API を呼ばずに同じ結果を待つ（二重に作らない）', async () => {
