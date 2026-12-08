@@ -19,12 +19,14 @@ import {
   discardUnlinkedProject,
   endCandidateFetch,
   getCreatingProject,
+  getPendingLinkResult,
   getPendingLinks,
   getPendingRows,
   getUnlinkedProject,
   isCandidatesCheckFailed as readCandidatesCheckFailed,
   isCheckingCandidates as readCheckingCandidates,
   isPendingLink,
+  setPendingLinkResult,
   setUnlinkedProject,
   subscribeAccountProjectsStore,
   trackCreatingProject,
@@ -387,12 +389,8 @@ export function useCrmAccountProjects({
     [supabase, spaceId, accountId]
   )
 
-  const linkProject = useCallback(
-    async (projectSpaceId: string): Promise<void> => {
-      // 同じ取引先×プロジェクトの応答待ちがあるときは、もう一度結ばない（INSERT が二重に走り、画面にも二重に出るため）
-      if (isPendingLink(getPendingLinks(queryClient, spaceId, accountId), '', projectSpaceId)) return
-      if (confirmedRows(readList()).some((r) => r.project_space_id === projectSpaceId)) throw new Error('このプロジェクトはすでに結んであります')
-
+  const doLink = useCallback(
+    async (projectSpaceId: string, releaseResult: () => void): Promise<void> => {
       const id = crypto.randomUUID()
       const now = localTimestamp()
       const payload: CrmAccountProjectInsert = {
@@ -447,9 +445,25 @@ export function useCrmAccountProjects({
         void markOrgStale(projectSpaceId)
       } finally {
         endPending()
+        releaseResult()
       }
     },
-    [queryClient, spaceId, orgId, accountId, meId, supabase, readList, confirmedRows, patchList, cancelInFlightList, findLinked, settleWrite, markOrgStale]
+    [queryClient, spaceId, orgId, accountId, meId, supabase, patchList, cancelInFlightList, findLinked, settleWrite, markOrgStale]
+  )
+
+  const linkProject = useCallback(
+    (projectSpaceId: string): Promise<void> => {
+      // 同じ取引先×プロジェクトの応答待ちがあるときは、もう一度結ばない（INSERT が二重に走り、画面にも二重に出るため）。
+      // 黙って成功扱いにせず、その INSERT の結果を待って同じ結果（成功・失敗）を返す
+      const inflight = getPendingLinkResult(queryClient, spaceId, accountId, projectSpaceId)
+      if (inflight) return inflight
+      if (confirmedRows(readList()).some((r) => r.project_space_id === projectSpaceId)) return Promise.reject(new Error('このプロジェクトはすでに結んであります'))
+      let release: () => void = () => {}
+      const result = doLink(projectSpaceId, () => release())
+      release = setPendingLinkResult(queryClient, spaceId, accountId, projectSpaceId, result)
+      return result
+    },
+    [queryClient, spaceId, accountId, readList, confirmedRows, doLink]
   )
 
   const unlinkProject = useCallback(
@@ -604,10 +618,7 @@ export function useCrmAccountProjects({
         if (existing) {
           // 作成済みのプロジェクトへ結ぶだけ（再試行）。すでに結んであれば、何もせず成功にする
           project = existing
-          // 同じ組の応答待ちがあるときは、結びに行かない（その応答が済むまで、記録は消さず「結び直し」のまま）
-          if (isPendingLink(getPendingLinks(queryClient, spaceId, accountId), '', project.id)) {
-            return { ok: false, message: linkFailureMessage(project.name), createdProject: project }
-          }
+          // 同じ組の応答待ちがあるときは、下の linkProject がその結果を待って返す（成功なら ok: true、失敗なら結び直しの記録を残して ok: false）
           if (confirmedRows(readList()).some((r) => r.project_space_id === project.id)) {
             clearUnlinkedProject(queryClient, meId ?? '', spaceId, accountId, project.id)
             return { ok: true, project }

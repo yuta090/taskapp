@@ -23,6 +23,8 @@ interface Store {
   pending: Map<string, PendingLinks>
   /** 取引先ごとの、応答待ちの行（pending と同じ組。行を渡された結び付けだけ） */
   pendingRows: Map<string, PendingRows>
+  /** 取引先（space と取引先の組）× プロジェクトごとの、応答待ちの INSERT の結果（成功で解決・失敗で拒否）。同じ組の 2 本目の呼び出しは、これを待って同じ結果を返す */
+  pendingResults: Map<string, Map<string, Promise<void>>>
   /** 作ったかどうか分からない失敗のあと、候補の確認が済んでいない userId */
   checking: Set<string>
   /** 確認の取得（fetchQuery）が通信中の userId */
@@ -67,6 +69,7 @@ function storeOf(queryClient: QueryClient): Store {
       listeners: new Set(),
       pending: new Map(),
       pendingRows: new Map(),
+      pendingResults: new Map(),
       checking: new Set(),
       running: new Set(),
       failed: new Set(),
@@ -132,6 +135,26 @@ export function beginPendingLink(
       else store.pendingRows.set(key, nextRows)
     }
     emit(store)
+  }
+}
+
+/** この組（取引先 × プロジェクト）の応答待ちの INSERT の結果。無ければ null */
+export function getPendingLinkResult(queryClient: QueryClient, spaceId: string, accountId: string, projectSpaceId: string): Promise<void> | null {
+  return storeOf(queryClient).pendingResults.get(pendingKey(spaceId, accountId))?.get(projectSpaceId) ?? null
+}
+
+/** この組の応答待ちの INSERT の結果を置く。戻り値は、応答を処理し終えたときに呼ぶ解除（置いた結果と同じものだけ外す） */
+export function setPendingLinkResult(queryClient: QueryClient, spaceId: string, accountId: string, projectSpaceId: string, result: Promise<void>): () => void {
+  const store = storeOf(queryClient)
+  const key = pendingKey(spaceId, accountId)
+  const byProject = store.pendingResults.get(key) ?? new Map<string, Promise<void>>()
+  byProject.set(projectSpaceId, result)
+  store.pendingResults.set(key, byProject)
+  return () => {
+    const current = store.pendingResults.get(key)
+    if (!current || current.get(projectSpaceId) !== result) return
+    current.delete(projectSpaceId)
+    if (current.size === 0) store.pendingResults.delete(key)
   }
 }
 

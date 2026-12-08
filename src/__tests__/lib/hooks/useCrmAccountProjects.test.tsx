@@ -1093,7 +1093,12 @@ describe('useCrmAccountProjects — 同じ取引先×プロジェクトの応答
     act(() => { first = result.current.linkProject('proj-A') })
     await waitFor(() => expect(result.current.links).toHaveLength(1))
 
-    await act(async () => { await result.current.linkProject('proj-A') })
+    // 2 本目は黙って成功にせず、1 本目の結果を待つ（INSERT は送らない）
+    let secondDone = false
+    let second: Promise<unknown> = Promise.resolve()
+    act(() => { second = result.current.linkProject('proj-A').then(() => { secondDone = true }) })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(secondDone).toBe(false)
     expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(1)
     expect(result.current.links.filter((r) => r.project_space_id === 'proj-A')).toHaveLength(1)
 
@@ -1102,7 +1107,9 @@ describe('useCrmAccountProjects — 同じ取引先×プロジェクトの応答
       db.push(inserted)
       d.resolve({ data: inserted, error: null })
       await first
+      await second
     })
+    expect(secondDone).toBe(true)
     await waitFor(() => expect(result.current.pendingIds.size).toBe(0))
     expect(result.current.links.filter((r) => r.project_space_id === 'proj-A')).toHaveLength(1)
     expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(1)
@@ -1851,20 +1858,39 @@ describe('useCrmAccountProjects — 結び直しの記録は確定した行だ�
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
-  it('応答待ちの楽観行は「すでに結んである」にならない。同じ組の応答待ちがある間の結び直しは、INSERT を送らず失敗を返し、記録を残す', async () => {
+  it('応答待ちの楽観行は「すでに結んである」にならない。同じ組の応答待ちがある間の結び直しは、INSERT を送らずその結果を待ち、失敗なら ok: false を返して記録を残す', async () => {
     const d = deferred()
     const { hook, mock } = await withUnlinked(() => d.promise)
     let manual: Promise<unknown> = Promise.resolve()
     act(() => { manual = hook.result.current.linkProject('proj-new').catch((e) => e) })
     await waitFor(() => expect(hook.result.current.pendingIds.size).toBe(1))
 
-    // 楽観行だけで成功を返さない。同じ組の応答待ちがあるので INSERT は送らず（応答待ちの 1 本のまま）、記録も消さない
+    // 楽観行だけで成功を返さない。同じ組の応答待ちがあるので INSERT は送らず（応答待ちの 1 本のまま）、その結果を待つ
     let out: Awaited<ReturnType<typeof hook.result.current.createProjectAndLink>> = { ok: true, project: { id: '', name: '' } }
-    await act(async () => { out = await hook.result.current.createProjectAndLink('開発', { id: 'proj-new', name: '開発' }) })
+    let retry: Promise<unknown> = Promise.resolve()
+    act(() => { retry = hook.result.current.createProjectAndLink('開発', { id: 'proj-new', name: '開発' }).then((r) => { out = r }) })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(out).toMatchObject({ ok: true })
+    expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(2)
+    await act(async () => { d.resolve({ data: null, error: REJECT }); await manual; await retry })
     expect(out).toMatchObject({ ok: false, createdProject: { id: 'proj-new', name: '開発' } })
     expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(2)
-    await act(async () => { d.resolve({ data: null, error: REJECT }); await manual })
     expect(hook.result.current.unlinkedProject).toEqual({ id: 'proj-new', name: '開発' })
+  })
+
+  it('同じ組の応答待ちが成功したら、結び直しも ok: true になり、記録が消える。INSERT は増えない', async () => {
+    const d = deferred()
+    const { hook, mock } = await withUnlinked(() => d.promise)
+    let manual: Promise<unknown> = Promise.resolve()
+    act(() => { manual = hook.result.current.linkProject('proj-new').catch((e) => e) })
+    await waitFor(() => expect(hook.result.current.pendingIds.size).toBe(1))
+    let retry: Promise<Awaited<ReturnType<typeof hook.result.current.createProjectAndLink>>> = Promise.resolve({ ok: false, message: '' })
+    act(() => { retry = hook.result.current.createProjectAndLink('開発', { id: 'proj-new', name: '開発' }) })
+    let out: Awaited<ReturnType<typeof hook.result.current.createProjectAndLink>> = { ok: false, message: '' }
+    await act(async () => { d.resolve({ data: { id: 'x' }, error: null }); await manual; out = await retry })
+    expect(out).toEqual({ ok: true, project: { id: 'proj-new', name: '開発' } })
+    expect(hook.result.current.unlinkedProject).toBeNull()
+    expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(2)
   })
 
   it('結び付けの INSERT が確定したら、画面が外れていても（どの経路からでも）記録を消す', async () => {
@@ -2145,6 +2171,76 @@ describe('useCrmAccountProjects — 作る操作は取引先ごと・作成済�
     expect(out).toEqual({ ok: true, project: { id: 'proj-new', name: '開発' } })
     expect(fetchMock).not.toHaveBeenCalled()
     expect(writes(mock)).toHaveLength(0)
+  })
+})
+
+describe('useCrmAccountProjects — 作って結ぶの途中で同じ組を手動で結んだら、その結果を待って返す', () => {
+  const REJECT = { code: '42501', message: 'rls' }
+
+  /** 作る API の応答を保留する。手動の INSERT も保留し、どちらも手元から解く */
+  async function raceSetup() {
+    const apiGate = (() => {
+      let resolve: () => void = () => {}
+      const promise = new Promise<void>((r) => { resolve = r })
+      return { promise, resolve }
+    })()
+    const fetchMock = vi.fn(async () => {
+      await apiGate.promise
+      return { ok: true, status: 200, json: async () => ({ space: { id: 'proj-new', name: '開発' } }) }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const insertGate = deferred()
+    const { mock, db } = setupDb([], (call) => (hasOp(call, 'insert') ? insertGate.promise : undefined))
+    const qc = newClient()
+    const hook = render(qc)
+    await waitFor(() => expect(hook.result.current.isPending).toBe(false))
+
+    let create: Promise<Awaited<ReturnType<typeof hook.result.current.createProjectAndLink>>> = Promise.resolve({ ok: true, project: { id: '', name: '' } })
+    act(() => { create = hook.result.current.createProjectAndLink('開発') })
+    // 作る API の応答が遅れている間に、候補に出た同じプロジェクトを取引先 Inspector から手動で結ぶ
+    let manual: Promise<unknown> = Promise.resolve()
+    act(() => { manual = hook.result.current.linkProject('proj-new').catch((e) => e) })
+    await waitFor(() => expect(hook.result.current.pendingIds.size).toBe(1))
+    return { hook, mock, db, apiGate, insertGate, getCreate: () => create, getManual: () => manual }
+  }
+
+  it('手動の INSERT が失敗したら、作って結ぶも失敗（ok: false・createdProject 付き）を返し、結び直しの記録を残す。INSERT は 1 回だけ', async () => {
+    const { hook, mock, apiGate, insertGate, getCreate, getManual } = await raceSetup()
+
+    // 作る API が返っても、手動の INSERT の結果が出るまで作って結ぶは返らない
+    let settled = false
+    void getCreate().then(() => { settled = true })
+    await act(async () => { apiGate.resolve() })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(settled).toBe(false)
+
+    let out: Awaited<ReturnType<typeof hook.result.current.createProjectAndLink>> = { ok: true, project: { id: '', name: '' } }
+    await act(async () => {
+      insertGate.resolve({ data: null, error: REJECT })
+      await getManual()
+      out = await getCreate()
+    })
+    expect(out).toMatchObject({ ok: false, createdProject: { id: 'proj-new', name: '開発' }, linkRejected: true, linkRejectedCode: '42501' })
+    expect(hook.result.current.unlinkedProject).toEqual({ id: 'proj-new', name: '開発' })
+    expect(hook.result.current.links).toHaveLength(0)
+    expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(1)
+  })
+
+  it('手動の INSERT が成功したら、作って結ぶも ok: true。INSERT は 1 回だけで、links に同じプロジェクトが 1 件だけ', async () => {
+    const { hook, mock, db, apiGate, insertGate, getCreate, getManual } = await raceSetup()
+    let out: Awaited<ReturnType<typeof hook.result.current.createProjectAndLink>> = { ok: false, message: '' }
+    await act(async () => {
+      apiGate.resolve()
+      const inserted = link({ id: 'a', project_space_id: 'proj-new' })
+      db.push(inserted)
+      insertGate.resolve({ data: inserted, error: null })
+      await getManual()
+      out = await getCreate()
+    })
+    expect(out).toEqual({ ok: true, project: { id: 'proj-new', name: '開発' } })
+    expect(hook.result.current.unlinkedProject).toBeNull()
+    expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(1)
+    await waitFor(() => expect(hook.result.current.links.filter((r) => r.project_space_id === 'proj-new')).toHaveLength(1))
   })
 })
 
