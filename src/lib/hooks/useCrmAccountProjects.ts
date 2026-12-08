@@ -7,6 +7,8 @@ import { createClient } from '@/lib/supabase/client'
 import { TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
 import { readAllByCursor } from '@/lib/supabase/cursorPages'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { refetchAfter } from '@/lib/crm/fetchTracker'
+import { useSettledFetch } from '@/lib/hooks/useFetchEpoch'
 import { localTimestamp } from '@/lib/crm/time'
 import { CREATE_PROJECT_UNKNOWN_MESSAGE, createProjectFailureMessage, linkFailureMessage } from '@/lib/crm/accountProjects'
 import {
@@ -18,6 +20,7 @@ import {
   endCandidateFetch,
   getCreatingProject,
   getPendingLinks,
+  getPendingRows,
   getUnlinkedProject,
   isCandidatesCheckFailed as readCandidatesCheckFailed,
   isCheckingCandidates as readCheckingCandidates,
@@ -270,10 +273,8 @@ export function useCrmAccountProjects({
   const queryOn = enabled && !!spaceId && !!accountId
   const awaitingRead = queryOn && !readFromServer
   const isLoadingError = awaitingRead && fetchStatus !== 'fetching'
-  // 楽観行があるあいだは行を出す（空の表示にはならない）。取り消しが書いた [] は「読めた」ではないので、行が無ければ読み込み中
-  const isPending = awaitingRead && fetchStatus === 'fetching' && (data?.length ?? 0) === 0
 
-  const links = data ?? EMPTY_LINKS
+  const fetchedLinks = data ?? EMPTY_LINKS
   // Inspector の effect の依存に入るので、毎回新しい関数にしない
   const refetch = useCallback(async () => {
     await refetchLinks()
@@ -287,6 +288,21 @@ export function useCrmAccountProjects({
     () => getPendingLinks(queryClient, spaceId, accountId),
     () => getPendingLinks(queryClient, spaceId, accountId)
   )
+  // 応答待ちの行（楽観行）は、取得結果とは別に持つ。取得が楽観行を含まない結果（中断のあとの空の成功など）で上書いても、応答が来るまで消えない。
+  // 返す一覧は「取得結果 ＋ 応答待ちの行」で、同じプロジェクトは取得結果の行を優先し、応答待ちの行は末尾に足す
+  const pendingRows = useSyncExternalStore(
+    subscribeStore,
+    () => getPendingRows(queryClient, spaceId, accountId),
+    () => getPendingRows(queryClient, spaceId, accountId)
+  )
+  const links = useMemo(() => {
+    if (pendingRows.size === 0) return fetchedLinks
+    const have = new Set(fetchedLinks.map((r) => r.project_space_id))
+    const extra = [...pendingRows.values()].filter((r) => !have.has(r.project_space_id))
+    return extra.length === 0 ? fetchedLinks : [...fetchedLinks, ...extra]
+  }, [fetchedLinks, pendingRows])
+  // 楽観行（応答待ちの行を含む）があるあいだは行を出す（空の表示にはならない）。取り消しが書いた [] は「読めた」ではないので、行が無ければ読み込み中
+  const isPending = awaitingRead && fetchStatus === 'fetching' && links.length === 0
   const pendingIds = useMemo<ReadonlySet<string>>(() => {
     const ids = links.filter((r) => isPendingLink(pendingLinks, r.id, r.project_space_id)).map((r) => r.id)
     return ids.length === 0 ? EMPTY_IDS : new Set(ids)
@@ -394,7 +410,7 @@ export function useCrmAccountProjects({
       }
 
       // 応答を処理し終える（一覧へ反映するか、行を戻すまで）は、この組を外させない。成功・失敗・例外のどの出口でも解く
-      const endPending = beginPendingLink(queryClient, spaceId, accountId, id, projectSpaceId)
+      const endPending = beginPendingLink(queryClient, spaceId, accountId, id, projectSpaceId, optimistic)
       try {
         await cancelInFlightList()
         patchList((rows) => [...rows, optimistic])
@@ -725,25 +741,46 @@ async function fetchProjectRows(supabase: SupabaseClient, orgId: string, project
  * 展開中のプロジェクト 1 件に結んだ取引先を読む（LeftNav が、プロジェクトの下に「取引先: 〇〇」を出す。組織全体は読まない）。
  * - 営業の画面を読めない人は RLS で 0 件になる。呼び出し側は、自分のチェックがある人だけ enabled にして、通信自体を避ける
  * - IDB には載せない（QueryProvider）。今のセッションで取得に成功した結果だけが出る
+ * - confirmAfter（基準時刻 epoch）を渡すと、サーバーで読めたと確かめた行だけを rows に返す。
+ *   epoch より後に始まって成功した取得の結果だけを使い（キャッシュの値・それより前に始まった取得の結果は使わない）、取得中・失敗中は空にする。
+ *   epoch が進むたびに取り直す（権限が変わって読めなくなった行を、次の取得まで出し続けない）。null の間は何も出さず取りにも行かない。
+ *   渡さなければ、キャッシュの値をそのまま返す
  */
 export function useCrmAccountProjectsByProject(
   orgId: string | null,
   projectSpaceId: string | null,
-  { enabled = true }: { enabled?: boolean } = {}
+  { enabled = true, confirmAfter }: { enabled?: boolean; confirmAfter?: number | null } = {}
 ) {
+  const queryClient = useQueryClient()
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null)
   if (supabaseRef.current == null) supabaseRef.current = createClient()
   const supabase = supabaseRef.current as unknown as SupabaseClient
 
   const active = !!orgId && !!projectSpaceId && enabled
-  const { data, isPending, isLoadingError } = useQuery<AccountProjectOrgRow[]>({
-    queryKey: crmQueryKeys.accountProjectsByProject(orgId ?? '', projectSpaceId ?? ''),
+  const queryKey = crmQueryKeys.accountProjectsByProject(orgId ?? '', projectSpaceId ?? '')
+  const { data, isPending, isLoadingError, refetch } = useQuery<AccountProjectOrgRow[]>({
+    queryKey,
     queryFn: () => fetchProjectRows(supabase, orgId as string, projectSpaceId as string),
     enabled: active,
   })
 
+  // epoch より後に始まった取得を起こす（進行中の取得が epoch より前に始まったものなら取り消して取り直す）
+  const settled = useSettledFetch(queryClient, queryKey)
+  useEffect(() => {
+    if (!active || confirmAfter == null) return
+    void refetchAfter(queryClient, crmQueryKeys.accountProjectsByProject(orgId as string, projectSpaceId as string), confirmAfter, (options) => refetch(options))
+  }, [queryClient, active, confirmAfter, orgId, projectSpaceId, refetch])
+
+  const confirmed = confirmAfter != null && !!settled && settled.ok && settled.start > confirmAfter
+  const rows =
+    confirmAfter === undefined
+      ? (data ?? EMPTY_ORG_ROWS)
+      : confirmed
+        ? ((settled?.data as AccountProjectOrgRow[] | undefined) ?? EMPTY_ORG_ROWS)
+        : EMPTY_ORG_ROWS
+
   return {
-    rows: data ?? EMPTY_ORG_ROWS,
+    rows,
     /** 一度も取れていない間だけ true */
     isPending: active && isPending && !data,
     isLoadingError,

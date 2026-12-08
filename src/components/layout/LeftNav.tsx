@@ -291,7 +291,9 @@ function CrmAccountLinkNavItems({
     () => getSelfAccessHolds(queryClient),
     () => NO_HOLDS
   )
-  const { rows } = useCrmAccountProjectsByProject(orgId, projectSpaceId, { enabled: access.length > 0 })
+  // 対応表（crm_account_projects）は RLS（app_can_read_crm）で読める行だけが返る。チェックの行は管理者なら役割が client/vendor に変わっても読めるため、
+  // 出すのは、きっかけ（epoch）より後に始まって成功した対応表の取得の結果だけにする（キャッシュの行・取得中・失敗中は出さない）。きっかけごとに取り直す
+  const { rows } = useCrmAccountProjectsByProject(orgId, projectSpaceId, { enabled: access.length > 0, confirmAfter: isRestoring ? null : epoch })
   // 出すのは、今のチェックで読める営業の space の行だけ。対応表はメモリのキャッシュを返し続けるため（取り直しが失敗しても残る）、
   // 同じセッションでチェックを外された営業の取引先名・リンクが残らないよう、最新のチェックで絞る。
   // チェックの取り直しが失敗している間は、前回の rows が残っていても信じず何も出さない（次に取れたら出る）

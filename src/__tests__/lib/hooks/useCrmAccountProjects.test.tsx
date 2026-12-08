@@ -1,6 +1,6 @@
 import React, { useEffect } from 'react'
 import { afterEach, describe, it, expect, vi } from 'vitest'
-import { renderHook, render as renderUi, screen, waitFor, act } from '@testing-library/react'
+import { renderHook, render as renderUi, screen, waitFor, act, fireEvent } from '@testing-library/react'
 import { QueryClient, QueryClientProvider, onlineManager, useQuery } from '@tanstack/react-query'
 import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
@@ -884,6 +884,62 @@ describe('useCrmAccountProjects — 一覧を一度も読めていない間は�
     insertHold.resolve({ data: null, error: { code: '42501', message: 'rls' } })
     firstRead.resolve({ data: [], error: null })
     await act(async () => { await linking })
+  })
+
+  it('初回の取得を中断 → 結ぶ（INSERT 保留）→ もう一度読み込む → 取得が空で成功しても、応答待ちの行は出たまま外せず、「まだありません」は出ない。INSERT 成功後は行が 1 件だけ', async () => {
+    const firstRead = deferred()
+    const insertHold = deferred()
+    let reads = 0
+    let dbRows: CrmAccountProject[] = []
+    const mock = makeSupabaseMock((call) => {
+      if (!isRead(call)) return insertHold.promise
+      reads += 1
+      return reads === 1 ? firstRead.promise : { data: dbRows.map((r) => ({ ...r })), error: null }
+    })
+    mocks.client = mock.client
+    const apiRef: { current: ReturnType<typeof useCrmAccountProjects> | null } = { current: null }
+    function Harness() {
+      const r = useCrmAccountProjects({ spaceId: SPACE, orgId: ORG, accountId: ACC, meId: 'user-me' })
+      useEffect(() => {
+        apiRef.current = r
+      })
+      return (
+        <AccountProjectsSection
+          items={r.links.map((l) => ({ id: l.id, name: l.project_space_id, href: null, pending: r.pendingIds.has(l.id) }))}
+          isPending={r.isPending}
+          isLoadingError={r.isLoadingError}
+          onReload={() => void r.refetch()}
+          onLink={r.linkProject}
+          onUnlink={r.unlinkProject}
+          canEdit
+        />
+      )
+    }
+    renderUi(<QueryClientProvider client={newClient()}><Harness /></QueryClientProvider>)
+    await waitFor(() => expect(mock.calls.filter(isRead).length).toBe(1))
+
+    let linking: Promise<void> | undefined
+    await act(async () => { linking = apiRef.current!.linkProject('proj-new').catch(() => {}) })
+    await waitFor(() => expect(mock.calls.some((c) => hasOp(c, 'insert'))).toBe(true))
+    await screen.findByRole('button', { name: 'もう一度読み込む' })
+
+    // INSERT の応答が来る前に、もう一度読み込む。取得は空で成功する（INSERT はまだ DB に入っていない）
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'もう一度読み込む' })) })
+    await waitFor(() => expect(apiRef.current!.isLoadingError).toBe(false))
+    expect(reads).toBe(2)
+    expect(screen.queryByText('結んだプロジェクトはまだありません')).toBeNull()
+    expect(apiRef.current!.links.map((r) => r.project_space_id)).toEqual(['proj-new'])
+    expect(screen.getByRole('button', { name: 'proj-newを外す' })).toBeDisabled()
+
+    // INSERT が成功する。再取得は DB の今（INSERT 済み）を返し、行は 1 件だけ（重複しない）
+    const inserted = link({ id: 'real', project_space_id: 'proj-new' })
+    dbRows = [inserted]
+    insertHold.resolve({ data: inserted, error: null })
+    await act(async () => { await linking })
+    await waitFor(() => expect(apiRef.current!.links.map((r) => r.project_space_id)).toEqual(['proj-new']))
+    expect(screen.getAllByText('proj-new')).toHaveLength(1)
+    expect(screen.getByRole('button', { name: 'proj-newを外す' })).toBeEnabled()
+    firstRead.resolve({ data: [], error: null })
   })
 
   it('サーバーから一度も読めていない一覧は、取り消しのあとの再取得の間も「まだありません」を出さない（取得中は読み込み中）', async () => {

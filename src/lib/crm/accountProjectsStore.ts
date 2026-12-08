@@ -1,5 +1,6 @@
 import type { QueryClient } from '@tanstack/react-query'
 import type { SettledFetch } from '@/lib/crm/fetchTracker'
+import type { CrmAccountProject } from '@/types/database'
 
 /**
  * 取引先とプロジェクトの結びつきで、フックのインスタンスをまたいで持つ状態（QueryClient ごと）。
@@ -12,10 +13,16 @@ type Listener = () => void
 export type PendingLinks = ReadonlyMap<string, string>
 const NO_PENDING: PendingLinks = new Map()
 
+/** 応答待ちの行（楽観行）: 結びつきの id → 行。取得結果とは別に持ち、画面は取得結果に足して出す */
+export type PendingRows = ReadonlyMap<string, CrmAccountProject>
+const NO_PENDING_ROWS: PendingRows = new Map()
+
 interface Store {
   listeners: Set<Listener>
   /** 取引先（space と取引先の組）ごとの、INSERT の応答をまだ処理し終えていない結び付け */
   pending: Map<string, PendingLinks>
+  /** 取引先ごとの、応答待ちの行（pending と同じ組。行を渡された結び付けだけ） */
+  pendingRows: Map<string, PendingRows>
   /** 作ったかどうか分からない失敗のあと、候補の確認が済んでいない userId */
   checking: Set<string>
   /** 確認の取得（fetchQuery）が通信中の userId */
@@ -59,6 +66,7 @@ function storeOf(queryClient: QueryClient): Store {
     store = {
       listeners: new Set(),
       pending: new Map(),
+      pendingRows: new Map(),
       checking: new Set(),
       running: new Set(),
       failed: new Set(),
@@ -94,17 +102,35 @@ export function getPendingLinks(queryClient: QueryClient, spaceId: string, accou
   return storeOf(queryClient).pending.get(pendingKey(spaceId, accountId)) ?? NO_PENDING
 }
 
-/** 応答待ちを始める。戻り値は、応答を処理し終えたときに呼ぶ解除 */
-export function beginPendingLink(queryClient: QueryClient, spaceId: string, accountId: string, linkId: string, projectSpaceId: string): () => void {
+/** 取引先の応答待ちの行（変わるたびに別の Map を返す。変わらない間は同じ値） */
+export function getPendingRows(queryClient: QueryClient, spaceId: string, accountId: string): PendingRows {
+  return storeOf(queryClient).pendingRows.get(pendingKey(spaceId, accountId)) ?? NO_PENDING_ROWS
+}
+
+/** 応答待ちを始める。row（楽観行）を渡すと、取得結果とは別に持つ。戻り値は、応答を処理し終えたときに呼ぶ解除 */
+export function beginPendingLink(
+  queryClient: QueryClient,
+  spaceId: string,
+  accountId: string,
+  linkId: string,
+  projectSpaceId: string,
+  row?: CrmAccountProject
+): () => void {
   const store = storeOf(queryClient)
   const key = pendingKey(spaceId, accountId)
   store.pending.set(key, new Map([...(store.pending.get(key) ?? NO_PENDING), [linkId, projectSpaceId]]))
+  if (row) store.pendingRows.set(key, new Map([...(store.pendingRows.get(key) ?? NO_PENDING_ROWS), [linkId, row]]))
   emit(store)
   return () => {
     const next = new Map(store.pending.get(key) ?? NO_PENDING)
     next.delete(linkId)
     if (next.size === 0) store.pending.delete(key)
     else store.pending.set(key, next)
+    const nextRows = new Map(store.pendingRows.get(key) ?? NO_PENDING_ROWS)
+    if (nextRows.delete(linkId)) {
+      if (nextRows.size === 0) store.pendingRows.delete(key)
+      else store.pendingRows.set(key, nextRows)
+    }
     emit(store)
   }
 }

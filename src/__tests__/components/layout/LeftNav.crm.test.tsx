@@ -376,7 +376,7 @@ describe('LeftNav — プロジェクトの下の「取引先: 〇〇」', () =>
 
   it('展開しているプロジェクトだけを読む（組織の id とプロジェクトの id を渡す）', () => {
     renderNav()
-    expect(mockProjectLinks).toHaveBeenCalledWith('org1', 'space1', { enabled: true })
+    expect(mockProjectLinks).toHaveBeenCalledWith('org1', 'space1', { enabled: true, confirmAfter: 0 })
   })
 
   it('営業のチェックが 1 つも無い人は、結びつきを取りに行かない（enabled=false）', () => {
