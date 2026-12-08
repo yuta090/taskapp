@@ -1,7 +1,7 @@
 import React, { useEffect } from 'react'
 import { afterEach, describe, it, expect, vi } from 'vitest'
 import { renderHook, render as renderUi, screen, waitFor, act } from '@testing-library/react'
-import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, onlineManager, useQuery } from '@tanstack/react-query'
 import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
 import { beginCandidateCheck, discardUnlinkedProject, getUnlinkedProject, isCheckingCandidates as storeChecking } from '@/lib/crm/accountProjectsStore'
@@ -811,6 +811,82 @@ describe('useCrmAccountProjects — 一覧を一度も読めていない間は�
     await waitFor(() => expect(result.current.isPending).toBe(false))
     expect(result.current.links).toEqual([])
     expect(result.current.isLoadingError).toBe(false)
+  })
+
+  /** 画面（AccountProjectsSection）と、最新のフックの結果を外へ渡す入れ物 */
+  function mountSection(qc: QueryClient) {
+    const apiRef: { current: ReturnType<typeof useCrmAccountProjects> | null } = { current: null }
+    function Harness() {
+      const r = useCrmAccountProjects({ spaceId: SPACE, orgId: ORG, accountId: ACC, meId: 'user-me' })
+      useEffect(() => {
+        apiRef.current = r
+      })
+      return (
+        <AccountProjectsSection
+          items={r.links.map((l) => ({ id: l.id, name: l.project_space_id, href: null }))}
+          isPending={r.isPending}
+          isLoadingError={r.isLoadingError}
+          onReload={() => void r.refetch()}
+          onLink={r.linkProject}
+          canEdit
+        />
+      )
+    }
+    renderUi(<QueryClientProvider client={qc}><Harness /></QueryClientProvider>)
+    return apiRef
+  }
+
+  it('初回の取得が失敗 → オフライン中に結ぶのも失敗 → 取り消し → 再取得が paused の間も、「まだありません」を出さず、失敗と再読み込みを出す。再接続で読めたら一覧が出る', async () => {
+    let readFails = true
+    const mock = makeSupabaseMock((call) => (isRead(call) ? (readFails ? DOWN : { data: [link({ id: 'a' })], error: null }) : REJECTED))
+    mocks.client = mock.client
+    const apiRef = mountSection(newClient())
+    await screen.findByText('結んだプロジェクトを読み込めませんでした')
+
+    onlineManager.setOnline(false)
+    try {
+      await act(async () => { await apiRef.current!.linkProject('proj-new').catch(() => {}) })
+      // 取り消しのあと、再取得は paused のまま（fetchStatus が paused になるまで待つ）
+      await waitFor(() => expect(apiRef.current!.error).toBeNull())
+      expect(screen.queryByText('結んだプロジェクトはまだありません')).toBeNull()
+      expect(screen.getByRole('alert')).toHaveTextContent('結んだプロジェクトを読み込めませんでした')
+      expect(screen.getByRole('button', { name: 'もう一度読み込む' })).toBeInTheDocument()
+      expect(apiRef.current!.isLoadingError).toBe(true)
+      expect(apiRef.current!.links).toEqual([])
+    } finally {
+      readFails = false
+      await act(async () => { onlineManager.setOnline(true) })
+    }
+    await screen.findByTestId('crm-account-project-row-a')
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByText('結んだプロジェクトはまだありません')).toBeNull()
+  })
+
+  it('サーバーから一度も読めていない一覧は、取り消しのあとの再取得の間も「まだありません」を出さない（取得中は読み込み中）', async () => {
+    const hold = deferred()
+    let holdReads = false
+    const mock = makeSupabaseMock((call) => (isRead(call) ? (holdReads ? hold.promise : DOWN) : REJECTED))
+    mocks.client = mock.client
+    const apiRef = mountSection(newClient())
+    await screen.findByText('結んだプロジェクトを読み込めませんでした')
+    // 次の取得を止めておく（取り消しの再取得が走っている間の表示を見る）
+    holdReads = true
+
+    const seen: string[] = []
+    const observer = new MutationObserver(() => {
+      if (screen.queryByText('結んだプロジェクトはまだありません')) seen.push('empty')
+    })
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true })
+    try {
+      await act(async () => { await apiRef.current!.linkProject('proj-new').catch(() => {}) })
+      await waitFor(() => expect(screen.getByText('読み込み中…')).toBeInTheDocument())
+      expect(screen.queryByText('結んだプロジェクトはまだありません')).toBeNull()
+      expect(seen).toEqual([])
+    } finally {
+      observer.disconnect()
+      hold.resolve({ data: [], error: null })
+    }
+    await screen.findByText('結んだプロジェクトはまだありません')
   })
 })
 

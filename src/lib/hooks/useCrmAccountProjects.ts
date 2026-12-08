@@ -254,16 +254,24 @@ export function useCrmAccountProjects({
 
   // 取得の成功を見張るのは、useQuery が取得を始める前から（始まったあとに入れると、最初の成功を取りこぼす）
   const readSet = serverReadSet(queryClient)
-  const { data, isPending, error, refetch: refetchLinks } = useQuery<CrmAccountProject[]>({
+  const { data, error, fetchStatus, refetch: refetchLinks } = useQuery<CrmAccountProject[]>({
     queryKey,
     queryFn: () => fetchLinks(supabase, spaceId, accountId),
     enabled: enabled && !!spaceId && !!accountId,
   })
-  // 取得失敗の印は「取得エラーがあり、かつサーバーから一度も読めていない」で決める。
-  // 結ぶのに失敗した楽観行の取り消しが [] を書くと、TanStack Query は次の取得失敗を isRefetchError と見なし isLoadingError が false になる。
-  // 空の表示を出してよいのは、サーバーから読めた結果が空のときだけ。一度読めたあとの再取得の失敗は、読めた一覧を出したままにする
+  // 空の表示（「まだありません」）を出してよいのは、サーバーから一度でも読めた一覧だけ。印が無い一覧は、エラーの有無・paused かどうかによらず、
+  //   - 取得が走っている間（fetchStatus が fetching）は読み込み中
+  //   - それ以外（idle・paused）は取得失敗（再読み込みを出す）
+  // にする。結ぶのに失敗した楽観行の取り消しは [] を書いてエラーも消し、TanStack Query は次の取得失敗を isRefetchError と見なす。
+  // 再取得が paused（オフライン）だと data: []・error: null・isPending: false のまま止まるので、状態ごとに塞がず印だけで決める。
+  // 一度読めたあとの再取得の失敗は、読めた一覧を出したままにする
   const queryEntry = queryClient.getQueryCache().find({ queryKey, exact: true })
-  const isLoadingError = error != null && !(queryEntry && readSet.has(queryEntry))
+  const readFromServer = !!queryEntry && readSet.has(queryEntry)
+  const queryOn = enabled && !!spaceId && !!accountId
+  const awaitingRead = queryOn && !readFromServer
+  const isLoadingError = awaitingRead && fetchStatus !== 'fetching'
+  // 楽観行があるあいだは行を出す（空の表示にはならない）。取り消しが書いた [] は「読めた」ではないので、行が無ければ読み込み中
+  const isPending = awaitingRead && fetchStatus === 'fetching' && (data?.length ?? 0) === 0
 
   const links = data ?? EMPTY_LINKS
   // Inspector の effect の依存に入るので、毎回新しい関数にしない
@@ -647,7 +655,7 @@ export function useCrmAccountProjects({
   return {
     links,
     pendingIds,
-    isPending: !!spaceId && !!accountId && isPending && !data,
+    isPending,
     isLoadingError,
     refetch,
     error: error ?? null,
