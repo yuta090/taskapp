@@ -7,7 +7,7 @@ import { ActiveOrgContext, type ActiveOrgContextValue } from '@/lib/org/ActiveOr
 
 /** 左メニューの「営業」: 許可リストの組織で、この space にチェックがある人にだけ出す */
 
-const { mockEnabled, mockMine, mockCrossSpaces, mockProjectLinks, mockSettled, mockRefetch, mockAdvance } = vi.hoisted(() => ({
+const { mockEnabled, mockMine, mockCrossSpaces, mockProjectLinks, mockSettled, mockRefetch, mockAdvance, lastMine } = vi.hoisted(() => ({
   mockEnabled: vi.fn(() => true),
   mockMine: vi.fn(),
   mockCrossSpaces: vi.fn(),
@@ -15,6 +15,8 @@ const { mockEnabled, mockMine, mockCrossSpaces, mockProjectLinks, mockSettled, m
   mockSettled: vi.fn(),
   mockRefetch: vi.fn(),
   mockAdvance: vi.fn(),
+  // 直近に返した権限の行（確認できた取得の結果 data が未指定のときの既定に使う）
+  lastMine: { rows: [] as unknown[] },
 }))
 
 vi.mock('next/navigation', () => ({
@@ -25,7 +27,11 @@ vi.mock('next/navigation', () => ({
 }))
 vi.mock('@/lib/crm/access', () => ({ isCrmEnabledForOrg: () => mockEnabled() }))
 vi.mock('@/lib/hooks/useCrmAccess', () => ({
-  useCrmAccessMine: (...a: unknown[]) => ({ refetch: mockRefetch, ...mockMine(...a) }),
+  useCrmAccessMine: (...a: unknown[]) => {
+    const value = mockMine(...a)
+    lastMine.rows = value?.rows ?? []
+    return { refetch: mockRefetch, ...value }
+  },
   selectMyAccess: (rows: Array<{ space_id: string; can_write: boolean }>, spaceId: string) => {
     const r = rows.find((x) => x.space_id === spaceId)
     return { canRead: !!r, canWrite: !!r?.can_write }
@@ -35,7 +41,11 @@ vi.mock('@/lib/hooks/useCrmAccess', () => ({
 // ここでは「確認できたか」だけを差し替える（epoch は 0 固定。取得が epoch より後に成功したかを mockSettled で返す）
 vi.mock('@/lib/hooks/useFetchEpoch', () => ({
   useFetchEpoch: () => ({ epoch: 0, advance: mockAdvance }),
-  useSettledFetch: () => mockSettled(),
+  // data を指定しない成功は、直近に返した権限の行を、確認できた取得の結果とみなす
+  useSettledFetch: () => {
+    const settled = mockSettled()
+    return settled && settled.data === undefined ? { ...settled, data: lastMine.rows } : settled
+  },
 }))
 vi.mock('@/lib/hooks/useCrmAccountProjects', () => ({
   useCrmAccountProjectsByProject: (...a: unknown[]) => mockProjectLinks(...a),

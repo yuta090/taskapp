@@ -3,7 +3,7 @@
 import { useState, useEffect, useCallback, useContext, useMemo, memo, useRef } from 'react'
 import { useParams, usePathname, useRouter, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
-import { useQueryClient } from '@tanstack/react-query'
+import { useIsRestoring, useQueryClient } from '@tanstack/react-query'
 import {
   Tray,
   Target,
@@ -57,7 +57,7 @@ import { ActiveOrgContext } from '@/lib/org/ActiveOrgProvider'
 import { resetInternalOnboarding } from '@/components/onboarding/InternalOnboardingWalkthrough'
 import { resetSetupChecklist } from '@/components/onboarding/SetupChecklist'
 import { useHydrated } from '@/lib/hooks/useHydrated'
-import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
+import { useCrmAccessMine, selectMyAccess, type CrmMyAccessRow } from '@/lib/hooks/useCrmAccess'
 import { useCrmAccountProjectsByProject } from '@/lib/hooks/useCrmAccountProjects'
 import { useFetchEpoch, useSettledFetch } from '@/lib/hooks/useFetchEpoch'
 import { refetchAfter } from '@/lib/crm/fetchTracker'
@@ -74,6 +74,7 @@ const LAST_SPACE_KEY = 'taskapp:sidebar:last-space'
 // 新しい配列を作ると依存配列で無駄な再計算を招くため、固定の参照を使い回す。
 const EMPTY_SPACES: UserSpace[] = []
 const EMPTY_GROUPS: SpaceGroupItem[] = []
+const NO_ACCESS_ROWS: readonly CrmMyAccessRow[] = []
 
 /** localStorage からグループ折畳状態を復元 */
 function getCollapsedGroups(): Set<string> {
@@ -246,10 +247,13 @@ function CrmAccountLinkNavItems({
     isError: accessError,
     refetch: refetchAccess,
   } = useCrmAccessMine(orgId, { refreshOnOpen: true, fetchOnMountByCaller: true })
-  const { epoch, advance } = useFetchEpoch(queryClient, orgId)
+  // 永続キャッシュの復元が終わるまで確認を始めない（復元の最中は取得が走らず、終わると値が差し替わるため。PR18 の顧客（横断）と同じ）
+  const isRestoring = useIsRestoring()
+  const { epoch, advance } = useFetchEpoch(queryClient, isRestoring ? null : orgId)
   useEffect(() => {
+    if (isRestoring) return
     void refetchAfter(queryClient, crmQueryKeys.accessMine(orgId), epoch, (options) => refetchAccess(options))
-  }, [queryClient, orgId, epoch, refetchAccess])
+  }, [queryClient, orgId, epoch, refetchAccess, isRestoring])
   // タブ・ウィンドウに戻ったとき。visibilitychange を伴わない focus だけの復帰でも、権限を取り直す
   useEffect(() => {
     const onReturn = () => {
@@ -266,7 +270,12 @@ function CrmAccountLinkNavItems({
   // きっかけ以降に始まった取得が成功するまでは、前回のキャッシュの権限を信じない
   // （確認中・オフラインで取得が止まっている間に、外された営業の取引先名・URL を出し続けないため。取引先の行だけが少し遅れて出る）
   const accessSettled = useSettledFetch(queryClient, crmQueryKeys.accessMine(orgId))
-  const accessConfirmed = !!accessSettled && accessSettled.ok && accessSettled.start > epoch
+  const accessConfirmed = !isRestoring && !!accessSettled && accessSettled.ok && accessSettled.start > epoch
+  // 表示に使う space は、確認できた取得の結果そのものだけにする（楽観更新・遅れて復元された値で差し替わった access では広げない）
+  const confirmedAccess = useMemo(
+    () => (accessConfirmed ? ((accessSettled?.data as CrmMyAccessRow[] | undefined) ?? NO_ACCESS_ROWS) : NO_ACCESS_ROWS),
+    [accessConfirmed, accessSettled]
+  )
   const { rows } = useCrmAccountProjectsByProject(orgId, projectSpaceId, { enabled: access.length > 0 })
   // 出すのは、今のチェックで読める営業の space の行だけ。対応表はメモリのキャッシュを返し続けるため（取り直しが失敗しても残る）、
   // 同じセッションでチェックを外された営業の取引先名・リンクが残らないよう、最新のチェックで絞る。
@@ -275,8 +284,8 @@ function CrmAccountLinkNavItems({
     () =>
       accessError || !accessConfirmed
         ? []
-        : rows.filter((r) => r.projectSpaceId === projectSpaceId && selectMyAccess(access, r.spaceId).canRead),
-    [rows, access, accessError, accessConfirmed, projectSpaceId]
+        : rows.filter((r) => r.projectSpaceId === projectSpaceId && selectMyAccess(confirmedAccess, r.spaceId).canRead),
+    [rows, confirmedAccess, accessError, accessConfirmed, projectSpaceId]
   )
   if (mine.length === 0) return null
   return (

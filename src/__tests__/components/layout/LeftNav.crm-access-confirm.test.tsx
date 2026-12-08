@@ -1,7 +1,7 @@
 import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { act, render, screen, waitFor } from '@testing-library/react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { IsRestoringProvider, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { LeftNav } from '@/components/layout/LeftNav'
 import { ActiveOrgContext, type ActiveOrgContextValue } from '@/lib/org/ActiveOrgProvider'
 import { makeSupabaseMock } from '../../lib/hooks/crmSupabaseMock'
@@ -84,20 +84,24 @@ function setupDb() {
 
 const link = { id: 'l1', spaceId: 'sales1', accountId: 'acc1', projectSpaceId: 'space1', accountName: '株式会社A' }
 
-function renderNav(qc: QueryClient) {
+function renderNav(qc: QueryClient, restoring = false) {
   const value = {
     activeOrgId: 'org1',
     activeOrgName: 'テスト組織',
     orgs: [{ orgId: 'org1', orgName: 'テスト組織', role: 'owner' }],
     switchOrg: vi.fn(),
   } as unknown as ActiveOrgContextValue
-  return render(
+  const tree = (isRestoring: boolean) => (
     <QueryClientProvider client={qc}>
-      <ActiveOrgContext.Provider value={value}>
-        <LeftNav />
-      </ActiveOrgContext.Provider>
+      <IsRestoringProvider value={isRestoring}>
+        <ActiveOrgContext.Provider value={value}>
+          <LeftNav />
+        </ActiveOrgContext.Provider>
+      </IsRestoringProvider>
     </QueryClientProvider>
   )
+  const view = render(tree(restoring))
+  return { ...view, setRestoring: (v: boolean) => view.rerender(tree(v)) }
 }
 
 const queryRows = () => screen.queryByRole('link', { name: /取引先: 株式会社A/ })
@@ -185,5 +189,40 @@ describe('LeftNav — 取引先の行は、きっかけ以降の権限確認が�
     act(() => { window.dispatchEvent(new Event('focus')) })
     await settle()
     await waitFor(() => expect(queryRows()).toBeNull())
+  })
+
+  it('権限なしの応答のあと、キャッシュを権限ありに書き換えても行を出さない（表示は確認できた取得の結果だけ）', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    accessInDb = [{ space_id: 'space1', can_write: false }]
+    autoRelease = true
+    renderNav(qc)
+    await settle()
+    expect(queryRows()).toBeNull()
+
+    // 楽観更新・遅れて復元された値などで、キャッシュだけが権限ありに差し替わる
+    act(() => {
+      qc.setQueryData(['crm', 'access', 'mine', 'org1'], [
+        { space_id: 'space1', can_write: false },
+        { space_id: 'sales1', can_write: false },
+      ])
+    })
+    await settle()
+    expect(queryRows()).toBeNull()
+  })
+
+  it('永続キャッシュの復元が終わるまで権限を取りに行かず、終わってから確認を始める', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    qc.setQueryData(['crm', 'access', 'mine', 'org1'], accessInDb)
+    const nav = renderNav(qc, true)
+    await settle()
+    expect(gates).toHaveLength(0)
+    expect(queryRows()).toBeNull()
+
+    nav.setRestoring(false)
+    await settle()
+    expect(gates.length).toBeGreaterThan(0)
+    expect(queryRows()).toBeNull()
+    await release(gates.length - 1)
+    await waitFor(() => expect(queryRows()).toBeInTheDocument())
   })
 })

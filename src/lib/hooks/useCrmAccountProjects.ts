@@ -1,13 +1,23 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
 import { localTimestamp } from '@/lib/crm/time'
 import { CREATE_PROJECT_UNKNOWN_MESSAGE, createProjectFailureMessage, linkFailureMessage } from '@/lib/crm/accountProjects'
+import {
+  beginCandidateCheck,
+  beginPendingLink,
+  claimCandidateFetch,
+  endCandidateFetch,
+  getPendingLinks,
+  isCheckingCandidates as readCheckingCandidates,
+  isPendingLink,
+  subscribeAccountProjectsStore,
+} from '@/lib/crm/accountProjectsStore'
 import type { CrmAccountProject, CrmAccountProjectInsert } from '@/types/database'
 
 const TABLE = 'crm_account_projects'
@@ -18,12 +28,6 @@ const CHECKING_CANDIDATES_MESSAGE = 'プロジェクトの候補を確認して�
 const EMPTY_LINKS: CrmAccountProject[] = []
 const EMPTY_ORG_ROWS: AccountProjectOrgRow[] = []
 const EMPTY_IDS: ReadonlySet<string> = new Set()
-
-/**
- * キャッシュに入れる行。楽観的に足して DB の返事をまだ待っている行だけ __pending を持つ
- * （フックのインスタンスでなく QueryClient 側で持つので、画面を移って同じ取引先を開き直しても外せない）
- */
-type CachedLink = CrmAccountProject & { __pending?: true }
 
 /** DB が決める列。返事が来たら、これだけを手元の行へ取り込む */
 const SERVER_OWNED_KEYS = ['updated_at', 'updated_by', 'created_by', 'created_at'] as const
@@ -50,9 +54,29 @@ function toError(err: unknown, fallback: string): Error {
   return err instanceof Error ? err : new Error((err as { message?: string } | null)?.message ?? fallback)
 }
 
-/** 作る API が 502・503・504 を返した。ゲートウェイが返したもので、作ったあとだったかもしれない（結果が分からない） */
-function isGatewayStatus(status: number): boolean {
-  return status === 502 || status === 503 || status === 504
+/**
+ * 作る API が 5xx を返した。確定した失敗は 4xx だけ。
+ * 502・503・504 はゲートウェイが返したもの、500 も DB が作ったあとに応答だけが失われた場合に返るので、作ったあとだったかもしれない（結果が分からない）
+ */
+function isUnknownCreateStatus(status: number): boolean {
+  return status >= 500
+}
+
+/** space の候補（useUserSpaces が includeArchived: true で読むキャッシュ）の正確なキー */
+const candidatesKey = (userId: string) => ['userSpaces', userId, true] as const
+
+/**
+ * 候補をサーバーから取り直す。この fetchQuery の成功だけで「作る」の確認が済む（setQueryData・別のキーの取得では済まない）。
+ * 失敗したままなら確認は残り、次に取引先のプロジェクトの節が開かれたとき（useCrmAccountProjects の mount）にもう一度取る。
+ * 呼ぶ前に claimCandidateFetch か beginCandidateCheck で、通信中の印を立てておく
+ */
+function fetchCandidatesFromServer(queryClient: QueryClient, userId: string): void {
+  queryClient
+    .fetchQuery({ queryKey: candidatesKey(userId), staleTime: 0 })
+    .then(
+      () => endCandidateFetch(queryClient, userId, true),
+      () => endCandidateFetch(queryClient, userId, false)
+    )
 }
 
 /**
@@ -84,14 +108,14 @@ export type CreateProjectAndLinkResult =
 
 export interface UseCrmAccountProjectsResult {
   links: CrmAccountProject[]
-  /** 楽観的に足して、DB に入るのをまだ待っている行の id（この間は外せない。フックを作り直しても残る） */
+  /** 結ぶ操作の応答をまだ処理し終えていない行の id（この間は外せない。フックを作り直しても、取り直しで一覧に出ても残る） */
   pendingIds: ReadonlySet<string>
   /** 一度も取れていない（キャッシュも無い）間だけ true */
   isPending: boolean
   isLoadingError: boolean
   error: Error | null
   /**
-   * 作ったかどうか分からない失敗のあと、space の候補を取り直している間（取り直しが成功するまで）true。
+   * 作ったかどうか分からない失敗のあと、space の候補をサーバーから取り直して確認できるまで true（userId ごとに画面をまたいで共有する）。
    * この間は「作る」を押せなくする（候補に作ったプロジェクトが出るのを待たずに作り直すと、二重に作ってしまう）
    */
   isCheckingCandidates: boolean
@@ -150,11 +174,18 @@ export function useCrmAccountProjects({
 
   const links = data ?? EMPTY_LINKS
 
-  // 楽観的に足して、DB の返事をまだ待っている行（画面で「外す」を止める用）。キャッシュの行の印から出す
+  // 結ぶ操作の応答をまだ処理し終えていない結び付け（画面で「外す」を止める用）。一覧の行の印には頼らず、フックの外（QueryClient ごと）で持つ。
+  // 別の書き込みの確定で取り直しが走って、その行が DB の一覧から出てきても、応答を処理し終えるまでは外せない
+  const subscribeStore = useCallback((listener: () => void) => subscribeAccountProjectsStore(queryClient, listener), [queryClient])
+  const pendingLinks = useSyncExternalStore(
+    subscribeStore,
+    () => getPendingLinks(queryClient, spaceId, accountId),
+    () => getPendingLinks(queryClient, spaceId, accountId)
+  )
   const pendingIds = useMemo<ReadonlySet<string>>(() => {
-    const ids = links.filter((r) => (r as CachedLink).__pending).map((r) => r.id)
+    const ids = links.filter((r) => isPendingLink(pendingLinks, r.id, r.project_space_id)).map((r) => r.id)
     return ids.length === 0 ? EMPTY_IDS : new Set(ids)
-  }, [links])
+  }, [links, pendingLinks])
 
   const patchList = useCallback(
     (updater: (rows: CrmAccountProject[]) => CrmAccountProject[]) => {
@@ -231,52 +262,60 @@ export function useCrmAccountProjects({
         account_id: accountId,
         project_space_id: projectSpaceId,
       }
-      const optimistic: CachedLink = {
+      const optimistic: CrmAccountProject = {
         ...payload,
         id,
         created_by: meId,
         updated_by: null,
         created_at: now,
         updated_at: now,
-        __pending: true,
       }
 
-      await cancelInFlightList()
-      patchList((rows) => [...rows, optimistic])
-
-      let created: unknown
+      // 応答を処理し終える（一覧へ反映するか、行を戻すまで）は、この組を外させない。成功・失敗・例外のどの出口でも解く
+      const endPending = beginPendingLink(queryClient, spaceId, accountId, id, projectSpaceId)
       try {
-        const { data: createdRow, error: err } = await supabase.from(TABLE).insert(payload).select('*').single()
-        if (err) throw err
-        created = createdRow
-      } catch (err) {
-        // 応答が無い・一意制約違反は、DB に入ったかどうか分からない（入ったあとに応答を失った・別の画面で先に結んだ）。
-        // DB の一覧を見て、同じ取引先とプロジェクトの組があれば成功として扱う（結び直しで同じ失敗を繰り返さない）
-        const found = isUnknownLinkOutcome(err) ? await findLinked(projectSpaceId) : null
-        if (found) {
-          await settleWrite((rows) => placeRow(rows, id, found))
-          void markOrgStale(projectSpaceId)
-          return
-        }
-        // エラー返却も通信の例外も同じ。楽観行を戻して取り直す（最初の読み込みを止めていたときも、空配列を確定させない）
-        await settleWrite((rows) => rows.filter((r) => r.id !== id))
-        throw toError(err, 'プロジェクトを結べませんでした')
-      }
+        await cancelInFlightList()
+        patchList((rows) => [...rows, optimistic])
 
-      const serverOwned = pickServerOwned(created as CrmAccountProject | null)
-      const settled: CrmAccountProject = { ...payload, ...optimistic, ...serverOwned }
-      delete (settled as CachedLink).__pending
-      // 返事を待つ間に取り直しが走って楽観行が消えていても、確定した行を足す
-      await settleWrite((rows) => placeRow(rows, id, settled))
-      void markOrgStale(projectSpaceId)
+        let created: unknown
+        try {
+          const { data: createdRow, error: err } = await supabase.from(TABLE).insert(payload).select('*').single()
+          if (err) throw err
+          created = createdRow
+        } catch (err) {
+          // 応答が無い・一意制約違反は、DB に入ったかどうか分からない（入ったあとに応答を失った・別の画面で先に結んだ）。
+          // DB の一覧を見て、同じ取引先とプロジェクトの組があれば成功として扱う（結び直しで同じ失敗を繰り返さない）
+          const found = isUnknownLinkOutcome(err) ? await findLinked(projectSpaceId) : null
+          if (found) {
+            await settleWrite((rows) => placeRow(rows, id, found))
+            void markOrgStale(projectSpaceId)
+            return
+          }
+          // エラー返却も通信の例外も同じ。楽観行を戻して取り直す（最初の読み込みを止めていたときも、空配列を確定させない）
+          await settleWrite((rows) => rows.filter((r) => r.id !== id))
+          throw toError(err, 'プロジェクトを結べませんでした')
+        }
+
+        const serverOwned = pickServerOwned(created as CrmAccountProject | null)
+        const settled: CrmAccountProject = { ...payload, ...optimistic, ...serverOwned }
+        // 返事を待つ間に取り直しが走って楽観行が消えていても、確定した行を足す
+        await settleWrite((rows) => placeRow(rows, id, settled))
+        void markOrgStale(projectSpaceId)
+      } finally {
+        endPending()
+      }
     },
-    [spaceId, orgId, accountId, meId, supabase, readList, patchList, cancelInFlightList, findLinked, settleWrite, markOrgStale]
+    [queryClient, spaceId, orgId, accountId, meId, supabase, readList, patchList, cancelInFlightList, findLinked, settleWrite, markOrgStale]
   )
 
   const unlinkProject = useCallback(
     async (id: string): Promise<void> => {
-      // 追加の返事を待っている行は外せない（delete が先に処理されて 0 行になり、あとから insert が入って食い違うため）
-      if ((readList().find((r) => r.id === id) as CachedLink | undefined)?.__pending) throw new Error('追加の反映が済むまで外せません')
+      // 追加の返事を待っている組（取引先 × プロジェクト）は外せない（delete が先に処理されて 0 行になり、あとから insert が入って食い違うため）。
+      // 一覧の行の印ではなく、フックの外で持つ応答待ちで見る（別の書き込みの取り直しで、その行が一覧に出ていても止める）
+      const target = readList().find((r) => r.id === id)
+      if (isPendingLink(getPendingLinks(queryClient, spaceId, accountId), id, target?.project_space_id ?? '')) {
+        throw new Error('追加の反映が済むまで外せません')
+      }
       await cancelInFlightList()
       const rows = readList()
       const index = rows.findIndex((r) => r.id === id)
@@ -307,45 +346,34 @@ export function useCrmAccountProjects({
       }
       void markOrgStale(removed?.project_space_id)
     },
-    [supabase, readList, patchList, cancelInFlightList, settleWrite, markOrgStale]
+    [queryClient, spaceId, accountId, supabase, readList, patchList, cancelInFlightList, settleWrite, markOrgStale]
   )
 
-  // 作ったかどうか分からない失敗のあと、space の候補（['userSpaces']）を取り直し、成功するまで「作る」を止める。
-  // 取り直しが失敗したままでも解けるよう、どこかで ['userSpaces'] の取得が成功したときにも解く
-  // （確認の始めに、先に走っていた取得は取り消してあるので、そのあとに成功した取得は必ず確認の後に始まったもの）
-  const [isCheckingCandidates, setIsCheckingCandidates] = useState(false)
-  const checkingRef = useRef(false)
-  const stopWatchingRef = useRef<(() => void) | null>(null)
-  useEffect(
-    () => () => {
-      stopWatchingRef.current?.()
-      stopWatchingRef.current = null
-    },
-    []
+  // 作ったかどうか分からない失敗のあと、space の候補（['userSpaces', userId, true]）をサーバーから取り直し、その fetchQuery が成功するまで「作る」を止める。
+  // 確認の状態は userId ごとに画面をまたいで共有する（フックを作り直しても止まったまま）。取り直しが失敗したままなら、次に開かれたとき（mount）にもう一度取る
+  const isCheckingCandidates = useSyncExternalStore(
+    subscribeStore,
+    () => readCheckingCandidates(queryClient, meId),
+    () => false
   )
+  useEffect(() => {
+    if (!enabled || !meId || !isCheckingCandidates) return
+    if (claimCandidateFetch(queryClient, meId)) fetchCandidatesFromServer(queryClient, meId)
+  }, [queryClient, enabled, meId, isCheckingCandidates])
+
   const checkCandidates = useCallback(async (): Promise<void> => {
-    // 取り直せる候補の取得が 1 つも無ければ待つものは無い。次に使われるときに取り直すよう、古くだけしておく
-    const refetchable = queryClient.getQueryCache().findAll({ queryKey: ['userSpaces'] }).some((q) => !q.isDisabled() && !!q.options.queryFn)
-    if (!refetchable) {
+    // 取り直せる候補の取得が無ければ待つものは無い（誰も候補を読んでいない）。次に使われるときに取り直すよう、古くだけしておく
+    const query = meId ? queryClient.getQueryCache().find({ queryKey: candidatesKey(meId), exact: true }) : undefined
+    if (!meId || !query || query.isDisabled() || !query.options.queryFn) {
       void queryClient.invalidateQueries({ queryKey: ['userSpaces'] })
       return
     }
-    checkingRef.current = true
-    setIsCheckingCandidates(true)
+    beginCandidateCheck(queryClient, meId)
     // 初回の取得が走っているときは invalidate だけだと作る前のリクエストを使い回すので、取り消してから取り直す
-    await queryClient.cancelQueries({ queryKey: ['userSpaces'] })
-    stopWatchingRef.current?.()
-    const stop = queryClient.getQueryCache().subscribe((event) => {
-      if (event.type !== 'updated' || event.action.type !== 'success' || event.query.queryKey[0] !== 'userSpaces') return
-      stop()
-      if (stopWatchingRef.current === stop) stopWatchingRef.current = null
-      checkingRef.current = false
-      setIsCheckingCandidates(false)
-    })
-    stopWatchingRef.current = stop
-    // 取り直しが終わるのは待たない（画面を「作っています」のまま止めない）。失敗した間は止めたまま、あとで取得が成功したとき（上の購読）に解く
-    void queryClient.refetchQueries({ queryKey: ['userSpaces'] }).catch(() => {})
-  }, [queryClient])
+    await queryClient.cancelQueries({ queryKey: candidatesKey(meId), exact: true })
+    // 取り直しが終わるのは待たない（画面を「作っています」のまま止めない）
+    fetchCandidatesFromServer(queryClient, meId)
+  }, [queryClient, meId])
 
   // 作っている最中の呼び出しは、取引先ごとに持つ（別の取引先の呼び出しに、前の取引先向けの結果を返さない）
   const creatingRef = useRef<Map<string, Promise<CreateProjectAndLinkResult>>>(new Map())
@@ -355,7 +383,7 @@ export function useCrmAccountProjects({
       const inflight = creatingRef.current.get(accountId)
       if (inflight) return inflight
       // 候補を確認している間は作らない（画面でも止めているが、連打・別の経路からも作らせない）。結ぶだけの再試行は止めない
-      if (!existing && checkingRef.current) {
+      if (!existing && readCheckingCandidates(queryClient, meId)) {
         return Promise.resolve({ ok: false, message: CHECKING_CANDIDATES_MESSAGE })
       }
 
@@ -373,8 +401,8 @@ export function useCrmAccountProjects({
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ name, presetGenre: 'blank', orgId }),
             })
-            // 502・503・504 は、ゲートウェイが返したもの。作ったあとだったかもしれないので、応答が無いときと同じに扱う
-            if (isGatewayStatus(res.status)) {
+            // 5xx は、作ったあとだったかもしれないので、応答が無いときと同じに扱う（確定した失敗は 4xx だけ）
+            if (isUnknownCreateStatus(res.status)) {
               await checkCandidates()
               return { ok: false, message: CREATE_PROJECT_UNKNOWN_MESSAGE }
             }
@@ -415,7 +443,7 @@ export function useCrmAccountProjects({
       creatingRef.current.set(accountId, promise)
       return promise
     },
-    [orgId, accountId, queryClient, linkProject, readList, checkCandidates]
+    [orgId, accountId, meId, queryClient, linkProject, readList, checkCandidates]
   )
 
   return {

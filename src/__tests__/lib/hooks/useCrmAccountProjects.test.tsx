@@ -702,6 +702,66 @@ describe('useCrmAccountProjects — 追加の反映中は外せない・0 行の
   })
 })
 
+describe('useCrmAccountProjects — 追加の応答待ちは一覧と独立に持つ（別の書き込みの取り直しで一覧に出ても外せない）', () => {
+  it('追加 A の応答待ちの間に、別の結び付け B の確定で取り直しが走り A が一覧に出ても、A は外せない。応答を処理したあとは外せる', async () => {
+    const d = deferred()
+    const { mock, db } = setupDb([], (call, store) => {
+      if (hasOp(call, 'insert') && (opArgs(call, 'insert')?.[0] as CrmAccountProject).project_space_id === 'proj-A') {
+        // DB には入ったが、応答だけが遅れている
+        store.push(link(opArgs(call, 'insert')?.[0] as CrmAccountProject))
+        return d.promise
+      }
+      return undefined
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+
+    let pA: Promise<unknown> = Promise.resolve()
+    act(() => { pA = result.current.linkProject('proj-A') })
+    await waitFor(() => expect(result.current.links).toHaveLength(1))
+    const a = result.current.links[0]
+
+    // 別の結び付け B が確定して、一覧が DB から取り直される（A は DB にあるので、印の無い行として出てくる）
+    await act(async () => { await result.current.linkProject('proj-B') })
+    await waitFor(() => expect(result.current.links.map((r) => r.project_space_id).sort()).toEqual(['proj-A', 'proj-B']))
+    expect(db.map((r) => r.project_space_id).sort()).toEqual(['proj-A', 'proj-B'])
+    expect(result.current.pendingIds.has(a.id)).toBe(true)
+
+    await act(async () => { await expect(result.current.unlinkProject(a.id)).rejects.toThrow() })
+    expect(writes(mock).filter((c) => hasOp(c, 'delete'))).toHaveLength(0)
+
+    // 応答を処理し終えたら外せる
+    await act(async () => { d.resolve({ data: db.find((r) => r.id === a.id), error: null }); await pA })
+    await waitFor(() => expect(result.current.pendingIds.has(a.id)).toBe(false))
+    await act(async () => { await result.current.unlinkProject(a.id) })
+    expect(writes(mock).filter((c) => hasOp(c, 'delete'))).toHaveLength(1)
+  })
+
+  it('一覧に出た A の行（別の id でも同じ取引先×プロジェクト）も、応答待ちの間は外せない', async () => {
+    const d = deferred()
+    const { mock, db } = setupDb([], (call, store) => {
+      if (hasOp(call, 'insert') && (opArgs(call, 'insert')?.[0] as CrmAccountProject).project_space_id === 'proj-A') {
+        store.push(link({ ...(opArgs(call, 'insert')?.[0] as CrmAccountProject), id: 'server-id-A' }))
+        return d.promise
+      }
+      return undefined
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    let pA: Promise<unknown> = Promise.resolve()
+    act(() => { pA = result.current.linkProject('proj-A') })
+    await waitFor(() => expect(result.current.links).toHaveLength(1))
+    await act(async () => { await result.current.linkProject('proj-B') })
+    await waitFor(() => expect(result.current.links.some((r) => r.id === 'server-id-A')).toBe(true))
+    expect(result.current.pendingIds.has('server-id-A')).toBe(true)
+    await act(async () => { await expect(result.current.unlinkProject('server-id-A')).rejects.toThrow() })
+    expect(writes(mock).filter((c) => hasOp(c, 'delete'))).toHaveLength(0)
+
+    await act(async () => { d.resolve({ data: db.find((r) => r.id === 'server-id-A'), error: null }); await pA })
+    await waitFor(() => expect(result.current.pendingIds.has('server-id-A')).toBe(false))
+  })
+})
+
 describe('useCrmAccountProjects — 取得中に書いたとき、遅れて届いた取得結果で戻さない', () => {
   it('読み込みの途中で外しても、外す前に始まった取得の一覧（遅れて届く）で復活しない。確定後の取り直しで DB と一致する', async () => {
     const read = deferred()
@@ -815,8 +875,8 @@ describe('useCrmAccountProjects — プロジェクトを作って結ぶ', () =>
     expect(writes(mock)).toHaveLength(0)
   })
 
-  it('DB が断った（HTTP のエラー応答）ときは、作られた可能性の案内にしない（space の一覧も古くしない）', async () => {
-    stubCreateApi(500, { error: 'x' })
+  it('サーバーが断った（HTTP の 4xx）ときは、作られた可能性の案内にしない（space の一覧も古くしない）', async () => {
+    stubCreateApi(400, { error: 'x' })
     setup([])
     const qc = newClient()
     const spacesKey = ['userSpaces', 'user-me', true]
@@ -827,6 +887,23 @@ describe('useCrmAccountProjects — プロジェクトを作って結ぶ', () =>
     await act(async () => { out = await result.current.createProjectAndLink('開発') })
     expect(out).toEqual({ ok: false, message: 'プロジェクトを作れませんでした' })
     expect(qc.getQueryState(spacesKey)?.isInvalidated).toBeFalsy()
+  })
+
+  it('HTTP 500 も結果不明として扱う（DB が作ったあとに応答が失われた場合も 500 になる）。space の一覧を古くして、結ばない', async () => {
+    stubCreateApi(500, { error: 'x' })
+    const mock = setup([])
+    const qc = newClient()
+    const spacesKey = ['userSpaces', 'user-me', true]
+    qc.setQueryData(spacesKey, [])
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    let out: { ok: boolean; message?: string; createdProject?: unknown } = { ok: true }
+    await act(async () => { out = await result.current.createProjectAndLink('開発') })
+    expect(out.ok).toBe(false)
+    expect(out.message).toContain('プロジェクトが作られた可能性があります')
+    expect(out.createdProject).toBeUndefined()
+    expect(qc.getQueryState(spacesKey)?.isInvalidated).toBe(true)
+    expect(writes(mock)).toHaveLength(0)
   })
 
   it('HTTP は成功なのに本文が読めない（受信が途切れた）ときも結果不明として扱う。space の一覧を古くして、結ばない', async () => {
@@ -910,6 +987,7 @@ describe('useCrmAccountProjects — 作れたか分からないとき、候補�
     ['通信の例外', () => { vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network') })) }],
     ['本文が無い（2xx）', () => { stubCreateApi(200, null) }],
     ['作った id が無い（2xx）', () => { stubCreateApi(200, {}) }],
+    ['500', () => { stubCreateApi(500, {}) }],
     ['502', () => { stubCreateApi(502, {}) }],
     ['503', () => { stubCreateApi(503, {}) }],
     ['504', () => { stubCreateApi(504, {}) }],
@@ -941,7 +1019,7 @@ describe('useCrmAccountProjects — 作れたか分からないとき、候補�
     await waitFor(() => expect(result.current.isCheckingCandidates).toBe(false))
   })
 
-  it('取り直しが失敗している間は止めたまま。あとで候補の取得が成功したら解ける', async () => {
+  it('取り直しが失敗している間は止めたまま。別の経路の成功・setQueryData では解けない', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network') }))
     setup([])
     const qc = newClient()
@@ -955,10 +1033,80 @@ describe('useCrmAccountProjects — 作れたか分からないとき、候補�
     await waitFor(() => expect(qc.getQueryState(SPACES_KEY)?.status).toBe('error'))
     expect(result.current.isCheckingCandidates).toBe(true)
 
+    // 候補の正確なキーへ手で書き込んでも、解けない
+    await act(async () => { qc.setQueryData(SPACES_KEY, [{ id: 'proj-new' }]); await Promise.resolve() })
+    expect(result.current.isCheckingCandidates).toBe(true)
+    // 通常の取り直し（refetchQueries）が成功しても、確認の取得ではないので解けない
     await act(async () => { void qc.refetchQueries({ queryKey: SPACES_KEY }) })
     await waitFor(() => expect(fetches).toHaveLength(3))
     await act(async () => { fetches[2].resolve([]); await Promise.resolve() })
+    expect(result.current.isCheckingCandidates).toBe(true)
+  })
+
+  it('別のキー（includeArchived: false など）の成功・setQueryData では解けない', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network') }))
+    setup([])
+    const qc = newClient()
+    const { result, fetches } = renderWithSpaces(qc)
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    await waitFor(() => expect(fetches).toHaveLength(1))
+
+    await act(async () => { await result.current.createProjectAndLink('開発') })
+    await waitFor(() => expect(fetches).toHaveLength(2))
+    expect(result.current.isCheckingCandidates).toBe(true)
+
+    const otherKey = ['userSpaces', 'user-me', false]
+    await act(async () => { await qc.fetchQuery({ queryKey: otherKey, queryFn: async () => [] }) })
+    await act(async () => { qc.setQueryData(['userSpaces', 'user-other', true], []) })
+    expect(result.current.isCheckingCandidates).toBe(true)
+
+    // 正確なキーの確認の取得が成功して、はじめて解ける
+    await act(async () => { fetches[1].resolve([]); await Promise.resolve() })
     await waitFor(() => expect(result.current.isCheckingCandidates).toBe(false))
+  })
+
+  it('確認中にフックを作り直しても（別の画面へ行って戻る）止まったまま。作り直したあとの取得が成功したら解ける', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network') }))
+    setup([])
+    const qc = newClient()
+    const first = renderWithSpaces(qc)
+    await waitFor(() => expect(first.result.current.isPending).toBe(false))
+    await waitFor(() => expect(first.fetches).toHaveLength(1))
+    await act(async () => { await first.result.current.createProjectAndLink('開発') })
+    await waitFor(() => expect(first.fetches).toHaveLength(2))
+    // 確認の取得は失敗する
+    await act(async () => { first.fetches[1].reject(new Error('down')); await Promise.resolve() })
+    await waitFor(() => expect(qc.getQueryState(SPACES_KEY)?.status).toBe('error'))
+    first.unmount()
+
+    // 同じ QueryClient で、同じ取引先を開き直す。確認は消えず、もう一度サーバーから取り直す
+    const second = renderWithSpaces(qc)
+    expect(second.result.current.isCheckingCandidates).toBe(true)
+    await waitFor(() => expect(second.fetches.length + first.fetches.length).toBeGreaterThanOrEqual(3))
+    expect(second.result.current.isCheckingCandidates).toBe(true)
+    const all = [...first.fetches, ...second.fetches]
+    await act(async () => { all[all.length - 1].resolve([{ id: 'proj-new' }]); await Promise.resolve() })
+    await waitFor(() => expect(second.result.current.isCheckingCandidates).toBe(false))
+  })
+
+  it('確認の取得が進行中のまま開き直しても、取得を重ねない', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network') }))
+    setup([])
+    const qc = newClient()
+    const fetches: unknown[] = []
+    // 左メニュー相当: 候補を読み続ける（画面を移っても残る）
+    renderHook(() => useQuery({ queryKey: SPACES_KEY, queryFn: () => { fetches.push(1); return new Promise<Spaces>(() => {}) } }), { wrapper: wrap(qc) })
+    const first = render(qc)
+    await waitFor(() => expect(first.result.current.isPending).toBe(false))
+    await waitFor(() => expect(fetches).toHaveLength(1))
+    await act(async () => { await first.result.current.createProjectAndLink('開発') })
+    await waitFor(() => expect(fetches).toHaveLength(2))
+    first.unmount()
+
+    const second = render(qc)
+    await act(async () => { await Promise.resolve() })
+    expect(fetches).toHaveLength(2)
+    expect(second.result.current.isCheckingCandidates).toBe(true)
   })
 
   it('確認している間の「作る」は API を呼ばずに断る。結ぶだけの再試行は止めない', async () => {
