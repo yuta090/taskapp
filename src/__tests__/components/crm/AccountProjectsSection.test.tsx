@@ -350,6 +350,35 @@ describe('AccountProjectsSection — 結んだプロジェクトの取得に失�
     expect(onReload).toHaveBeenCalledTimes(1)
   })
 
+  it('手元の行（応答待ちの楽観行を含む）があるときは、取得失敗の文言と「もう一度読み込む」に、その行の一覧を併記する。応答待ちの行は外せない', () => {
+    const onReload = vi.fn()
+    const { onUnlink } = setup({
+      items: [
+        { id: 'l1', name: '開発 A', href: '/o1/project/p1' },
+        { id: 'tmp', name: '保守 B', href: null, pending: true },
+      ],
+      isLoadingError: true,
+      onReload,
+    })
+    expect(screen.getByRole('alert')).toHaveTextContent('結んだプロジェクトを読み込めませんでした')
+    expect(screen.getByRole('heading', { name: 'プロジェクト' })).toBeInTheDocument()
+    expect(screen.getByTestId('crm-account-project-row-l1')).toBeInTheDocument()
+    expect(screen.getByTestId('crm-account-project-row-tmp')).toHaveTextContent('保守 B')
+    expect(screen.queryByText('結んだプロジェクトはまだありません')).toBeNull()
+    expect(screen.getByRole('button', { name: '保守 Bを外す' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '開発 Aを外す' })).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: 'もう一度読み込む' }))
+    expect(onReload).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: '開発 Aを外す' }))
+    expect(onUnlink).toHaveBeenCalledWith('l1')
+  })
+
+  it('行が無いときは、取得失敗の文言だけを出す（一覧は出さない）', () => {
+    setup({ items: [], isLoadingError: true, onReload: vi.fn() })
+    expect(screen.getByRole('alert')).toBeInTheDocument()
+    expect(screen.queryByRole('list')).toBeNull()
+  })
+
   it('失敗していなければ、「もう一度読み込む」は出さない', () => {
     setup({ items: [], onReload: vi.fn() })
     expect(screen.getByText('結んだプロジェクトはまだありません')).toBeInTheDocument()

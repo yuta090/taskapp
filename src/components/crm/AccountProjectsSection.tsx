@@ -23,7 +23,7 @@ export interface AccountProjectsSectionData {
   items: readonly AccountProjectItem[]
   /** 読み込み中（まだ 1 回も届いていない）。この間は件数を出さず「読み込み中」と出す（0 件に見せない） */
   isPending?: boolean
-  /** 一度も取れないまま取得に失敗した。「結んだプロジェクトはまだありません」と出さず、取得失敗の文言と、onReload があれば「もう一度読み込む」を出す */
+  /** 一度も取れないまま取得に失敗した。「結んだプロジェクトはまだありません」と出さず、取得失敗の文言と、onReload があれば「もう一度読み込む」を出す（items に手元の行があれば、その一覧も併記する） */
   isLoadingError?: boolean
   /** 一覧の取得をやり直す（取得に失敗したときの「もう一度読み込む」） */
   onReload?: () => void
@@ -236,48 +236,53 @@ export function AccountProjectsSection({
 
       {isPending ? (
         <p className="text-xs text-gray-400">読み込み中…</p>
-      ) : isLoadingError ? (
-        <div className="space-y-1">
-          <p role="alert" className="text-xs text-gray-500">
-            結んだプロジェクトを読み込めませんでした
-          </p>
-          {onReload && (
-            <button
-              type="button"
-              onClick={onReload}
-              className="text-xs text-gray-500 underline underline-offset-2 hover:text-gray-900"
-            >
-              もう一度読み込む
-            </button>
-          )}
-        </div>
-      ) : items.length === 0 ? (
-        <p className="text-xs text-gray-400">結んだプロジェクトはまだありません</p>
       ) : (
-        <ul className="space-y-1">
-          {items.map((item) => (
-            <li key={item.id} data-testid={`crm-account-project-row-${item.id}`} className="flex items-center gap-2 min-w-0">
-              {item.href ? (
-                <Link href={item.href} className="min-w-0 truncate text-sm text-indigo-ink hover:underline underline-offset-2">
-                  {item.name}
-                </Link>
-              ) : (
-                <span className="min-w-0 truncate text-sm text-gray-400">{item.name}</span>
-              )}
-              {canUnlink && (
+        <>
+          {isLoadingError && (
+            <div className="space-y-1">
+              <p role="alert" className="text-xs text-gray-500">
+                結んだプロジェクトを読み込めませんでした
+              </p>
+              {onReload && (
                 <button
                   type="button"
-                  aria-label={`${item.name}を外す`}
-                  disabled={item.pending}
-                  onClick={() => void onUnlink?.(item.id)}
-                  className="ml-auto p-1 rounded text-gray-400 hover:text-gray-700 hover:bg-gray-100 transition-colors flex-shrink-0 disabled:opacity-50 disabled:hover:bg-transparent disabled:cursor-default"
+                  onClick={onReload}
+                  className="text-xs text-gray-500 underline underline-offset-2 hover:text-gray-900"
                 >
-                  <XIcon />
+                  もう一度読み込む
                 </button>
               )}
-            </li>
-          ))}
-        </ul>
+            </div>
+          )}
+          {items.length === 0 ? (
+            !isLoadingError && <p className="text-xs text-gray-400">結んだプロジェクトはまだありません</p>
+          ) : (
+            <ul className="space-y-1">
+              {items.map((item) => (
+                <li key={item.id} data-testid={`crm-account-project-row-${item.id}`} className="flex items-center gap-2 min-w-0">
+                  {item.href ? (
+                    <Link href={item.href} className="min-w-0 truncate text-sm text-indigo-ink hover:underline underline-offset-2">
+                      {item.name}
+                    </Link>
+                  ) : (
+                    <span className="min-w-0 truncate text-sm text-gray-400">{item.name}</span>
+                  )}
+                  {canUnlink && (
+                    <button
+                      type="button"
+                      aria-label={`${item.name}を外す`}
+                      disabled={item.pending}
+                      onClick={() => void onUnlink?.(item.id)}
+                      className="ml-auto p-1 rounded text-gray-400 hover:text-gray-700 hover:bg-gray-100 transition-colors flex-shrink-0 disabled:opacity-50 disabled:hover:bg-transparent disabled:cursor-default"
+                    >
+                      <XIcon />
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
       )}
 
       {canCreate && create && (

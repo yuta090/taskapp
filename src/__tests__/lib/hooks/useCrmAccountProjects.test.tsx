@@ -862,6 +862,30 @@ describe('useCrmAccountProjects — 一覧を一度も読めていない間は�
     expect(screen.queryByText('結んだプロジェクトはまだありません')).toBeNull()
   })
 
+  it('初回の取得が終わる前に結ぶと、INSERT の応答待ちの間も、応答待ちの行と「読み込めませんでした」（＋もう一度読み込む）が両方出る', async () => {
+    const firstRead = deferred()
+    const insertHold = deferred()
+    const mock = makeSupabaseMock((call) => (isRead(call) ? firstRead.promise : insertHold.promise))
+    mocks.client = mock.client
+    const apiRef = mountSection(newClient())
+    await waitFor(() => expect(mock.calls.filter(isRead).length).toBe(1))
+
+    let linking: Promise<void> | undefined
+    await act(async () => { linking = apiRef.current!.linkProject('proj-new').catch(() => {}) })
+    await waitFor(() => expect(mock.calls.some((c) => hasOp(c, 'insert'))).toBe(true))
+
+    expect(apiRef.current!.links.map((r) => r.project_space_id)).toEqual(['proj-new'])
+    expect(apiRef.current!.isLoadingError).toBe(true)
+    expect(screen.getByText('proj-new')).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent('結んだプロジェクトを読み込めませんでした')
+    expect(screen.getByRole('button', { name: 'もう一度読み込む' })).toBeInTheDocument()
+    expect(screen.queryByText('結んだプロジェクトはまだありません')).toBeNull()
+
+    insertHold.resolve({ data: null, error: { code: '42501', message: 'rls' } })
+    firstRead.resolve({ data: [], error: null })
+    await act(async () => { await linking })
+  })
+
   it('サーバーから一度も読めていない一覧は、取り消しのあとの再取得の間も「まだありません」を出さない（取得中は読み込み中）', async () => {
     const hold = deferred()
     let holdReads = false
