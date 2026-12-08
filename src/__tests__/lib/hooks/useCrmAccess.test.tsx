@@ -70,11 +70,74 @@ describe('useCrmAccessMine — 自分のチェック', () => {
     expect(eqs).toContainEqual(['user_id', 'user-me'])
   })
 
+  it('1,000 件を超えるチェックも、space_id のカーソルで全件読む（2 ページ目の営業 space も rows に入る）', async () => {
+    const all = Array.from({ length: 1001 }, (_, i) => ({ space_id: `sp-${String(i).padStart(4, '0')}`, can_write: i === 1000 }))
+    // 本物の PostgREST と同じく、並びの指定に従い、gt と limit に答える（limit が無ければ 1,000 件で切る）
+    const mock = setup((call) => {
+      const after = opArgs(call, 'gt')?.[1] as string | undefined
+      const limit = (opArgs(call, 'limit')?.[0] as number | undefined) ?? 1000
+      const rows = all.filter((r) => after === undefined || r.space_id > after).slice(0, Math.min(limit, 1000))
+      return { data: rows, error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccessMine(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.rows).toHaveLength(1001))
+    expect(mock.calls).toHaveLength(2)
+    expect(opArgs(mock.calls[1], 'gt')).toEqual(['space_id', 'sp-0999'])
+    expect(opArgs(mock.calls[0], 'order')?.[0]).toBe('space_id')
+    expect(selectMyAccess(result.current.rows, 'sp-1000')).toEqual({ canRead: true, canWrite: true })
+  })
+
+  it('途中のページが失敗したら、読めたところまでを返さず取得が失敗する', async () => {
+    const first = Array.from({ length: 1000 }, (_, i) => ({ space_id: `sp-${String(i).padStart(4, '0')}`, can_write: false }))
+    setup((call) => (opArgs(call, 'gt') ? { data: null, error: { code: '', message: 'down' } } : { data: first, error: null }))
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccessMine(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.isError).toBe(true))
+    expect(result.current.rows).toHaveLength(0)
+  })
+
   it('許可されていない組織では取りに行かない（enabled=false）', () => {
     const mock = setup(() => ({ data: [], error: null }))
     const qc = newClient()
     renderHook(() => useCrmAccessMine(ORG, { enabled: false }), { wrapper: wrap(qc) })
     expect(mock.calls).toHaveLength(0)
+  })
+
+  it('取り直しが失敗したら、前回の rows を残したまま isError になる（再び取れたら戻る）', async () => {
+    let fail = false
+    setup(() => (fail ? { data: null, error: { code: '', message: 'down' } } : { data: [{ space_id: SPACE, can_write: true }], error: null }))
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccessMine(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.rows).toHaveLength(1))
+    expect(result.current.isError).toBe(false)
+
+    fail = true
+    await act(async () => { await result.current.refetch() })
+    await waitFor(() => expect(result.current.isError).toBe(true))
+    expect(result.current.rows).toHaveLength(1)
+
+    fail = false
+    await act(async () => { await result.current.refetch() })
+    await waitFor(() => expect(result.current.isError).toBe(false))
+  })
+
+  it('最後に取れた時刻（dataUpdatedAt）を返す。取れる前は 0', async () => {
+    setup(() => ({ data: [{ space_id: SPACE, can_write: true }], error: null }))
+    const qc = newClient()
+    const before = Date.now()
+    const { result } = renderHook(() => useCrmAccessMine(ORG), { wrapper: wrap(qc) })
+    expect(result.current.dataUpdatedAt).toBe(0)
+    await waitFor(() => expect(result.current.rows).toHaveLength(1))
+    expect(result.current.dataUpdatedAt).toBeGreaterThanOrEqual(before)
+  })
+
+  it('refreshOnOpen なら、開いたとき（キャッシュが新しくても）取り直す', async () => {
+    const mock = setup(() => ({ data: [{ space_id: SPACE, can_write: true }], error: null }))
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+    qc.setQueryData(crmQueryKeys.accessMine(ORG), [{ space_id: SPACE, can_write: true }])
+    renderHook(() => useCrmAccessMine(ORG, { refreshOnOpen: true }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
   })
 
   it('キャッシュがあれば isPending にならず、すぐ値を返す', () => {

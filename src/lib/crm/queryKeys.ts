@@ -19,6 +19,9 @@ export const OPPORTUNITIES_KEY_VERSION = 'v1'
 /** 商談の責任者の一覧の形が変わったら上げる */
 export const OPPORTUNITY_CONTACT_ROLES_KEY_VERSION = 'v1'
 
+/** 取引先とプロジェクトの結びつきの一覧（取引先ごと・組織ごと）の形が変わったら上げる */
+export const ACCOUNT_PROJECTS_KEY_VERSION = 'v1'
+
 /**
  * 商談のフェーズの一覧の形が変わったら上げる。
  * v2: 同じ順位の行を order by sort_order, api_name で読むようにした（v1 は api_name を見ずに入れた、DB と違う並びが残りうる）
@@ -87,6 +90,22 @@ export const crmQueryKeys = {
   /** 1 つの商談の責任者（商談を開いたときだけ読む。商談ごとに別のキー） */
   opportunityContactRoles: (spaceId: string, opportunityId: string) =>
     ['crm', 'opportunity-contact-roles', spaceId, opportunityId, OPPORTUNITY_CONTACT_ROLES_KEY_VERSION] as const,
+  /** space の取引先とプロジェクトの結びつきのキーの先頭（取引先ごとのキーをまとめて無効にするとき） */
+  accountProjectsAll: (spaceId: string) => ['crm', 'account-projects', spaceId] as const,
+  /** 1 つの取引先のプロジェクトの結びつき（取引先・商談を開いたときだけ読む。取引先ごとに別のキー） */
+  accountProjects: (spaceId: string, accountId: string) =>
+    ['crm', 'account-projects', spaceId, accountId, ACCOUNT_PROJECTS_KEY_VERSION] as const,
+  /**
+   * LeftNav が読む結びつきのキーの先頭（組織ごと。取引先の改名・削除のあと、プロジェクトごとのキーをまとめて古くする）。
+   * 取引先ごとのキー（2 つ目が 'account-projects'）とは重ならない
+   */
+  accountProjectsByOrg: (orgId: string) => ['crm', 'account-projects-by-org', orgId] as const,
+  /**
+   * LeftNav が、展開中のプロジェクト 1 件の下に「取引先: 〇〇」を出すために読む結びつき（組織・プロジェクトごと）。
+   * 読める行だけ返る（営業の画面を読めない人には RLS で 0 件）。IDB には載せない（QueryProvider）
+   */
+  accountProjectsByProject: (orgId: string, projectSpaceId: string) =>
+    ['crm', 'account-projects-by-org', orgId, projectSpaceId, ACCOUNT_PROJECTS_KEY_VERSION] as const,
   /** space の商談のフェーズ（全件・無効なものも含む。数は 10 前後なのでページ分けしない） */
   opportunityStages: (spaceId: string) => ['crm', 'opportunity-stages', spaceId, OPPORTUNITY_STAGES_KEY_VERSION] as const,
   /** space の活動（ToDo・全件）。商談・取引先・責任者の Inspector の「活動」の節もここから絞る（画面ごとに取り直さない） */

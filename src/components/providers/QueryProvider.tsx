@@ -65,12 +65,20 @@ function makeQueryClient() {
   })
 }
 
+// 取引先とプロジェクトの結びつき（['crm', 'account-projects', …]＝取引先ごと・['crm', 'account-projects-by-org', …]＝LeftNav 用）は
+// 載せず、復元もしない。営業の閲覧権限を外された人に、保存済みの取引先名と営業 space の id 入りのリンクを、
+// 取り直しが返る前（失敗すれば残り続ける）に出してしまうため。今のセッションで RLS を通った取得結果だけを出す
+function isNeverPersistedCrmKey(queryKey: readonly unknown[]): boolean {
+  return queryKey[0] === 'crm' && (queryKey[1] === 'account-projects' || queryKey[1] === 'account-projects-by-org')
+}
+
 // ['currentUser'] carries PII (email, etc.) and must never be written to
 // IDB. It's cheap to re-derive on every load via `restoreClient`'s
 // `getSession()` seed below, so persistence buys us nothing for it but adds
 // a place PII could linger on disk.
 function shouldDehydrateQuery(query: Query): boolean {
   if (query.queryKey[0] === 'currentUser') return false
+  if (isNeverPersistedCrmKey(query.queryKey)) return false
   // ファイル→表ビューの変換済み表(最大4MBのCSV由来)は IDB に載せない。再取得は安いが
   // 永続化すると IDB が肥大し、他クエリの restore まで遅くなる。
   if (query.queryKey[0] === 'fileTable') return false
@@ -263,11 +271,13 @@ function makeIdbPersister(
         ...persisted,
         clientState: {
           ...persisted.clientState,
-          queries: persisted.clientState.queries.map((q) =>
-            NO_REFETCH_ON_RESTORE_KEYS.includes(q.queryKey[0])
-              ? q
-              : { ...q, state: { ...q.state, isInvalidated: true } }
-          ),
+          queries: persisted.clientState.queries
+            .filter((q) => !isNeverPersistedCrmKey(q.queryKey))
+            .map((q) =>
+              NO_REFETCH_ON_RESTORE_KEYS.includes(q.queryKey[0])
+                ? q
+                : { ...q, state: { ...q.state, isInvalidated: true } }
+            ),
         },
       }
     },

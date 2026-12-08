@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { X as XIcon } from '@phosphor-icons/react'
 import { AccountPicker } from '@/components/crm/AccountPicker'
+import { AccountProjectsSection, type AccountProjectsSectionData } from '@/components/crm/AccountProjectsSection'
 import { ActivitySection, type ActivitySectionData } from '@/components/crm/ActivitySection'
 import { CustomFieldsSection, type CustomFieldsSectionData } from '@/components/crm/CustomFieldsSection'
 import { ContactRolesSection, type ContactRolesSectionData } from '@/components/crm/ContactRolesSection'
@@ -36,6 +37,8 @@ interface OpportunityInspectorProps {
   onOpenAccount: (accountId: string) => void
   /** 責任者（SF の OpportunityContactRole）の節。渡さなければ出さない */
   contactRolesSection?: ContactRolesSectionData
+  /** プロジェクト（商談の取引先に結んだプロジェクト）の節。一覧と「プロジェクトを作る」。渡さなければ出さない */
+  projectsSection?: AccountProjectsSectionData
   /** 活動（ToDo）の節。渡さなければ出さない */
   activitySection?: ActivitySectionData
   /** その他の項目（カスタム項目）の節。渡さなければ出さない */
@@ -64,6 +67,7 @@ export function OpportunityInspector({
   onClose,
   onOpenAccount,
   contactRolesSection,
+  projectsSection,
   activitySection,
   customFieldsSection,
   back,
@@ -279,6 +283,8 @@ export function OpportunityInspector({
         {contactRolesSection && (
           <ContactRolesSection {...contactRolesSection} accountId={opportunity.account_id} canEdit={canEdit} />
         )}
+
+        {projectsSection && <AccountProjectsSection {...projectsSection} canEdit={canEdit} />}
 
         {customFieldsSection && <CustomFieldsSection {...customFieldsSection} canEdit={canEdit} />}
 

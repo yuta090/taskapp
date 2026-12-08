@@ -1901,6 +1901,32 @@ export interface Database {
           is_primary?: boolean
         }
       }
+      crm_account_projects: {
+        Row: {
+          id: string
+          /** 営業の space（取引先のある space） */
+          space_id: string
+          org_id: string
+          created_by: string | null
+          updated_by: string | null
+          created_at: string
+          updated_at: string
+          /** 取引先（同じ space の crm_accounts の id）。取引先を消すと、この行も消える */
+          account_id: string
+          /** 結ぶ納品プロジェクトの space（同じ組織の別の space。営業の space 自身は不可）。結ぶ人が社内メンバーであること */
+          project_space_id: string
+        }
+        // クライアントが書けない列: created_by / updated_by / created_at / updated_at（DB が入れる）。
+        // 結び直しは外して付け直す（update の権限は付けていない）
+        Insert: {
+          id?: string
+          space_id: string
+          org_id: string
+          account_id: string
+          project_space_id: string
+        }
+        Update: Record<string, never>
+      }
       crm_task_statuses: {
         Row: {
           id: string
@@ -2532,6 +2558,8 @@ export type CrmOpportunityUpdate = Tables['crm_opportunities']['Update']
 export type CrmOpportunityContactRole = Tables['crm_opportunity_contact_roles']['Row']
 export type CrmOpportunityContactRoleInsert = Tables['crm_opportunity_contact_roles']['Insert']
 export type CrmOpportunityContactRoleUpdate = Tables['crm_opportunity_contact_roles']['Update']
+export type CrmAccountProject = Tables['crm_account_projects']['Row']
+export type CrmAccountProjectInsert = Tables['crm_account_projects']['Insert']
 export type CrmTaskStatus = Tables['crm_task_statuses']['Row']
 export type CrmCustomFieldDef = Tables['crm_custom_field_defs']['Row']
 export type CrmSavedView = Tables['crm_saved_views']['Row']

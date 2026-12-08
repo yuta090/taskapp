@@ -5,7 +5,11 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { getCachedUser } from '@/lib/supabase/cached-auth'
+import { readAllByCursor } from '@/lib/supabase/cursorPages'
+import { TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { beginSelfAccessChange, endSelfAccessChange, releaseSelfAccessHold } from '@/lib/crm/accountProjectsStore'
+import { getFetchTracker } from '@/lib/crm/fetchTracker'
 import type { CrmAccessLevel } from '@/lib/crm/access'
 
 /** 自分のチェック 1 行（組織内のすべての space ぶんを 1 回で取る） */
@@ -70,18 +74,26 @@ export function useCrmAccessMine(
   if (supabaseRef.current == null) supabaseRef.current = createClient()
   const supabase = supabaseRef.current as unknown as SupabaseClient
 
-  const { data, isPending, isLoadingError, fetchStatus, refetch } = useQuery<CrmMyAccessRow[]>({
+  const { data, dataUpdatedAt, isPending, isLoadingError, isError, fetchStatus, refetch } = useQuery<CrmMyAccessRow[]>({
     queryKey: crmQueryKeys.accessMine(orgId ?? ''),
     queryFn: async () => {
       const { user } = await getCachedUser(supabase)
       if (!user) throw new Error('ログインが必要です')
-      const { data: rows, error } = await supabase
-        .from('crm_space_access')
-        .select('space_id, can_write')
-        .eq('org_id', orgId)
-        .eq('user_id', user.id)
-      if (error) throw error
-      return (rows ?? []) as CrmMyAccessRow[]
+      // PostgREST の 1,000 件の上限で切れないよう、space_id のカーソルで全件読む（主キーが (space_id, user_id) で、user_id を絞るので space_id は一意）
+      const fetchPage = async (after: string | null) => {
+        let query = supabase
+          .from('crm_space_access')
+          .select('space_id, can_write')
+          .eq('org_id', orgId)
+          .eq('user_id', user.id)
+          .order('space_id', { ascending: true })
+          .limit(TASKS_PAGE_SIZE)
+        if (after !== null) query = query.gt('space_id', after)
+        const { data: rows, error } = await query
+        if (error) throw error
+        return (rows ?? []) as CrmMyAccessRow[]
+      }
+      return readAllByCursor<CrmMyAccessRow>(fetchPage, (r) => r.space_id)
     },
     enabled: !!orgId && enabled,
     ...(refreshOnOpen
@@ -103,6 +115,16 @@ export function useCrmAccessMine(
     /** 取得の最中（通信している間）だけ true */
     isFetching: fetchStatus === 'fetching',
     isLoadingError,
+    /**
+     * 直近の取得が失敗している間は true（取り直しの失敗も含む。そのときも前回の rows は残る）。
+     * 権限を伏せる側（LeftNav の取引先の行）は、これが true の間は rows を信じない。次に取れたら false に戻る
+     */
+    isError,
+    /**
+     * 最後に取れた（成功した）時刻（ms）。取れる前は 0。「開いたあとの確認が成功したか」の判定に使う
+     * （確認中・オフラインで止まっている間は前回の時刻のまま）
+     */
+    dataUpdatedAt,
     /** 取り直す（成功・失敗の結果を返す）。開いたあとに 1 回取れたかの確認に使う */
     refetch,
   }
@@ -164,6 +186,29 @@ export function useCrmSpaceAccess({ spaceId, orgId, meId, enabled = true }: Spac
     [queryClient, spaceId, orgId, meId]
   )
 
+  /**
+   * 自分の権限を変えた（成功・失敗とも）あとの確認し直し。先に始まっていた権限の取得（変える前の値）は取り消し、
+   * そのあとに始まる取得が成功するまで、LeftNav はこの space の取引先の行を伏せる（ストアの印。取得が成功すれば外れる）
+   */
+  const recheckMine = useCallback(async (): Promise<void> => {
+    await queryClient.cancelQueries({ queryKey: mineKey, exact: true })
+    const tracker = getFetchTracker(queryClient)
+    const epoch = tracker.seq()
+    endSelfAccessChange(queryClient, spaceId, epoch)
+    // 取り直せない query（誰も読んでいない・無効）は触らない（queryFn が無い query を取りに行くとエラーが残る）。
+    // 取り直しの完了は待たない（設定の操作を止めない）。成功したら伏せる印を外す
+    void queryClient
+      .refetchQueries(
+        { queryKey: mineKey, exact: true, predicate: (q) => !!q.options.queryFn && !q.isDisabled() },
+        { cancelRefetch: true }
+      )
+      .then(() => {
+        const hash = queryClient.getQueryCache().find({ queryKey: mineKey, exact: true })?.queryHash
+        const done = hash ? tracker.settled(hash) : undefined
+        if (done?.ok && done.start > epoch) releaseSelfAccessHold(queryClient, spaceId, epoch)
+      })
+  }, [queryClient, mineKey, spaceId])
+
   const setLevel = useCallback(
     async (userId: string, next: CrmAccessLevel): Promise<void> => {
       const previous = queryClient.getQueryData<CrmAccessRow[]>(spaceKey)?.find((r) => r.user_id === userId) ?? null
@@ -172,23 +217,30 @@ export function useCrmSpaceAccess({ spaceId, orgId, meId, enabled = true }: Spac
 
       const nextRow: CrmAccessRow | null =
         next === 'none' ? null : { space_id: spaceId, org_id: orgId, user_id: userId, can_write: next === 'write' }
-      writeRow(userId, nextRow)
+      // 自分の権限を変える間は、LeftNav の取引先の行を伏せる（変える前に始まった権限の取得が、変えたあとに届いても出さない）
+      const isSelf = !!meId && userId === meId
+      if (isSelf) beginSelfAccessChange(queryClient, spaceId)
+      try {
+        writeRow(userId, nextRow)
 
-      const table = supabase.from('crm_space_access')
-      const result =
-        next === 'none'
-          ? await table.delete().eq('space_id', spaceId).eq('user_id', userId)
-          : previous
-            ? await table.update({ can_write: next === 'write' }).eq('space_id', spaceId).eq('user_id', userId)
-            : await table.insert({ space_id: spaceId, org_id: orgId, user_id: userId, can_write: next === 'write' })
+        const table = supabase.from('crm_space_access')
+        const result =
+          next === 'none'
+            ? await table.delete().eq('space_id', spaceId).eq('user_id', userId)
+            : previous
+              ? await table.update({ can_write: next === 'write' }).eq('space_id', spaceId).eq('user_id', userId)
+              : await table.insert({ space_id: spaceId, org_id: orgId, user_id: userId, can_write: next === 'write' })
 
-      if (result.error) {
-        writeRow(userId, previous)
-        throw errorOf(result.error, 'チェックを変えられませんでした')
+        if (result.error) {
+          writeRow(userId, previous)
+          throw errorOf(result.error, 'チェックを変えられませんでした')
+        }
+      } finally {
+        if (isSelf) await recheckMine()
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [queryClient, spaceId, orgId, supabase, writeRow]
+    [queryClient, spaceId, orgId, meId, supabase, writeRow, recheckMine]
   )
 
   /** 営業機能を使い始める（rpc_crm_enable_space）。自分に編集のチェックが付く */

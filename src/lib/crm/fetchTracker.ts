@@ -33,9 +33,17 @@ export interface FetchTracker {
   subscribe(listener: () => void): () => void
 }
 
-/** 追跡するのは、確認に使う権限（mine）とプロジェクト情報（crossSpaces）のキーだけ（ほかの query の結果は持たない） */
+/**
+ * 追跡するのは、確認に使う権限（mine）・プロジェクト情報（crossSpaces）・LeftNav が読む対応表（組織・プロジェクトごと）のキーだけ
+ * （ほかの query の結果は持たない）
+ */
 function isTrackedKey(queryKey: QueryKey): boolean {
-  return queryKey[0] === 'crm' && ((queryKey[1] === 'access' && queryKey[2] === 'mine') || queryKey[1] === crmQueryKeys.crossSpacesAll[1])
+  return (
+    queryKey[0] === 'crm' &&
+    ((queryKey[1] === 'access' && queryKey[2] === 'mine') ||
+      queryKey[1] === crmQueryKeys.crossSpacesAll[1] ||
+      queryKey[1] === crmQueryKeys.accountProjectsByOrg('')[1])
+  )
 }
 
 const trackers = new WeakMap<QueryClient, FetchTracker>()

@@ -426,3 +426,65 @@ describe('OpportunityInspector — その他の項目', () => {
     expect(screen.queryByRole('region', { name: 'その他の項目' })).toBeNull()
   })
 })
+
+describe('OpportunityInspector — プロジェクト', () => {
+  const projectsSection = (disabledReason: string | null = null) => ({
+    items: [{ id: 'l1', name: '開発 A', href: '/o1/project/p1' }],
+    create: { accountId: 'a1', initialName: '基幹刷新', disabledReason, onCreate: vi.fn().mockResolvedValue(null) },
+  })
+
+  it('取引先に結んだプロジェクトの一覧と「プロジェクトを作る」を出す（商談の名前が初期値）。結ぶ・外すは出さない', () => {
+    const section = projectsSection()
+    setup({ projectsSection: section })
+    expect(screen.getByRole('region', { name: 'プロジェクト' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: '開発 A' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'プロジェクトを結ぶ' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '開発 Aを外す' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    expect(screen.getByRole('textbox', { name: 'プロジェクト名' })).toHaveValue('基幹刷新')
+  })
+
+  it('取引先が空のときは作れず、理由を出す', () => {
+    setup({ projectsSection: projectsSection('取引先を決めると、プロジェクトを作れます') })
+    expect(screen.getByRole('button', { name: 'プロジェクトを作る' })).toBeDisabled()
+    expect(screen.getByText('取引先を決めると、プロジェクトを作れます')).toBeInTheDocument()
+  })
+
+  it('取引先 A で作れたが結べなかったあと、商談の取引先を B に変えたら、「結び直す」は消える（A 向けのプロジェクトを B に結ばない）', async () => {
+    const created = { id: 'p9', name: '導入 A' }
+    const onCreate = vi.fn().mockResolvedValue({ message: '結べませんでした', created })
+    const section = (accountId: string | null) => ({
+      items: [],
+      create: { accountId, initialName: '基幹刷新', disabledReason: accountId ? null : '取引先を決めると、プロジェクトを作れます', onCreate },
+    })
+    const view = setup({ projectsSection: section('a1') })
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    fireEvent.click(screen.getByRole('button', { name: '作る' }))
+    expect(await screen.findByRole('button', { name: '結び直す' })).toBeInTheDocument()
+    onCreate.mockClear()
+
+    view.rerender(
+      <OpportunityInspector
+        opportunity={{ ...opportunity, account_id: 'a2' }}
+        stages={stages}
+        accounts={accounts}
+        owners={owners}
+        canEdit
+        canDelete
+        {...handlers}
+        projectsSection={section('a2')}
+      />
+    )
+    expect(screen.queryByRole('button', { name: '結び直す' })).toBeNull()
+    expect(screen.queryByRole('textbox', { name: 'プロジェクト名' })).toBeNull()
+    expect(onCreate).not.toHaveBeenCalled()
+  })
+
+  it('見るだけの人には作るを出さない。渡さなければ節ごと出さない', () => {
+    const { unmount } = setup({ projectsSection: projectsSection(), canEdit: false, canDelete: false })
+    expect(screen.queryByRole('button', { name: 'プロジェクトを作る' })).toBeNull()
+    unmount()
+    setup()
+    expect(screen.queryByRole('region', { name: 'プロジェクト' })).toBeNull()
+  })
+})
