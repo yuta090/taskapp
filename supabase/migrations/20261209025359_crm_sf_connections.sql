@@ -19,7 +19,7 @@
 --   refresh_token_encrypted は authenticated に grant しない（select * も 42501 になる）。
 --   トークンの列を返す definer 関数・ビューは作らない。Realtime の publication に入れない。
 --   change_log では列名が encrypted で終わるので [redacted] になる。
---   token_version・refresh_lock_until（Refresh Token Rotation の世代番号と借りの期限）も authenticated に grant しない。
+--   conn_id・token_version・refresh_lock_until・refresh_lock_owner（接続の識別子・Refresh Token Rotation の世代番号・借りの期限と持ち主）も authenticated に grant しない。
 --
 -- 冪等: create table if not exists・add column if not exists・制約は名前つき・crm_attach と grant は毎回やり直す。
 -- 当て方: 新しい表を作るだけ。既存の表・行は変えない。migration とコードの順番は問わない（コードが先でも表が無いだけ）。
@@ -75,11 +75,45 @@ create table if not exists public.crm_sf_connections (
 );
 
 -- Salesforce の External Client App は Refresh Token Rotation が必須。古い refresh token を再利用すると最新のものまで失効する。
+-- conn_id: 行を作るたびに新しく発行する識別子。切断のあとに作り直した行は token_version が 1 に戻るので、
+--   条件付きの書き込みは conn_id と token_version の両方で絞る（つなぎ直しの update では conn_id を変えない）。
 -- token_version: トークンを書き換えるたびに 1 増やす世代番号（暗号文を比較条件にしないため）。
--- refresh_lock_until: 更新を送る前に取る「借り」の期限（同じ接続の更新を 1 本に絞る）。
--- どちらも authenticated に grant しない（下の列指定の grant に入れない）。
+-- refresh_lock_until / refresh_lock_owner: 更新を送る前に取る「借り」の期限と持ち主（同じ接続の更新を 1 本に絞る）。
+-- どれも authenticated に grant しない（下の列指定の grant に入れない）。
+alter table public.crm_sf_connections add column if not exists conn_id uuid not null default gen_random_uuid();
 alter table public.crm_sf_connections add column if not exists token_version bigint not null default 1;
 alter table public.crm_sf_connections add column if not exists refresh_lock_until timestamptz;
+alter table public.crm_sf_connections add column if not exists refresh_lock_owner uuid;
+
+-- 更新の「借り」を取る。期限は DB の now() で判定する（アプリの時計に依らない）。取れたら true。
+-- service role のルートだけが呼ぶ。
+create or replace function public.crm_sf_acquire_refresh_lock(
+  p_space uuid, p_conn uuid, p_version bigint, p_owner uuid, p_seconds int
+) returns boolean
+language plpgsql
+security invoker
+set search_path = public, pg_temp
+as $$
+declare
+  n int;
+begin
+  if p_owner is null or p_seconds is null or p_seconds < 1 or p_seconds > 300 then
+    raise exception 'invalid lock arguments';
+  end if;
+  update public.crm_sf_connections
+     set refresh_lock_until = now() + make_interval(secs => p_seconds),
+         refresh_lock_owner = p_owner
+   where space_id = p_space
+     and conn_id = p_conn
+     and token_version = p_version
+     and status = 'active'
+     and (refresh_lock_until is null or refresh_lock_until < now());
+  get diagnostics n = row_count;
+  return n = 1;
+end;
+$$;
+revoke all on function public.crm_sf_acquire_refresh_lock(uuid, uuid, bigint, uuid, int) from public, anon, authenticated;
+grant execute on function public.crm_sf_acquire_refresh_lock(uuid, uuid, bigint, uuid, int) to service_role;
 
 comment on table public.crm_sf_connections is
   'CRM の Salesforce の接続（space ごとに 1 行）。refresh_token_encrypted は authenticated に grant しない。書くのは service role のルートだけ';

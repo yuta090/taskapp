@@ -8,7 +8,7 @@
 --
 -- 節:
 --   1) 準備（チェックの行・接続・人の対応）
---   2) 列の権限（refresh_token_encrypted・token_version・refresh_lock_until は authenticated が読めない。select * も 42501）
+--   2) 列の権限（refresh_token_encrypted・conn_id・token_version・refresh_lock_until・refresh_lock_owner は authenticated が読めない。select * も 42501）
 --   3) 役割 × 操作の表（読める人だけ select・authenticated は書けない・service_role は書ける）
 --   4) 制約（形・許可するホスト・status・token）
 --   5) unique (org_id, sf_org_id)・space_id が主キー・crm_touch
@@ -165,6 +165,44 @@ select test.check('col_version_cas_stale', test.as('service_role', null,
   'update public.crm_sf_connections set token_version = token_version + 1 where space_id = ''b1000000-0000-0000-0000-000000000001'' and token_version = 1'), 'rows:0');
 select test.check('col_version_cas_reset', test.as('service_role', null,
   'update public.crm_sf_connections set token_version = 1, refresh_lock_until = null where space_id = ''b1000000-0000-0000-0000-000000000001'''), 'rows:1');
+-- 接続の識別子と借りの持ち主。authenticated には読ませない
+select test.check('col_connid_select_wr', test.as('authenticated', :'wr', 'select conn_id from public.crm_sf_connections'), 'error:42501');
+select test.check('col_owner_select_wr', test.as('authenticated', :'wr', 'select refresh_lock_owner from public.crm_sf_connections'), 'error:42501');
+select test.check('col_connid_exists', (select coalesce(string_agg(a.attname || ':' || format_type(a.atttypid, a.atttypmod) || ':' || a.attnotnull::text || ':' || (d.adbin is not null)::text, ',' order by a.attname), '')
+  from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+  where a.attrelid = to_regclass('public.crm_sf_connections') and a.attname in ('conn_id', 'refresh_lock_owner') and not a.attisdropped),
+  'conn_id:uuid:true:true,refresh_lock_owner:uuid:false:false');
+select test.check('col_connid_set_s1', test.pg('select (conn_id is not null)::text from public.crm_sf_connections where space_id = ''b1000000-0000-0000-0000-000000000001'''), 'true');
+
+-- 借りを取る関数。service role だけが実行でき、期限は DB の now() で判定する
+select test.check('lockfn_priv_authenticated', (select has_function_privilege('authenticated', 'public.crm_sf_acquire_refresh_lock(uuid,uuid,bigint,uuid,int)', 'execute')::text), 'false');
+select test.check('lockfn_priv_anon', (select has_function_privilege('anon', 'public.crm_sf_acquire_refresh_lock(uuid,uuid,bigint,uuid,int)', 'execute')::text), 'false');
+select test.check('lockfn_priv_service', (select has_function_privilege('service_role', 'public.crm_sf_acquire_refresh_lock(uuid,uuid,bigint,uuid,int)', 'execute')::text), 'true');
+select test.check('lockfn_call_authenticated', test.as('authenticated', :'wr',
+  'select public.crm_sf_acquire_refresh_lock(''b1000000-0000-0000-0000-000000000001'', gen_random_uuid(), 1, gen_random_uuid(), 30)::text'), 'error:42501');
+select test.check('lockfn_call_anon', test.as('anon', null,
+  'select public.crm_sf_acquire_refresh_lock(''b1000000-0000-0000-0000-000000000001'', gen_random_uuid(), 1, gen_random_uuid(), 30)::text'), 'error:42501');
+select test.check('lockfn_first_owner', test.as('service_role', null,
+  'select public.crm_sf_acquire_refresh_lock(''b1000000-0000-0000-0000-000000000001'', (select conn_id from public.crm_sf_connections where space_id = ''b1000000-0000-0000-0000-000000000001''), 1, ''aaaaaaaa-0000-4000-8000-000000000001'', 30)::text'), 'true');
+select test.check('lockfn_second_owner_blocked', test.as('service_role', null,
+  'select public.crm_sf_acquire_refresh_lock(''b1000000-0000-0000-0000-000000000001'', (select conn_id from public.crm_sf_connections where space_id = ''b1000000-0000-0000-0000-000000000001''), 1, ''aaaaaaaa-0000-4000-8000-000000000002'', 30)::text'), 'false');
+select test.check('lockfn_owner_saved', test.pg('select refresh_lock_owner::text from public.crm_sf_connections where space_id = ''b1000000-0000-0000-0000-000000000001'''), 'aaaaaaaa-0000-4000-8000-000000000001');
+select test.check('lockfn_expiry_in_db_time', test.pg('select (refresh_lock_until > now() + interval ''20 seconds'' and refresh_lock_until <= now() + interval ''31 seconds'')::text from public.crm_sf_connections where space_id = ''b1000000-0000-0000-0000-000000000001'''), 'true');
+select test.check('lockfn_expire_it', test.as('service_role', null,
+  'update public.crm_sf_connections set refresh_lock_until = now() - interval ''1 second'' where space_id = ''b1000000-0000-0000-0000-000000000001'''), 'rows:1');
+select test.check('lockfn_after_expiry', test.as('service_role', null,
+  'select public.crm_sf_acquire_refresh_lock(''b1000000-0000-0000-0000-000000000001'', (select conn_id from public.crm_sf_connections where space_id = ''b1000000-0000-0000-0000-000000000001''), 1, ''aaaaaaaa-0000-4000-8000-000000000002'', 30)::text'), 'true');
+select test.check('lockfn_wrong_conn', test.as('service_role', null,
+  'select public.crm_sf_acquire_refresh_lock(''b1000000-0000-0000-0000-000000000001'', gen_random_uuid(), 1, ''aaaaaaaa-0000-4000-8000-000000000003'', 30)::text'), 'false');
+select test.check('lockfn_wrong_version', test.as('service_role', null,
+  'select public.crm_sf_acquire_refresh_lock(''b1000000-0000-0000-0000-000000000001'', (select conn_id from public.crm_sf_connections where space_id = ''b1000000-0000-0000-0000-000000000001''), 2, ''aaaaaaaa-0000-4000-8000-000000000003'', 30)::text'), 'false');
+select test.check('lockfn_bad_seconds', test.as('service_role', null,
+  'select public.crm_sf_acquire_refresh_lock(''b1000000-0000-0000-0000-000000000001'', gen_random_uuid(), 1, ''aaaaaaaa-0000-4000-8000-000000000003'', 0)::text'), 'error:P0001');
+select test.check('lockfn_reset', test.as('service_role', null,
+  'update public.crm_sf_connections set refresh_lock_until = null, refresh_lock_owner = null where space_id = ''b1000000-0000-0000-0000-000000000001'''), 'rows:1');
+-- 同じ conn_id でも、作り直した行（別の conn_id）には効かない
+select test.check('connid_delete_other_conn', test.as('service_role', null,
+  'delete from public.crm_sf_connections where space_id = ''b1000000-0000-0000-0000-000000000001'' and conn_id = gen_random_uuid() and token_version = 1'), 'rows:0');
 select test.check('col_select_star_wr', test.as('authenticated', :'wr', 'select count(*) from (select * from public.crm_sf_connections) t'), 'error:42501');
 select test.check('col_select_star_sadm', test.as('authenticated', :'sadm', 'select count(*) from (select * from public.crm_sf_connections) t'), 'error:42501');
 select test.check('col_returning_star_not_reachable', test.as('authenticated', :'wr', 'select to_jsonb(c)::text from public.crm_sf_connections c'), 'error:42501');
@@ -466,6 +504,12 @@ select test.check('tp_conn_version_insert', test.col_priv('authenticated', 'publ
 select test.check('tp_conn_lock_select',    test.col_priv('authenticated', 'public.crm_sf_connections', 'refresh_lock_until', 'select'), 'false');
 select test.check('tp_conn_lock_update',    test.col_priv('authenticated', 'public.crm_sf_connections', 'refresh_lock_until', 'update'), 'false');
 select test.check('tp_conn_lock_insert',    test.col_priv('authenticated', 'public.crm_sf_connections', 'refresh_lock_until', 'insert'), 'false');
+select test.check('tp_conn_connid_select',  test.col_priv('authenticated', 'public.crm_sf_connections', 'conn_id', 'select'), 'false');
+select test.check('tp_conn_connid_update',  test.col_priv('authenticated', 'public.crm_sf_connections', 'conn_id', 'update'), 'false');
+select test.check('tp_conn_connid_insert',  test.col_priv('authenticated', 'public.crm_sf_connections', 'conn_id', 'insert'), 'false');
+select test.check('tp_conn_owner_select',   test.col_priv('authenticated', 'public.crm_sf_connections', 'refresh_lock_owner', 'select'), 'false');
+select test.check('tp_conn_owner_update',   test.col_priv('authenticated', 'public.crm_sf_connections', 'refresh_lock_owner', 'update'), 'false');
+select test.check('tp_conn_owner_insert',   test.col_priv('authenticated', 'public.crm_sf_connections', 'refresh_lock_owner', 'insert'), 'false');
 select test.check('tp_conn_status_select', test.col_priv('authenticated', 'public.crm_sf_connections', 'status', 'select'), 'true');
 select test.check('tp_conn_sf_org_select', test.col_priv('authenticated', 'public.crm_sf_connections', 'sf_org_id', 'select'), 'true');
 select test.check('tp_conn_status_update', test.col_priv('authenticated', 'public.crm_sf_connections', 'status', 'update'), 'false');

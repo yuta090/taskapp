@@ -6,11 +6,14 @@ import {
   disconnectSf,
   getSfAccessToken,
   supabaseSfConnRepo,
+  type SfConnKey,
   type SfConnRepo,
   type SfConnRow,
   type SfDeps,
 } from '@/lib/crm/sf/tokenStore'
 
+const CONN = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+const CONN_NEW = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
 const SPACE = '11111111-1111-4111-8111-111111111111'
 const ORG = '22222222-2222-4222-8222-222222222222'
 const USER = '33333333-3333-4333-8333-333333333333'
@@ -23,24 +26,32 @@ function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 }
 
-/** 手元の表（space ごとに 1 行）。暗号は 'enc:' を付けるだけの代役。借りの期限は行ごとに持つ */
+/** 手元の表（space ごとに 1 行）。暗号は 'enc:' を付けるだけの代役。借りは行ごとに期限（clock の ms）と持ち主を持つ */
+type Lock = { until: number; owner: string } | null
 type MemRepo = SfConnRepo & {
   rows: Map<string, SfConnRow>
-  locks: Map<string, string | null>
+  locks: Map<string, Lock>
+  clock: { now: number }
   insertError?: string
   replaceError?: string
   calls: string[]
 }
 function memRepo(initial?: SfConnRow): MemRepo {
   const rows = new Map<string, SfConnRow>()
-  const locks = new Map<string, string | null>()
+  const locks = new Map<string, Lock>()
   if (initial) {
     rows.set(initial.spaceId, { ...initial })
     locks.set(initial.spaceId, null)
   }
+  /** conn_id と世代番号の両方が合う行 */
+  const hit = (k: SfConnKey) => {
+    const r = rows.get(k.spaceId)
+    return r && r.connId === k.connId && r.tokenVersion === k.version ? r : undefined
+  }
   const repo: MemRepo = {
     rows,
     locks,
+    clock: { now: Date.parse('2026-12-09T00:00:00.000Z') },
     calls: [],
     insertError: undefined,
     replaceError: undefined,
@@ -58,50 +69,48 @@ function memRepo(initial?: SfConnRow): MemRepo {
       locks.set(row.spaceId, null)
       return { error: null }
     },
-    async updateConnection(spaceId: string, sfOrgId: string, version: number, fields: Partial<SfConnRow>) {
-      const r = rows.get(spaceId)
-      if (!r || r.sfOrgId !== sfOrgId || r.tokenVersion !== version) return { count: 0, error: null }
-      rows.set(spaceId, { ...r, ...fields, tokenVersion: version + 1 })
-      locks.set(spaceId, null)
+    async updateConnection(key: SfConnKey, sfOrgId: string, fields: Partial<SfConnRow>) {
+      const r = hit(key)
+      if (!r || r.sfOrgId !== sfOrgId) return { count: 0, error: null }
+      rows.set(key.spaceId, { ...r, ...fields, connId: r.connId, tokenVersion: key.version + 1 })
+      locks.set(key.spaceId, null)
       return { count: 1, error: null }
     },
-    async deleteIfVersion(spaceId: string, version: number) {
-      const r = rows.get(spaceId)
-      if (!r || r.tokenVersion !== version) return { count: 0, error: null }
-      rows.delete(spaceId)
-      locks.delete(spaceId)
+    async deleteConnection(key: SfConnKey) {
+      if (!hit(key)) return { count: 0, error: null }
+      rows.delete(key.spaceId)
+      locks.delete(key.spaceId)
       return { count: 1, error: null }
     },
-    async markNeedsReauth(spaceId: string, version: number, code: string) {
-      const r = rows.get(spaceId)
-      if (!r || r.status !== 'active' || r.tokenVersion !== version) return { count: 0, error: null }
-      rows.set(spaceId, { ...r, status: 'needs_reauth', lastErrorCode: code })
-      locks.set(spaceId, null)
+    async markNeedsReauth(key: SfConnKey, owner: string, code: string) {
+      const r = hit(key)
+      if (!r || r.status !== 'active' || locks.get(key.spaceId)?.owner !== owner) return { count: 0, error: null }
+      rows.set(key.spaceId, { ...r, status: 'needs_reauth', lastErrorCode: code })
+      locks.set(key.spaceId, null)
       return { count: 1, error: null }
     },
-    async acquireRefreshLock(spaceId: string, version: number, untilIso: string, nowIso: string) {
-      repo.calls.push('claim')
-      const r = rows.get(spaceId)
-      const lock = locks.get(spaceId) ?? null
-      if (!r || r.status !== 'active' || r.tokenVersion !== version) return { count: 0, error: null }
-      if (lock !== null && !(lock < nowIso)) return { count: 0, error: null }
-      locks.set(spaceId, untilIso)
+    async acquireRefreshLock(key: SfConnKey, owner: string, seconds: number) {
+      repo.calls.push('acquire')
+      const r = hit(key)
+      const lock = locks.get(key.spaceId) ?? null
+      if (!r || r.status !== 'active') return { count: 0, error: null }
+      if (lock !== null && lock.until >= repo.clock.now) return { count: 0, error: null }
+      locks.set(key.spaceId, { until: repo.clock.now + seconds * 1000, owner })
       return { count: 1, error: null }
     },
-    async replaceToken(spaceId: string, version: number, newEnc: string) {
+    async replaceToken(key: SfConnKey, owner: string, newEnc: string) {
       repo.calls.push('replace')
       if (repo.replaceError) return { count: 0, error: repo.replaceError }
-      const r = rows.get(spaceId)
-      if (!r || r.tokenVersion !== version) return { count: 0, error: null }
-      rows.set(spaceId, { ...r, refreshTokenEncrypted: newEnc, tokenVersion: version + 1 })
-      locks.set(spaceId, null)
+      const r = hit(key)
+      if (!r || locks.get(key.spaceId)?.owner !== owner) return { count: 0, error: null }
+      rows.set(key.spaceId, { ...r, refreshTokenEncrypted: newEnc, tokenVersion: key.version + 1 })
+      locks.set(key.spaceId, null)
       return { count: 1, error: null }
     },
-    async releaseRefreshLock(spaceId: string, version: number) {
+    async releaseRefreshLock(key: SfConnKey, owner: string) {
       repo.calls.push('release')
-      const r = rows.get(spaceId)
-      if (!r || r.tokenVersion !== version) return { count: 0, error: null }
-      locks.set(spaceId, null)
+      if (!hit(key) || locks.get(key.spaceId)?.owner !== owner) return { count: 0, error: null }
+      locks.set(key.spaceId, null)
       return { count: 1, error: null }
     },
   }
@@ -110,6 +119,7 @@ function memRepo(initial?: SfConnRow): MemRepo {
 
 function row(overrides: Partial<SfConnRow> = {}): SfConnRow {
   return {
+    connId: CONN,
     spaceId: SPACE,
     orgId: ORG,
     sfOrgId: SF_ORG,
@@ -258,6 +268,8 @@ describe('saveSfConnection', () => {
     expect(await saveSfConnection(repo, input, deps(f as unknown as typeof fetch))).toEqual({ ok: true })
     expect(repo.rows.get(SPACE)?.refreshTokenEncrypted).toBe('enc:new-rt')
     expect(repo.rows.get(SPACE)?.status).toBe('active')
+    expect(repo.rows.get(SPACE)?.connId).toMatch(/^[0-9a-f-]{36}$/)
+    expect(repo.rows.get(SPACE)?.tokenVersion).toBe(1)
     expect(f).not.toHaveBeenCalled()
   })
 
@@ -274,6 +286,7 @@ describe('saveSfConnection', () => {
     expect(r.status).toBe('active')
     expect(r.lastErrorCode).toBeNull()
     expect(r.tokenVersion).toBe(2)
+    expect(r.connId).toBe(CONN) // つなぎ直しでは conn_id を変えない
     expect(order).toEqual(['revoke:old-rt:enc:new-rt'])
   })
 
@@ -335,6 +348,82 @@ describe('saveSfConnection', () => {
     expect(f).toHaveBeenCalledTimes(1)
     const [, init] = f.mock.calls[0] as unknown as [string, RequestInit]
     expect(bodyOf(init).get('token')).toBe('new-rt')
+  })
+
+  it('切断して作り直された行（世代番号は同じ 1 でも conn_id が違う）には書かず、新しいトークンを revoke する', async () => {
+    const repo = memRepo(row())
+    const origRead = repo.read
+    repo.read = async (s) => {
+      const r = await origRead(s)
+      repo.rows.set(SPACE, row({ connId: CONN_NEW, refreshTokenEncrypted: 'enc:recreated' }))
+      return r
+    }
+    const f = vi.fn(async () => new Response('', { status: 200 }))
+    expect(await saveSfConnection(repo, input, deps(f))).toEqual({ ok: false, code: 'changed' })
+    expect(repo.rows.get(SPACE)?.refreshTokenEncrypted).toBe('enc:recreated')
+    expect(f).toHaveBeenCalledTimes(1)
+  })
+
+  describe('保存の成否が分からないとき', () => {
+    const okFetch = () => vi.fn(async () => new Response('', { status: 200 }))
+
+    it('更新がエラーでも、読み直して自分の暗号文があれば保存できたとみなす（revoke は古いトークンだけ）', async () => {
+      const repo = memRepo(row())
+      const orig = repo.updateConnection
+      repo.updateConnection = async (...a) => {
+        await orig(...a)
+        return { count: 0, error: 'error' } // 書けたが応答が失われた
+      }
+      const sent: string[] = []
+      const f = vi.fn(async (_u: string, init?: RequestInit) => {
+        sent.push(bodyOf(init).get('token') ?? '')
+        return new Response('', { status: 200 })
+      })
+      expect(await saveSfConnection(repo, input, deps(f as unknown as typeof fetch))).toEqual({ ok: true })
+      expect(sent).toEqual(['old-rt'])
+    })
+
+    it('挿入が例外でも、読み直して自分の暗号文があれば ok（revoke しない）', async () => {
+      const repo = memRepo()
+      const orig = repo.insert
+      repo.insert = async (r) => {
+        await orig(r)
+        throw new Error('timeout')
+      }
+      const f = okFetch()
+      expect(await saveSfConnection(repo, input, deps(f))).toEqual({ ok: true })
+      expect(f).not.toHaveBeenCalled()
+    })
+
+    it('エラーで、読み直すと自分の暗号文ではない（または行が無い）と確かめられたら revoke する', async () => {
+      const repo = memRepo(row())
+      repo.updateConnection = async () => ({ count: 0, error: 'error' })
+      const f = okFetch()
+      expect(await saveSfConnection(repo, input, deps(f))).toEqual({ ok: false, code: 'save_failed' })
+      expect(f).toHaveBeenCalledTimes(1)
+      const [, init] = f.mock.calls[0] as unknown as [string, RequestInit]
+      expect(bodyOf(init).get('token')).toBe('new-rt')
+
+      const empty = memRepo()
+      empty.insertError = 'XX000'
+      const g = okFetch()
+      expect(await saveSfConnection(empty, input, deps(g))).toEqual({ ok: false, code: 'save_failed' })
+      expect(g).toHaveBeenCalledTimes(1)
+    })
+
+    it('読み直しも失敗したら revoke せず save_failed', async () => {
+      const repo = memRepo(row())
+      repo.updateConnection = async () => ({ count: 0, error: 'error' })
+      const origRead = repo.read
+      let n = 0
+      repo.read = async (s) => {
+        if (n++ > 0) throw new Error('db')
+        return origRead(s)
+      }
+      const f = okFetch()
+      expect(await saveSfConnection(repo, input, deps(f))).toEqual({ ok: false, code: 'save_failed' })
+      expect(f).not.toHaveBeenCalled()
+    })
   })
 
   it('古いトークンの revoke が失敗しても成功のまま', async () => {
@@ -414,14 +503,28 @@ describe('disconnectSf', () => {
 
   it('読んだあとにつなぎ直された新しい行は消さない', async () => {
     const repo = memRepo(row())
-    const origDelete = repo.deleteIfVersion
-    repo.deleteIfVersion = async (s, v) => {
+    const origDelete = repo.deleteConnection
+    repo.deleteConnection = async (k) => {
       repo.rows.set(SPACE, row({ refreshTokenEncrypted: 'enc:newer', tokenVersion: 2 }))
-      return origDelete(s, v)
+      return origDelete(k)
     }
     const f = vi.fn()
     expect(await disconnectSf(repo, SPACE, deps(f as unknown as typeof fetch))).toEqual({ ok: false, code: 'changed' })
     expect(repo.rows.get(SPACE)?.refreshTokenEncrypted).toBe('enc:newer')
+    expect(f).not.toHaveBeenCalled()
+  })
+
+  it('切断して作り直された行（世代番号は同じ 1・conn_id が違う）は、古い行を読んだ切断では消えない', async () => {
+    const repo = memRepo(row())
+    const origDelete = repo.deleteConnection
+    repo.deleteConnection = async (k) => {
+      // 別の切断→作り直しが先に入り、世代番号が 1 に戻った行ができる
+      repo.rows.set(SPACE, row({ connId: CONN_NEW, refreshTokenEncrypted: 'enc:recreated', tokenVersion: 1 }))
+      return origDelete(k)
+    }
+    const f = vi.fn()
+    expect(await disconnectSf(repo, SPACE, deps(f as unknown as typeof fetch))).toEqual({ ok: false, code: 'changed' })
+    expect(repo.rows.get(SPACE)?.connId).toBe(CONN_NEW)
     expect(f).not.toHaveBeenCalled()
   })
 
@@ -457,17 +560,18 @@ describe('getSfAccessToken', () => {
     expect((await getSfAccessToken(repo, SPACE, deps(f))).ok).toBe(true)
     expect(repo.rows.get(SPACE)?.refreshTokenEncrypted).toBe('enc:rt2')
     expect(repo.rows.get(SPACE)?.tokenVersion).toBe(2)
+    expect(repo.rows.get(SPACE)?.connId).toBe(CONN)
     expect(repo.locks.get(SPACE)).toBeNull()
   })
 
-  it('更新の前に借りを取る（期限は 30 秒）', async () => {
+  it('更新の前に借りを取る（期限は 30 秒・持ち主つき）', async () => {
     const repo = memRepo(row())
-    const now = Date.parse('2026-12-09T00:00:00.000Z')
     const f = vi.fn(async () => {
-      expect(repo.locks.get(SPACE)).toBe('2026-12-09T00:00:30.000Z')
+      expect(repo.locks.get(SPACE)?.until).toBe(repo.clock.now + 30_000)
+      expect(repo.locks.get(SPACE)?.owner).toMatch(/^[0-9a-f-]{36}$/)
       return json(200, { access_token: 'at2', instance_url: 'https://acme.my.salesforce.com' })
     })
-    expect((await getSfAccessToken(repo, SPACE, deps(f, { now: () => now }))).ok).toBe(true)
+    expect((await getSfAccessToken(repo, SPACE, deps(f))).ok).toBe(true)
     expect(f).toHaveBeenCalledTimes(1)
     // Rotation で新しいトークンが来なかった場合は、借りだけ外す
     expect(repo.locks.get(SPACE)).toBeNull()
@@ -475,13 +579,13 @@ describe('getSfAccessToken', () => {
   })
 
   it('借りが生きている間は更新を送らず temporary、期限が切れていれば取れる', async () => {
-    const now = Date.parse('2026-12-09T00:00:00.000Z')
     const repo = memRepo(row())
-    repo.locks.set(SPACE, '2026-12-09T00:00:10.000Z')
+    repo.locks.set(SPACE, { until: repo.clock.now + 10_000, owner: 'other' })
     const f = vi.fn(async () => json(200, { access_token: 'at2', instance_url: 'https://acme.my.salesforce.com' }))
-    expect(await getSfAccessToken(repo, SPACE, deps(f, { now: () => now }))).toEqual({ ok: false, code: 'temporary' })
+    expect(await getSfAccessToken(repo, SPACE, deps(f))).toEqual({ ok: false, code: 'temporary' })
     expect(f).not.toHaveBeenCalled()
-    expect((await getSfAccessToken(repo, SPACE, deps(f, { now: () => now + 11_000 }))).ok).toBe(true)
+    repo.clock.now += 11_000 // DB の時刻が進んで期限が切れた
+    expect((await getSfAccessToken(repo, SPACE, deps(f))).ok).toBe(true)
     expect(f).toHaveBeenCalledTimes(1)
   })
 
@@ -517,12 +621,122 @@ describe('getSfAccessToken', () => {
     expect(repo.calls.filter((c) => c === 'replace')).toHaveLength(2)
   })
 
-  it('差し替えの保存が 0 件でも成功を返さない', async () => {
+  it('差し替えの保存が 0 件でも成功を返さない（保存先が残っていれば revoke しない）', async () => {
     const repo = memRepo(row())
     repo.replaceToken = async () => ({ count: 0, error: null })
     const f = vi.fn(async () =>
       json(200, { access_token: 'at2', refresh_token: 'rt2', instance_url: 'https://acme.my.salesforce.com' }),
     )
+    expect(await getSfAccessToken(repo, SPACE, deps(f))).toEqual({ ok: false, code: 'temporary' })
+    expect(f).toHaveBeenCalledTimes(1)
+  })
+
+  describe('更新の途中で保存先を失ったとき', () => {
+    const rotatedFetch = (repo: MemRepo, during: () => void) =>
+      vi.fn(async (url: string) => {
+        if (String(url).endsWith('/revoke')) return new Response('', { status: 200 })
+        during()
+        return json(200, { access_token: 'at2', refresh_token: 'rt2', instance_url: 'https://acme.my.salesforce.com' })
+      })
+    const revokedTokens = (f: ReturnType<typeof vi.fn>) =>
+      f.mock.calls
+        .filter((c) => String(c[0]).endsWith('/revoke'))
+        .map((c) => bodyOf(c[1] as RequestInit).get('token'))
+
+    it('切断されたら、受け取った新しいトークンを revoke して temporary', async () => {
+      const repo = memRepo(row())
+      const f = rotatedFetch(repo, () => repo.rows.delete(SPACE))
+      expect(await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch))).toEqual({ ok: false, code: 'temporary' })
+      expect(revokedTokens(f)).toEqual(['rt2'])
+    })
+
+    it('つなぎ直されたら（conn_id か世代番号が違う）revoke して temporary。つなぎ直した行は触らない', async () => {
+      const repo = memRepo(row())
+      const f = rotatedFetch(repo, () =>
+        repo.rows.set(SPACE, row({ refreshTokenEncrypted: 'enc:fresh', tokenVersion: 2 })),
+      )
+      expect(await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch))).toEqual({ ok: false, code: 'temporary' })
+      expect(revokedTokens(f)).toEqual(['rt2'])
+      expect(repo.rows.get(SPACE)?.refreshTokenEncrypted).toBe('enc:fresh')
+
+      const repo2 = memRepo(row())
+      const g = rotatedFetch(repo2, () =>
+        repo2.rows.set(SPACE, row({ connId: CONN_NEW, refreshTokenEncrypted: 'enc:recreated', tokenVersion: 1 })),
+      )
+      expect(await getSfAccessToken(repo2, SPACE, deps(g as unknown as typeof fetch))).toEqual({ ok: false, code: 'temporary' })
+      expect(revokedTokens(g)).toEqual(['rt2'])
+    })
+
+    it('借りを他に取られただけ（行は同じ版）なら revoke しない', async () => {
+      const repo = memRepo(row())
+      const f = rotatedFetch(repo, () => repo.locks.set(SPACE, { until: repo.clock.now + 30_000, owner: 'other' }))
+      expect(await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch))).toEqual({ ok: false, code: 'temporary' })
+      expect(revokedTokens(f)).toEqual([])
+      expect(repo.rows.get(SPACE)?.refreshTokenEncrypted).toBe('enc:old-rt')
+    })
+
+    it('応答だけが失われて保存は済んでいたら、成功にして revoke しない', async () => {
+      const repo = memRepo(row())
+      const orig = repo.replaceToken
+      repo.replaceToken = async (...a) => {
+        await orig(...a)
+        return { count: 0, error: 'error' }
+      }
+      const f = rotatedFetch(repo, () => {})
+      expect((await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch))).ok).toBe(true)
+      expect(revokedTokens(f)).toEqual([])
+      expect(repo.rows.get(SPACE)?.refreshTokenEncrypted).toBe('enc:rt2')
+    })
+
+    it('読み直しも失敗したら revoke せず temporary', async () => {
+      const repo = memRepo(row())
+      repo.replaceToken = async () => ({ count: 0, error: 'error' })
+      const origRead = repo.read
+      let n = 0
+      repo.read = async (s) => {
+        if (n++ > 0) throw new Error('db')
+        return origRead(s)
+      }
+      const f = rotatedFetch(repo, () => {})
+      expect(await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch))).toEqual({ ok: false, code: 'temporary' })
+      expect(revokedTokens(f)).toEqual([])
+    })
+  })
+
+  it('差し替えは借りの持ち主だけができる（期限切れで他が借りを取っていたら 0 件）', async () => {
+    const repo = memRepo(row())
+    const f = vi.fn(async () => {
+      repo.locks.set(SPACE, { until: repo.clock.now + 30_000, owner: 'other' })
+      return json(200, { access_token: 'at2', refresh_token: 'rt2', instance_url: 'https://acme.my.salesforce.com' })
+    })
+    expect(await getSfAccessToken(repo, SPACE, deps(f))).toEqual({ ok: false, code: 'temporary' })
+    expect(repo.rows.get(SPACE)?.refreshTokenEncrypted).toBe('enc:old-rt')
+  })
+
+  it('応答に instance_url が無いとき（Rotation の公式の応答例）は、行に保存済みの instanceUrl を使う', async () => {
+    const repo = memRepo(row())
+    const f = vi.fn(async () =>
+      json(200, {
+        access_token: 'at2',
+        refresh_token: 'rt2',
+        signature: 'sig',
+        scope: 'refresh_token api',
+        id: ID_URL,
+        token_type: 'Bearer',
+        issued_at: '1700000000000',
+      }),
+    )
+    expect(await getSfAccessToken(repo, SPACE, deps(f))).toEqual({
+      ok: true,
+      accessToken: 'at2',
+      instanceUrl: 'https://acme.my.salesforce.com',
+    })
+    expect(repo.rows.get(SPACE)?.refreshTokenEncrypted).toBe('enc:rt2')
+  })
+
+  it('instance_url があっても検査に通らなければ使わず temporary', async () => {
+    const repo = memRepo(row())
+    const f = vi.fn(async () => json(200, { access_token: 'at2', instance_url: 'https://evil.example.com' }))
     expect(await getSfAccessToken(repo, SPACE, deps(f))).toEqual({ ok: false, code: 'temporary' })
   })
 
@@ -618,6 +832,7 @@ describe('getSfAccessToken', () => {
     const d = deps(vi.fn() as unknown as typeof fetch, { decrypt: async () => { throw new Error('rpc') } })
     expect(await getSfAccessToken(repo, SPACE, d)).toEqual({ ok: false, code: 'temporary' })
     expect(repo.rows.get(SPACE)?.status).toBe('active')
+    expect(repo.locks.get(SPACE)).toBeNull()
   })
 
   it('invalid_client は何も変えず、運営へ知らせる', async () => {
@@ -648,6 +863,29 @@ describe('getSfAccessToken', () => {
     expect(onNeedsReauth).not.toHaveBeenCalled()
   })
 
+  it('needs_reauth にするのも借りの持ち主だけ（借りを他に取られていたら変えない）', async () => {
+    const repo = memRepo(row())
+    const onNeedsReauth = vi.fn()
+    const f = vi.fn(async () => {
+      repo.locks.set(SPACE, { until: repo.clock.now + 30_000, owner: 'other' })
+      return json(400, { error: 'invalid_grant' })
+    })
+    expect(await getSfAccessToken(repo, SPACE, deps(f, { onNeedsReauth }))).toEqual({ ok: false, code: 'temporary' })
+    expect(repo.rows.get(SPACE)?.status).toBe('active')
+    expect(onNeedsReauth).not.toHaveBeenCalled()
+  })
+
+  it('切断→作り直し（世代番号は同じ 1）された行は needs_reauth にしない（conn_id で絞る）', async () => {
+    const repo = memRepo(row())
+    const f = vi.fn(async () => {
+      repo.rows.set(SPACE, row({ connId: CONN_NEW, tokenVersion: 1 }))
+      repo.locks.set(SPACE, null)
+      return json(400, { error: 'invalid_grant' })
+    })
+    await getSfAccessToken(repo, SPACE, deps(f))
+    expect(repo.rows.get(SPACE)?.status).toBe('active')
+  })
+
   it('行が無ければ not_connected', async () => {
     expect(await getSfAccessToken(memRepo(), SPACE, deps(vi.fn() as unknown as typeof fetch))).toEqual({
       ok: false,
@@ -657,15 +895,17 @@ describe('getSfAccessToken', () => {
 })
 
 describe('supabaseSfConnRepo（DB の比較条件）', () => {
+  const KEY: SfConnKey = { spaceId: SPACE, connId: CONN, version: 3 }
+  const OWNER = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
   /** 呼ばれた順の操作を記録する、連鎖できる代役 */
-  function recorder() {
+  function recorder(rpcResult: { data: unknown; error: { code?: string } | null } = { data: true, error: null }) {
     const ops: { kind: string; payload?: unknown; filters: [string, string, unknown][] }[] = []
+    const rpcs: { fn: string; args: unknown }[] = []
     const builder = (kind: string, payload?: unknown) => {
       const op = { kind, payload, filters: [] as [string, string, unknown][] }
       ops.push(op)
       const b: Record<string, unknown> = {}
       b.eq = (c: string, v: unknown) => (op.filters.push([c, 'eq', v]), b)
-      b.or = (v: string) => (op.filters.push(['or', 'or', v]), b)
       b.select = () => Promise.resolve({ data: [{ space_id: SPACE }], error: null })
       return b
     }
@@ -673,39 +913,86 @@ describe('supabaseSfConnRepo（DB の比較条件）', () => {
       from: () => ({
         update: (p: unknown) => builder('update', p),
         delete: () => builder('delete'),
+        insert: (p: unknown) => {
+          ops.push({ kind: 'insert', payload: p, filters: [] })
+          return Promise.resolve({ error: null })
+        },
       }),
+      rpc: (fn: string, args: unknown) => {
+        rpcs.push({ fn, args })
+        return Promise.resolve(rpcResult)
+      },
     }
-    return { ops, repo: supabaseSfConnRepo(db as never) }
+    return { ops, rpcs, repo: supabaseSfConnRepo(db as never) }
   }
 
-  it('暗号文を条件に使わず、世代番号で比べる（URL に載せない）', async () => {
+  it('条件付きの書き込みは、暗号文を使わず conn_id と世代番号の両方で絞る', async () => {
     const { ops, repo } = recorder()
-    await repo.deleteIfVersion(SPACE, 3)
-    await repo.markNeedsReauth(SPACE, 3, 'invalid_grant')
-    await repo.replaceToken(SPACE, 3, 'enc:new')
-    await repo.releaseRefreshLock(SPACE, 3)
-    await repo.updateConnection(SPACE, SF_ORG, 3, { refreshTokenEncrypted: 'enc:new' })
-    await repo.acquireRefreshLock(SPACE, 3, '2026-12-09T00:00:30.000Z', '2026-12-09T00:00:00.000Z')
-    expect(ops).toHaveLength(6)
+    await repo.deleteConnection(KEY)
+    await repo.markNeedsReauth(KEY, OWNER, 'invalid_grant')
+    await repo.replaceToken(KEY, OWNER, 'enc:new')
+    await repo.releaseRefreshLock(KEY, OWNER)
+    await repo.updateConnection(KEY, SF_ORG, { refreshTokenEncrypted: 'enc:new' })
+    expect(ops).toHaveLength(5)
     for (const op of ops) {
       expect(op.filters.map((f) => f[0])).not.toContain('refresh_token_encrypted')
+      expect(op.filters).toContainEqual(['space_id', 'eq', SPACE])
+      expect(op.filters).toContainEqual(['conn_id', 'eq', CONN])
       expect(op.filters).toContainEqual(['token_version', 'eq', 3])
     }
   })
 
-  it('トークンを書き換える update は世代番号を +1 し、借りを外す', async () => {
+  it('差し替え・借りを外す・needs_reauth は借りの持ち主でも絞る。切断・つなぎ直しは絞らない', async () => {
     const { ops, repo } = recorder()
-    await repo.replaceToken(SPACE, 3, 'enc:new')
-    await repo.updateConnection(SPACE, SF_ORG, 3, { refreshTokenEncrypted: 'enc:new2' })
-    expect(ops[0].payload).toEqual({ refresh_token_encrypted: 'enc:new', token_version: 4, refresh_lock_until: null })
-    expect(ops[1].payload).toMatchObject({ refresh_token_encrypted: 'enc:new2', token_version: 4, refresh_lock_until: null })
+    await repo.markNeedsReauth(KEY, OWNER, 'invalid_grant')
+    await repo.replaceToken(KEY, OWNER, 'enc:new')
+    await repo.releaseRefreshLock(KEY, OWNER)
+    await repo.deleteConnection(KEY)
+    await repo.updateConnection(KEY, SF_ORG, { refreshTokenEncrypted: 'enc:new' })
+    for (const op of ops.slice(0, 3)) expect(op.filters).toContainEqual(['refresh_lock_owner', 'eq', OWNER])
+    for (const op of ops.slice(3)) expect(op.filters.map((f) => f[0])).not.toContain('refresh_lock_owner')
   })
 
-  it('借りは active・世代番号・借り無しか期限切れの行だけに付く', async () => {
+  it('トークンを書き換える update は世代番号を +1 し、借りと持ち主を外す。conn_id は変えない', async () => {
     const { ops, repo } = recorder()
-    expect(await repo.acquireRefreshLock(SPACE, 3, 'U', 'N')).toEqual({ count: 1, error: null })
-    expect(ops[0].payload).toEqual({ refresh_lock_until: 'U' })
-    expect(ops[0].filters).toContainEqual(['status', 'eq', 'active'])
-    expect(ops[0].filters).toContainEqual(['or', 'or', 'refresh_lock_until.is.null,refresh_lock_until.lt.N'])
+    await repo.replaceToken(KEY, OWNER, 'enc:new')
+    await repo.updateConnection(KEY, SF_ORG, { refreshTokenEncrypted: 'enc:new2' })
+    expect(ops[0].payload).toEqual({
+      refresh_token_encrypted: 'enc:new',
+      token_version: 4,
+      refresh_lock_until: null,
+      refresh_lock_owner: null,
+    })
+    expect(ops[1].payload).toMatchObject({
+      refresh_token_encrypted: 'enc:new2',
+      token_version: 4,
+      refresh_lock_until: null,
+      refresh_lock_owner: null,
+    })
+    expect(ops[1].payload).not.toHaveProperty('conn_id')
+  })
+
+  it('作る行には conn_id を入れる', async () => {
+    const { ops, repo } = recorder()
+    await repo.insert(row({ connId: CONN_NEW }))
+    expect(ops[0].kind).toBe('insert')
+    expect(ops[0].payload).toMatchObject({ conn_id: CONN_NEW, token_version: 1 })
+  })
+
+  it('借りは DB の関数で取る（時刻は渡さない）。true なら 1 件、false・エラーなら 0 件', async () => {
+    const t = recorder()
+    expect(await t.repo.acquireRefreshLock(KEY, OWNER, 30)).toEqual({ count: 1, error: null })
+    expect(t.rpcs).toEqual([
+      {
+        fn: 'crm_sf_acquire_refresh_lock',
+        args: { p_space: SPACE, p_conn: CONN, p_version: 3, p_owner: OWNER, p_seconds: 30 },
+      },
+    ])
+    expect(t.ops).toHaveLength(0)
+    expect(await recorder({ data: false, error: null }).repo.acquireRefreshLock(KEY, OWNER, 30)).toEqual({ count: 0, error: null })
+    expect(await recorder({ data: true, error: { code: '42501' } }).repo.acquireRefreshLock(KEY, OWNER, 30)).toEqual({
+      count: 0,
+      error: '42501',
+    })
   })
 })

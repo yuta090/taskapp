@@ -63,6 +63,7 @@ beforeEach(() => {
   mfaGuardMock.mockResolvedValue(null)
   checkPermMock.mockResolvedValue({ ok: true, orgId: ORG })
   db.existing = {
+    conn_id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
     space_id: SPACE,
     org_id: ORG,
     sf_org_id: '00D000000000062EAA',
@@ -81,16 +82,17 @@ beforeEach(() => {
       if (t !== 'crm_sf_connections') throw new Error(`unexpected table ${t}`)
       return {
         select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: db.existing, error: null }) }) }),
-        delete: () => ({
-          eq: () => ({
-            eq: () => ({
-              select: async () => ({
-                data: db.deleteCount > 0 ? [{ space_id: SPACE }] : [],
-                error: db.deleteError,
-              }),
+        delete: () => {
+          // space_id・conn_id・token_version と、eq がいくつ続いても受ける
+          const chain: { eq: () => typeof chain; select: () => Promise<unknown> } = {
+            eq: () => chain,
+            select: async () => ({
+              data: db.deleteCount > 0 ? [{ space_id: SPACE }] : [],
+              error: db.deleteError,
             }),
-          }),
-        }),
+          }
+          return chain
+        },
       }
     },
   }))
