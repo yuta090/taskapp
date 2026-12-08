@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
-import { hashKey, skipToken, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { hashKey, skipToken, useQuery, useQueryClient, type Query, type QueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
@@ -113,6 +113,27 @@ function fetchCandidatesFromServer(queryClient: QueryClient, userId: string, gen
       endCandidateFetch(queryClient, userId, generation, false)
     }
   )
+}
+
+/**
+ * 取引先ごとの一覧（['crm', 'account-projects', …]）のうち、サーバーから一度でも読めたもの（QueryClient ごと）。
+ * queryFn が実際に成功したときだけ入れる（setQueryData の楽観行・その取り消しの [] では入れない）。
+ * キャッシュが捨てられて新しい Query に変わったら、読めた印も無くなる
+ */
+const serverReadQueries = new WeakMap<QueryClient, WeakSet<Query>>()
+
+function serverReadSet(queryClient: QueryClient): WeakSet<Query> {
+  let set = serverReadQueries.get(queryClient)
+  if (!set) {
+    const mine = new WeakSet<Query>()
+    set = mine
+    serverReadQueries.set(queryClient, mine)
+    queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== 'updated' || event.action.type !== 'success' || event.action.manual) return
+      if (event.query.queryKey[0] === 'crm' && event.query.queryKey[1] === 'account-projects') mine.add(event.query)
+    })
+  }
+  return set
 }
 
 /**
@@ -231,11 +252,18 @@ export function useCrmAccountProjects({
 
   const queryKey = crmQueryKeys.accountProjects(spaceId, accountId)
 
-  const { data, isPending, isLoadingError, error, refetch: refetchLinks } = useQuery<CrmAccountProject[]>({
+  // 取得の成功を見張るのは、useQuery が取得を始める前から（始まったあとに入れると、最初の成功を取りこぼす）
+  const readSet = serverReadSet(queryClient)
+  const { data, isPending, error, refetch: refetchLinks } = useQuery<CrmAccountProject[]>({
     queryKey,
     queryFn: () => fetchLinks(supabase, spaceId, accountId),
     enabled: enabled && !!spaceId && !!accountId,
   })
+  // 取得失敗の印は「取得エラーがあり、かつサーバーから一度も読めていない」で決める。
+  // 結ぶのに失敗した楽観行の取り消しが [] を書くと、TanStack Query は次の取得失敗を isRefetchError と見なし isLoadingError が false になる。
+  // 空の表示を出してよいのは、サーバーから読めた結果が空のときだけ。一度読めたあとの再取得の失敗は、読めた一覧を出したままにする
+  const queryEntry = queryClient.getQueryCache().find({ queryKey, exact: true })
+  const isLoadingError = error != null && !(queryEntry && readSet.has(queryEntry))
 
   const links = data ?? EMPTY_LINKS
   // Inspector の effect の依存に入るので、毎回新しい関数にしない

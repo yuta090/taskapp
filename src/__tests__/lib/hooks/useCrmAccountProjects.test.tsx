@@ -1,10 +1,11 @@
-import React from 'react'
+import React, { useEffect } from 'react'
 import { afterEach, describe, it, expect, vi } from 'vitest'
-import { renderHook, waitFor, act } from '@testing-library/react'
+import { renderHook, render as renderUi, screen, waitFor, act } from '@testing-library/react'
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
 import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
 import { beginCandidateCheck, discardUnlinkedProject, getUnlinkedProject, isCheckingCandidates as storeChecking } from '@/lib/crm/accountProjectsStore'
+import { AccountProjectsSection } from '@/components/crm/AccountProjectsSection'
 import type { CrmAccountProject } from '@/types/database'
 
 const mocks = vi.hoisted(() => ({ client: null as unknown }))
@@ -707,6 +708,109 @@ describe('useCrmAccountProjects — 初回の読み込み中に結んで失敗�
     expect(result.current.links.map((r) => r.id)).toEqual(['a'])
     await waitFor(() => expect(mock.calls.filter(isRead).length).toBeGreaterThan(readsBefore))
     expect(result.current.links.map((r) => r.id)).toEqual(['a'])
+  })
+})
+
+describe('useCrmAccountProjects — 一覧を一度も読めていない間は、書き込みの取り消しのあとも取得失敗と再読み込みを出す', () => {
+  const DOWN: Result = { data: null, error: { code: '', message: 'down' } }
+  const REJECTED: Result = { data: null, error: { code: '42501', message: 'rls' } }
+
+  it('初回の取得が失敗 → 追加が失敗 → 直後の再取得も失敗しても、取得失敗の印が立ち続け、空の一覧を「読めた」ことにしない。refetch で読める', async () => {
+    let readFails = true
+    const mock = makeSupabaseMock((call) => (isRead(call) ? (readFails ? DOWN : { data: [link({ id: 'a' })], error: null }) : REJECTED))
+    mocks.client = mock.client
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    const readsBefore = mock.calls.filter(isRead).length
+
+    await act(async () => { await result.current.linkProject('proj-new').catch(() => {}) })
+    await waitFor(() => expect(mock.calls.filter(isRead).length).toBeGreaterThan(readsBefore))
+    await waitFor(() => expect(result.current.error).toBeTruthy())
+
+    expect(result.current.links).toEqual([])
+    expect(result.current.isLoadingError).toBe(true)
+
+    readFails = false
+    await act(async () => { await result.current.refetch() })
+    await waitFor(() => expect(result.current.links.map((r) => r.id)).toEqual(['a']))
+    expect(result.current.isLoadingError).toBe(false)
+  })
+
+  it('画面（AccountProjectsSection）にも「読み込めませんでした」と「もう一度読み込む」が出続け、「まだありません」には戻らない', async () => {
+    const mock = makeSupabaseMock((call) => (isRead(call) ? DOWN : REJECTED))
+    mocks.client = mock.client
+    const apiRef: { current: ReturnType<typeof useCrmAccountProjects> | null } = { current: null }
+    function Harness() {
+      const r = useCrmAccountProjects({ spaceId: SPACE, orgId: ORG, accountId: ACC, meId: 'user-me' })
+      // 描画のたびに最新の結果を外へ渡す（テストが linkProject・error を読むため）
+      useEffect(() => {
+        apiRef.current = r
+      })
+      return (
+        <AccountProjectsSection
+          items={r.links.map((l) => ({ id: l.id, name: l.project_space_id, href: null }))}
+          isPending={r.isPending}
+          isLoadingError={r.isLoadingError}
+          onReload={() => void r.refetch()}
+          onLink={r.linkProject}
+          canEdit
+        />
+      )
+    }
+    renderUi(<QueryClientProvider client={newClient()}><Harness /></QueryClientProvider>)
+    await screen.findByText('結んだプロジェクトを読み込めませんでした')
+    const readsBefore = mock.calls.filter(isRead).length
+
+    await act(async () => { await apiRef.current!.linkProject('proj-new').catch(() => {}) })
+    await waitFor(() => expect(mock.calls.filter(isRead).length).toBeGreaterThan(readsBefore))
+    await waitFor(() => expect(apiRef.current!.error).toBeTruthy())
+
+    expect(screen.getByRole('alert')).toHaveTextContent('結んだプロジェクトを読み込めませんでした')
+    expect(screen.getByRole('button', { name: 'もう一度読み込む' })).toBeInTheDocument()
+    expect(screen.queryByText('結んだプロジェクトはまだありません')).toBeNull()
+  })
+
+  it('初回の取得の途中で結んで失敗し、取り直しも失敗したときも、失敗の印が立つ（空配列を「読めた」ことにしない）', async () => {
+    const first = deferred()
+    let reads = 0
+    mocks.client = makeSupabaseMock((call) => {
+      if (isRead(call)) {
+        reads += 1
+        return reads === 1 ? first.promise : DOWN
+      }
+      return REJECTED
+    }).client
+    const { result } = render(newClient())
+    await waitFor(() => expect(reads).toBe(1))
+    await act(async () => { await result.current.linkProject('proj-new').catch(() => {}) })
+    await waitFor(() => expect(result.current.error).toBeTruthy())
+    expect(result.current.links).toEqual([])
+    expect(result.current.isLoadingError).toBe(true)
+  })
+
+  it('一度サーバーから読めたあとの再取得の失敗では、読めた一覧を出したまま（失敗の印は立てない）', async () => {
+    let readFails = false
+    const mock = makeSupabaseMock((call) => (isRead(call) ? (readFails ? DOWN : { data: [link({ id: 'a' })], error: null }) : REJECTED))
+    mocks.client = mock.client
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.links.map((r) => r.id)).toEqual(['a']))
+    readFails = true
+    const readsBefore = mock.calls.filter(isRead).length
+
+    await act(async () => { await result.current.linkProject('proj-new').catch(() => {}) })
+    await waitFor(() => expect(mock.calls.filter(isRead).length).toBeGreaterThan(readsBefore))
+    await waitFor(() => expect(result.current.error).toBeTruthy())
+
+    expect(result.current.links.map((r) => r.id)).toEqual(['a'])
+    expect(result.current.isLoadingError).toBe(false)
+  })
+
+  it('サーバーから読めた結果が空のときは、「まだありません」でよい（失敗の印は立てない）', async () => {
+    setup([])
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    expect(result.current.links).toEqual([])
+    expect(result.current.isLoadingError).toBe(false)
   })
 })
 
