@@ -8,23 +8,26 @@
  * - 同じ接続の更新は 1 本に絞る。更新を送る前に「借り」（refresh_lock_until・refresh_lock_owner）を取り、取れなければ temporary。
  *   借りは DB の関数 crm_sf_acquire_refresh_lock が DB の時刻で取る（期限 30 秒）。差し替え・借りを外す・needs_reauth は、借りの持ち主も条件に付ける。
  * - 送る直前に crm_sf_begin_refresh で「送信した」印（refresh_sent_at）を DB に付け、true のときだけ送る。
- *   結果が分かったら印を外す: 200 で差し替えを保存できた・429/5xx（SF は差し替えていない）・invalid_client など。invalid_grant は needs_reauth。
- *   通信の失敗・打ち切りは結果が分からない（SF が差し替え済みかもしれない）ので、印も借りも残して temporary を返す。
+ *   結果が分かったら印を外す: 200 で差し替えを保存できた・429 と 503（SF は差し替えていない）・invalid_client など。invalid_grant は needs_reauth。
+ *   通信の失敗・打ち切り・429 と 503 以外の 5xx（500・502・504 など。SF 側で処理済みかもしれない）は結果が分からないので、印も借りも残して temporary を返す。
  *   印が残ったまま借りの期限が切れた行は、crm_sf_acquire_refresh_lock が needs_reauth（refresh_unknown）にして借りを渡さない。
  *   結果の分からない世代の古いトークンを送り直すと、保存済みの最新のトークンまで失効するので、二度と送らない（つなぎ直しで直る）。
  * - DB の比較条件は暗号文でなく、接続の識別子（conn_id・行を作るたびに新しく発行）と世代番号（token_version）の両方。
  *   切断のあとに作り直した行は世代番号が 1 に戻るので、世代番号だけでは古い切断が新しい行を消せる。
  *   トークンを書き換える update は世代番号を必ず +1 し、conn_id は変えない。
- * - つなぐときの保存の成否は、DB が断ったと確定したとき（SQLSTATE・PGRST のコード）だけ新しいトークンを revoke する。
- *   通信の失敗・コードなし・例外は結果が分からないので revoke せず save_failed。トークンは SF 側に残るが、どこにも保存されず誰も持たない。
+ * - つなぐときの保存の成否は、書き込みが成り立たなかったと確定するコード（dbRefused）のときだけ新しいトークンを revoke する。
+ *   SQLSTATE のクラス 22・23・42 と PGRST1xx・PGRST2xx だけ。08・57・40 など、通信の失敗・コードなし・例外は結果が分からないので revoke せず save_failed。トークンは SF 側に残るが、どこにも保存されず誰も持たない。
  *   保存済みかもしれないトークンを revoke して、失効したトークンを持つ active 行を作るよりよい。
- * - 更新で受け取った新しいトークンを 2 回保存できず、読み直しで自分の暗号文が見えなければ、新しいトークンを revoke する。
- *   行が同じ conn_id・世代のままなら needs_reauth（rotation_save_failed）にする（古いトークンはもう使えない）。
+ * - 更新で受け取った新しいトークンを 2 回保存できなかったら、読み直さず先に needs_reauth（rotation_save_failed）を書き込みとして当てる。
+ *   書けたら行は締め切れた（遅れて届く差し替えは借りの持ち主の条件で 0 件になる）ので、新しいトークンを revoke する。
+ *   書けなかったら読み直し、自分の暗号文があれば保存済み。無くて行が消えた・つなぎ直されたなら revoke する。書き込みや読み直しが失敗したら revoke しない。
  * - 切断は「行を消す → revoke」。revoke が失敗しても切断は成立させ、revoked: false を返す。
- *   削除の成否が分からない（エラー）ときも、復号できたトークンは revoke してから failed を返す（消えていなくても、次の更新で invalid_grant → needs_reauth になるだけ）。
+ *   削除を DB が断ったと確定したとき（dbRefused）は revoke せず failed（接続は残るので、トークンも生かしておく）。
+ *   削除の成否が分からない（例外・結果の分からないコード）ときは、復号できたトークンを revoke してから failed を返す。
+ *   利用者は切断を望んでおり、行が残っても次の更新で invalid_grant → needs_reauth になるだけ。黙ってトークンが生き続けるよりよい。
  * - つなぎ直しは「世代番号つきで新しいトークンを保存 → 置き換えた行の古いトークンを revoke（失敗は無視）」。
  * - needs_reauth にするのは invalid_grant と復号結果が空のときだけ。条件に status='active' と読んだ世代番号を付ける。
- * - 5xx・429・通信の失敗・復号の RPC の失敗では何も変えない。invalid_client など設定の誤りは運営へ知らせるだけ。
+ * - 更新の 5xx・429・通信の失敗・復号の RPC の失敗では行の状態を変えない（印と借りの扱いは上のとおり）。invalid_client など設定の誤りは運営へ知らせるだけ。
  * - fetch はリダイレクトを追わず、5 秒で打ち切る。トークン・code・SF のエラー文をログにも戻り値にも出さない。
  *
  * DB の読み書きは SfConnRepo（supabaseSfConnRepo）に閉じる。ここは判断と順番だけを持つ。
@@ -147,9 +150,14 @@ export async function revokeSfToken(loginHost: string, token: string, deps: SfDe
   return false
 }
 
-/** DB が断ったと確定できるエラー。SQLSTATE（数字を含む 5 文字の英数字）か PostgREST のコード。通信の失敗・コードなし・例外は含まない */
+/**
+ * 書き込みが成り立たなかったと確定できるエラーだけ true。
+ * SQLSTATE のクラス 22（データ）・23（制約）・40（巻き戻し）・42（権限・構文）・57014（文の打ち切り）と、PostgREST の PGRST1xx（リクエストの誤り）・PGRST2xx（スキーマ）。
+ * 40 と 57014 は、サーバーがその文を取り消したと返したもので、書き込みは成り立っていない。
+ * 08（接続。08007 はコミットの成否不明）・57014 以外の 57・XX・PGRST0xx・PGRST3xx・コードなし・例外は、書けたかもしれないので false
+ */
 function dbRefused(error: string | null): boolean {
-  return !!error && (/^(?=.*[0-9])[0-9A-Z]{5}$/.test(error) || error.startsWith('PGRST'))
+  return !!error && ((/^(22|23|40|42)[0-9A-Z]{3}$/.test(error) || error === '57014') || /^PGRST[12][0-9]{2}$/.test(error))
 }
 
 function newId(): string {
@@ -316,8 +324,10 @@ export async function disconnectSf(repo: SfConnRepo, spaceId: string, deps: SfDe
     token = null // 復号できなくても行は消す
   }
 
-  // 削除の成否が分からない（エラー・例外）ときも、復号できたトークンは revoke してから failed を返す。
-  // 削除が通っていなければ、行は失効したトークンを持つだけで、次の更新で invalid_grant → needs_reauth になる（利用者は切断を望んでいた）
+  // 削除を DB が断ったと確定したとき（dbRefused）は、接続が残るので revoke せず failed を返す。
+  // 成否が分からない（例外・結果の分からないコード）ときは、復号できたトークンを revoke してから failed を返す。
+  // 利用者は切断を望んでおり、削除が通っていなくても行は失効したトークンを持つだけで、次の更新で invalid_grant → needs_reauth になる。
+  // 削除が通っているのに revoke しないで、トークンが黙って生き続けるよりよい
   const failedAfterRevoke = async (): Promise<DisconnectResult> => {
     if (token) await revokeSfToken(row.loginHost, token, deps)
     return { ok: false, code: 'failed' }
@@ -328,7 +338,7 @@ export async function disconnectSf(repo: SfConnRepo, spaceId: string, deps: SfDe
   } catch {
     return failedAfterRevoke()
   }
-  if (del.error) return failedAfterRevoke()
+  if (del.error) return dbRefused(del.error) ? { ok: false, code: 'failed' } : failedAfterRevoke()
   if (del.count === 0) return { ok: false, code: 'changed' }
 
   if (!token) return { ok: true, revoked: false }
@@ -443,9 +453,13 @@ export async function getSfAccessToken(repo: SfConnRepo, spaceId: string, deps: 
     return { ok: false, code: 'temporary' }
   }
 
-  if (res.status >= 500 || res.status === 429) {
-    // SF は差し替えていない。印を外して次回に回す
+  if (res.status === 429 || res.status === 503) {
+    // SF が処理していないと言える応答。印を外して次回に回す
     await release()
+    return { ok: false, code: 'temporary' }
+  }
+  if (res.status >= 500) {
+    // 500・502・504 など。SF 側で処理済み（差し替え済み）かもしれないので、通信の失敗と同じく印も借りも残す
     return { ok: false, code: 'temporary' }
   }
   const body = await readJson(res)
@@ -495,11 +509,13 @@ export async function getSfAccessToken(repo: SfConnRepo, spaceId: string, deps: 
 }
 
 /**
- * 差し替えを保存する。失敗・0 件なら 1 回だけやり直す。それでもだめなら読み直して決める。
+ * 差し替えを保存する。失敗・0 件なら 1 回だけやり直す。それでもだめなら、読み直さず先に needs_reauth を書き込みとして当てる。
+ * 読み直してから書くと、読み直しのあとにコミットされる遅れた差し替えを取りこぼす。先に行を締めれば、
+ * 遅れて届く差し替えは借りの持ち主（締めるときに外す）の条件で必ず 0 件になる。
  * saved: 保存できた（応答が失われただけで保存済みのときも含む）
- * unknown: 読み直せず、保存の有無が分からない（取り消さない。印が残るので、次の更新は送られない）
- * reauth: 自分の暗号文が見えない。受け取ったトークンを revoke し、行が同じ conn_id・世代のままなので needs_reauth にした
- * discarded: 自分の暗号文が見えない。受け取ったトークンを revoke した（行が変わっているので行は触らない）
+ * reauth: 行を needs_reauth（rotation_save_failed）に締め、受け取ったトークンを revoke した
+ * discarded: 締められず、読み直すと自分の暗号文が無い（行が消えた・つなぎ直された）。受け取ったトークンを revoke した
+ * unknown: 書き込みや読み直しが失敗し、保存の有無が分からない（取り消さない。印が残るので、次の更新は送られない）
  */
 async function replaceRotatedToken(
   repo: SfConnRepo,
@@ -519,6 +535,18 @@ async function replaceRotatedToken(
       // やり直す
     }
   }
+  // 古いトークンはもう使えない。持ち主で絞らずに先に締める
+  try {
+    const r = await repo.markNeedsReauth(key, null, 'rotation_save_failed')
+    if (r.error) return 'unknown'
+    if (r.count === 1) {
+      await revokeSfToken(row.loginHost, rotated, deps)
+      return 'reauth'
+    }
+  } catch {
+    return 'unknown'
+  }
+  // 締められなかった。差し替えが先にコミットされたか、行が変わっている
   let now: SfConnRow | null
   try {
     now = await repo.read(row.spaceId)
@@ -526,17 +554,7 @@ async function replaceRotatedToken(
     return 'unknown'
   }
   if (now && enc && now.refreshTokenEncrypted === enc) return 'saved'
-  // 理由（行が消えた・つなぎ直された・持ち主だけ変わった・保存できなかった）を問わず、保存されなかった新しいトークンを SF 側に残さない
   await revokeSfToken(row.loginHost, rotated, deps)
-  if (now && now.connId === key.connId && now.tokenVersion === key.version) {
-    // 古いトークンはもう使えない。持ち主で絞らずに needs_reauth にする
-    try {
-      const r = await repo.markNeedsReauth(key, null, 'rotation_save_failed')
-      if (!r.error && r.count === 1) return 'reauth'
-    } catch {
-      // 印が残るので、次の更新は送られない
-    }
-  }
   return 'discarded'
 }
 
