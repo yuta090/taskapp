@@ -1082,6 +1082,46 @@ describe('useCrmAccountProjects — 追加の反映中は外せない・0 行の
   })
 })
 
+describe('useCrmAccountProjects — 同じ取引先×プロジェクトの応答待ちがあれば、もう一度結ばない', () => {
+  it('応答待ちの間に同じ組で linkProject を呼んでも INSERT は 1 回だけ。links に同じプロジェクトが 1 件だけ', async () => {
+    const d = deferred()
+    const { mock, db } = setupDb([], (call) => (hasOp(call, 'insert') ? d.promise : undefined))
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+
+    let first: Promise<unknown> = Promise.resolve()
+    act(() => { first = result.current.linkProject('proj-A') })
+    await waitFor(() => expect(result.current.links).toHaveLength(1))
+
+    await act(async () => { await result.current.linkProject('proj-A') })
+    expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(1)
+    expect(result.current.links.filter((r) => r.project_space_id === 'proj-A')).toHaveLength(1)
+
+    await act(async () => {
+      const inserted = link({ id: 'a', project_space_id: 'proj-A' })
+      db.push(inserted)
+      d.resolve({ data: inserted, error: null })
+      await first
+    })
+    await waitFor(() => expect(result.current.pendingIds.size).toBe(0))
+    expect(result.current.links.filter((r) => r.project_space_id === 'proj-A')).toHaveLength(1)
+    expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(1)
+  })
+
+  it('別のプロジェクトの応答待ちは止めない（同じ組だけ止める）', async () => {
+    const d = deferred()
+    const { mock } = setupDb([], (call) => (hasOp(call, 'insert') && (opArgs(call, 'insert')?.[0] as CrmAccountProject).project_space_id === 'proj-A' ? d.promise : undefined))
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    let first: Promise<unknown> = Promise.resolve()
+    act(() => { first = result.current.linkProject('proj-A') })
+    await waitFor(() => expect(result.current.links).toHaveLength(1))
+    await act(async () => { await result.current.linkProject('proj-B') })
+    expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(2)
+    await act(async () => { d.resolve({ data: null, error: { code: '42501', message: 'rls' } }); await first.catch(() => {}) })
+  })
+})
+
 describe('useCrmAccountProjects — 追加の応答待ちは一覧と独立に持つ（別の書き込みの取り直しで一覧に出ても外せない）', () => {
   it('追加 A の応答待ちの間に、別の結び付け B の確定で取り直しが走り A が一覧に出ても、A は外せない。応答を処理したあとは外せる', async () => {
     const d = deferred()
@@ -1811,18 +1851,19 @@ describe('useCrmAccountProjects — 結び直しの記録は確定した行だ�
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
-  it('応答待ちの楽観行は「すでに結んである」にならない。結び直しは作らずに結びに行く', async () => {
+  it('応答待ちの楽観行は「すでに結んである」にならない。同じ組の応答待ちがある間の結び直しは、INSERT を送らず失敗を返し、記録を残す', async () => {
     const d = deferred()
     const { hook, mock } = await withUnlinked(() => d.promise)
     let manual: Promise<unknown> = Promise.resolve()
     act(() => { manual = hook.result.current.linkProject('proj-new').catch((e) => e) })
     await waitFor(() => expect(hook.result.current.pendingIds.size).toBe(1))
 
-    let retry: Promise<unknown> = Promise.resolve()
-    act(() => { retry = hook.result.current.createProjectAndLink('開発', { id: 'proj-new', name: '開発' }) })
-    // 楽観行だけで成功を返さず、INSERT を送る（応答待ちの 1 本と合わせて 3 本目まで）
-    await waitFor(() => expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(3))
-    await act(async () => { d.resolve({ data: null, error: REJECT }); await manual; await retry })
+    // 楽観行だけで成功を返さない。同じ組の応答待ちがあるので INSERT は送らず（応答待ちの 1 本のまま）、記録も消さない
+    let out: Awaited<ReturnType<typeof hook.result.current.createProjectAndLink>> = { ok: true, project: { id: '', name: '' } }
+    await act(async () => { out = await hook.result.current.createProjectAndLink('開発', { id: 'proj-new', name: '開発' }) })
+    expect(out).toMatchObject({ ok: false, createdProject: { id: 'proj-new', name: '開発' } })
+    expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(2)
+    await act(async () => { d.resolve({ data: null, error: REJECT }); await manual })
     expect(hook.result.current.unlinkedProject).toEqual({ id: 'proj-new', name: '開発' })
   })
 

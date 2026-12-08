@@ -185,6 +185,29 @@ describe('LeftNav — 取引先の行は、きっかけ以降にサーバーで�
     expect(queryRows()).toBeNull()
   })
 
+  it('focus などのきっかけなしに、改名などの invalidate で対応表を取り直している間は、前回の行を伏せる。応答が返ると新しい結果が出る', async () => {
+    const qc = newClient()
+    autoReleaseLinks = true
+    renderNav(qc)
+    await waitFor(() => expect(queryRows()).toBeInTheDocument())
+    const before = linkGates.length
+    autoReleaseLinks = false
+    linksInDb = [{ ...rawLink, crm_accounts: { name: '株式会社B' } }]
+
+    // epoch は進めない（focus・online などのイベントなし）。取引先の改名の確定と同じく invalidate だけで取り直す
+    await act(async () => {
+      void qc.invalidateQueries({ queryKey: crmQueryKeys.accountProjectsByOrg('org1') })
+      await new Promise((r) => setTimeout(r, 0))
+    })
+    expect(linkGates.length).toBe(before + 1)
+    expect(queryRows()).toBeNull()
+    expect(screen.queryByRole('link', { name: /取引先: 株式会社B/ })).toBeNull()
+
+    await releaseLinks(before)
+    await waitFor(() => expect(screen.getByRole('link', { name: /取引先: 株式会社B/ })).toBeInTheDocument())
+    expect(queryRows()).toBeNull()
+  })
+
   it('対応表の取り直しが失敗したら伏せる（前回の行を信じない）', async () => {
     const qc = newClient()
     autoReleaseLinks = true

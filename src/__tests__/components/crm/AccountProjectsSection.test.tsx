@@ -493,6 +493,26 @@ describe('AccountProjectsSection — 作成済みで結べなかったプロジ�
     expect(screen.getByRole('button', { name: 'このプロジェクトを結ばずに閉じる' })).toBeEnabled()
   })
 
+  it('結び直しの応答待ち（relinkPending）の間は、フォームの「結び直す」を押せず onCreate も呼ばれない。終われば押せる', () => {
+    const onCreate = vi.fn<OnCreate>(async () => null)
+    const make = (relinkPending: boolean) => (
+      <AccountProjectsSection
+        items={[]}
+        canEdit
+        create={{ accountId: 'acc-1', initialName: '商談', disabledReason: null, relink: { id: 'p9', name: '導入 A' }, relinkPending, onCreate, onDiscard: vi.fn() }}
+      />
+    )
+    const { rerender } = render(make(true))
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを結び直す' }))
+    const submit = screen.getByRole('button', { name: '結び直す' })
+    expect(submit).toBeDisabled()
+    fireEvent.click(submit)
+    expect(onCreate).not.toHaveBeenCalled()
+
+    rerender(make(false))
+    expect(screen.getByRole('button', { name: '結び直す' })).toBeEnabled()
+  })
+
   it('結び直しが断られた理由を出し、その場で取りやめられる。取りやめると「作る」の形に戻る', async () => {
     const created = { id: 'p9', name: '導入 A' }
     const onDiscard = vi.fn()

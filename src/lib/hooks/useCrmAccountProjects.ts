@@ -389,6 +389,8 @@ export function useCrmAccountProjects({
 
   const linkProject = useCallback(
     async (projectSpaceId: string): Promise<void> => {
+      // 同じ取引先×プロジェクトの応答待ちがあるときは、もう一度結ばない（INSERT が二重に走り、画面にも二重に出るため）
+      if (isPendingLink(getPendingLinks(queryClient, spaceId, accountId), '', projectSpaceId)) return
       if (confirmedRows(readList()).some((r) => r.project_space_id === projectSpaceId)) throw new Error('このプロジェクトはすでに結んであります')
 
       const id = crypto.randomUUID()
@@ -602,6 +604,10 @@ export function useCrmAccountProjects({
         if (existing) {
           // 作成済みのプロジェクトへ結ぶだけ（再試行）。すでに結んであれば、何もせず成功にする
           project = existing
+          // 同じ組の応答待ちがあるときは、結びに行かない（その応答が済むまで、記録は消さず「結び直し」のまま）
+          if (isPendingLink(getPendingLinks(queryClient, spaceId, accountId), '', project.id)) {
+            return { ok: false, message: linkFailureMessage(project.name), createdProject: project }
+          }
           if (confirmedRows(readList()).some((r) => r.project_space_id === project.id)) {
             clearUnlinkedProject(queryClient, meId ?? '', spaceId, accountId, project.id)
             return { ok: true, project }
@@ -742,7 +748,7 @@ async function fetchProjectRows(supabase: SupabaseClient, orgId: string, project
  * - 営業の画面を読めない人は RLS で 0 件になる。呼び出し側は、自分のチェックがある人だけ enabled にして、通信自体を避ける
  * - IDB には載せない（QueryProvider）。今のセッションで取得に成功した結果だけが出る
  * - confirmAfter（基準時刻 epoch）を渡すと、サーバーで読めたと確かめた行だけを rows に返す。
- *   epoch より後に始まって成功した取得の結果だけを使い（キャッシュの値・それより前に始まった取得の結果は使わない）、取得中・失敗中は空にする。
+ *   epoch より後に始まって成功した取得の結果だけを使い（キャッシュの値・それより前に始まった取得の結果は使わない）、取得中（同じ epoch 内の invalidate による再取得を含む）・失敗中は空にする。
  *   epoch が進むたびに取り直す（権限が変わって読めなくなった行を、次の取得まで出し続けない）。null の間は何も出さず取りにも行かない。
  *   渡さなければ、キャッシュの値をそのまま返す
  */
@@ -758,7 +764,7 @@ export function useCrmAccountProjectsByProject(
 
   const active = !!orgId && !!projectSpaceId && enabled
   const queryKey = crmQueryKeys.accountProjectsByProject(orgId ?? '', projectSpaceId ?? '')
-  const { data, isPending, isLoadingError, refetch } = useQuery<AccountProjectOrgRow[]>({
+  const { data, isPending, isLoadingError, refetch, fetchStatus } = useQuery<AccountProjectOrgRow[]>({
     queryKey,
     queryFn: () => fetchProjectRows(supabase, orgId as string, projectSpaceId as string),
     enabled: active,
@@ -771,7 +777,8 @@ export function useCrmAccountProjectsByProject(
     void refetchAfter(queryClient, crmQueryKeys.accountProjectsByProject(orgId as string, projectSpaceId as string), confirmAfter, (options) => refetch(options))
   }, [queryClient, active, confirmAfter, orgId, projectSpaceId, refetch])
 
-  const confirmed = confirmAfter != null && !!settled && settled.ok && settled.start > confirmAfter
+  // 取得中は出さない（同じ epoch 内の invalidate による再取得でも、前回の成功の結果を出し続けない）。成功して idle に戻ったら、その最新の結果を出す
+  const confirmed = confirmAfter != null && fetchStatus === 'idle' && !!settled && settled.ok && settled.start > confirmAfter
   const rows =
     confirmAfter === undefined
       ? (data ?? EMPTY_ORG_ROWS)

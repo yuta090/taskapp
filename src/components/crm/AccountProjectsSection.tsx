@@ -347,7 +347,7 @@ export function AccountProjectsSection({
               <div className="flex items-center gap-2">
                 <button
                   type="submit"
-                  disabled={busy || accountId == null || (!activeResume && (name.trim() === '' || create.disabledReason != null))}
+                  disabled={busy || accountId == null || (activeResume != null && create.relinkPending === true) || (!activeResume && (name.trim() === '' || create.disabledReason != null))}
                   className="h-7 rounded-md px-2.5 text-xs font-medium bg-indigo-600 text-white hover:bg-indigo-500 transition-colors disabled:opacity-50 disabled:cursor-default"
                 >
                   {busy ? (activeResume ? '結んでいます…' : '作っています…') : activeResume ? '結び直す' : '作る'}
