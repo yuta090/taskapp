@@ -457,17 +457,27 @@ export function useCrmAccountProjects({
       const inflight = getPendingLinkResult(queryClient, spaceId, accountId, projectSpaceId)
       if (inflight) return inflight
       if (confirmedRows(readList()).some((r) => r.project_space_id === projectSpaceId)) return Promise.reject(new Error('このプロジェクトはすでに結んであります'))
-      // 応答待ちの登録は、doLink を始めたあとに置く。解除は処理全体を包む finally で行い、
-      // 最初の await より前（id の生成など）で例外が出ても、拒否済みの結果を残さない
-      let release: () => void = () => {}
-      const result = (async () => {
+      // 応答待ちの登録は、doLink を始める前に済ませる（doLink は最初の await より前にストアの購読者へ通知するので、
+      // その通知から同じ組の linkProject が呼ばれても、この結果を共有できるように）。解除は処理全体のあとに、
+      // 自分が置いたものだけ外す（最初の await より前で例外が出ても、拒否済みの結果を残さない）
+      let resolve: () => void = () => {}
+      let reject: (reason: unknown) => void = () => {}
+      const result = new Promise<void>((res, rej) => {
+        resolve = res
+        reject = rej
+      })
+      const release = setPendingLinkResult(queryClient, spaceId, accountId, projectSpaceId, result)
+      void (async () => {
         try {
           await doLink(projectSpaceId)
-        } finally {
+        } catch (err) {
           release()
+          reject(err)
+          return
         }
+        release()
+        resolve()
       })()
-      release = setPendingLinkResult(queryClient, spaceId, accountId, projectSpaceId, result)
       return result
     },
     [queryClient, spaceId, accountId, readList, confirmedRows, doLink]

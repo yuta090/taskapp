@@ -101,6 +101,8 @@ export function AccountProjectsSection({
   const [resume, setResume] = useState<{ id: string; name: string; accountId: string } | null>(null)
   // フォームを開いたときの取引先（これと今の取引先が違えば、フォームも再試行の状態も捨てる）
   const [formAccountId, setFormAccountId] = useState<string | null>(null)
+  // フォームが「結び直し」の形になったことがあるか（共有ストアの記録が消えたら、この形のフォームは閉じる）
+  const [formResuming, setFormResuming] = useState(false)
   // state の更新は次の描画まで反映されないので、連打で 2 回目が通らないよう ref でも止める
   const busyRef = useRef(false)
 
@@ -114,6 +116,11 @@ export function AccountProjectsSection({
   useEffect(() => {
     accountIdRef.current = accountId
   }, [accountId])
+  // 結び直しの記録（共有ストア）の最新値。作成の返事を待つ間に記録が消えた（外から確定した）かを確かめる用
+  const relinkRef = useRef(create?.relink)
+  useEffect(() => {
+    relinkRef.current = create?.relink
+  }, [create?.relink])
 
   // 取引先が変わった（空になった）ら、開いているフォームを初期化する（描画の途中で、自分の state だけを直す）
   if (creating && formAccountId !== accountId) {
@@ -122,11 +129,24 @@ export function AccountProjectsSection({
     setResume(null)
     setName('')
     setFormAccountId(null)
+    setFormResuming(false)
   }
   // 今の取引先のぶんの再試行だけを有効にする
   // 画面を開き直しても残っている結び直し（ストアから渡される）も、同じ扱いにする
   const storedResume = create?.relink && accountId != null ? { ...create.relink, accountId } : null
-  const activeResume = resume && resume.accountId === accountId ? resume : storedResume
+  // 呼び出し側が relink（共有ストアの記録。無ければ null）を渡すときは、結び直しの正本はそれだけにする。
+  // フォームのローカルの resume を優先すると、別の画面で確定して記録が消えたあとも「結び直す」が残る
+  const relinkManaged = create?.relink !== undefined
+  const activeResume = relinkManaged ? storedResume : resume && resume.accountId === accountId ? resume : storedResume
+  // 結び直しの形で開いていたフォームは、記録が消えたら（外から確定したら）エラーごと閉じる
+  if (creating && activeResume && !formResuming) setFormResuming(true)
+  if (creating && formResuming && !activeResume) {
+    setCreating(false)
+    setError(null)
+    setResume(null)
+    setName('')
+    setFormResuming(false)
+  }
 
   const openCreate = () => {
     if (accountId == null) return
@@ -134,12 +154,14 @@ export function AccountProjectsSection({
     setError(null)
     setResume(null)
     setFormAccountId(accountId)
+    setFormResuming(false)
     setCreating(true)
   }
   const closeCreate = () => {
     setCreating(false)
     setError(null)
     setResume(null)
+    setFormResuming(false)
   }
   // 結び直しを取りやめる（記録を消す。やめる・通信の失敗では消さない）
   const discardResume = () => {
@@ -176,6 +198,9 @@ export function AccountProjectsSection({
         setResume(null)
       } else if (typeof result === 'string') {
         setError(result)
+      } else if (relinkRef.current !== undefined && relinkRef.current?.id !== result.created.id) {
+        // 返事を待つ間に、外から同じ組が確定して結び直しの記録が消えていた。エラーも「結び直す」も出さず閉じる
+        closeCreate()
       } else {
         setError(result.message)
         setResume({ ...result.created, accountId: startedFor })

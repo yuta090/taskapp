@@ -534,3 +534,66 @@ describe('AccountProjectsSection — 作成済みで結べなかったプロジ�
     expect(screen.queryByRole('button', { name: 'このプロジェクトを結ばずに閉じる' })).toBeNull()
   })
 })
+
+describe('AccountProjectsSection — 結び直しの状態は共有ストア（relink）にそろえる', () => {
+  type CreateResult = Awaited<ReturnType<NonNullable<AccountProjectsSectionData['create']>['onCreate']>>
+  type OnCreate = (name: string, resume?: { id: string; name: string }) => Promise<CreateResult>
+  const created = { id: 'p9', name: '導入 A' }
+
+  // 呼び出し側（Inspector）のまね。作成で結べなかったら共有ストアに記録を置き（relink が入る）、外から確定したら記録を消す（relink が null）。
+  // 「外から確定」は、テスト用のボタンで起こす
+  function Host() {
+    const [relink, setRelink] = React.useState<{ id: string; name: string } | null>(null)
+    const onCreate: OnCreate = async () => {
+      setRelink(created)
+      return { message: '結べませんでした', created }
+    }
+    return (
+      <>
+        <button type="button" onClick={() => setRelink(null)}>外から確定</button>
+        <AccountProjectsSection items={[]} canEdit create={{ accountId: 'acc-1', initialName: '商談', disabledReason: null, relink, onCreate }} />
+      </>
+    )
+  }
+
+  it('INSERT が失敗して「結び直す」が出たあと、外から同じ組が確定して記録が消えたら、エラーも「結び直す」も消えてフォームが閉じる', async () => {
+    render(<Host />)
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '作る' })) })
+    expect(await screen.findByRole('alert')).toHaveTextContent('結べませんでした')
+    expect(screen.getByRole('button', { name: '結び直す' })).toBeInTheDocument()
+
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '外から確定' })) })
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByRole('button', { name: '結び直す' })).toBeNull()
+    expect(screen.queryByRole('textbox', { name: 'プロジェクト名' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'プロジェクトを結び直す' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'プロジェクトを作る' })).toBeInTheDocument()
+  })
+
+  it('作成の返事を待つ間に外から確定して記録が消えていたら、返事のエラーをフォームへ入れず閉じる', async () => {
+    let finish: (v: CreateResult) => void = () => {}
+    const onCreate = vi.fn<OnCreate>(() => new Promise<CreateResult>((r) => { finish = r }))
+    const view = render(<AccountProjectsSection items={[]} canEdit create={{ accountId: 'acc-1', initialName: '商談', disabledReason: null, relink: null, onCreate }} />)
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    fireEvent.click(screen.getByRole('button', { name: '作る' }))
+    view.rerender(<AccountProjectsSection items={[]} canEdit create={{ accountId: 'acc-1', initialName: '商談', disabledReason: null, relink: null, onCreate }} />)
+    await act(async () => { finish({ message: '結べませんでした', created }) })
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByRole('button', { name: '結び直す' })).toBeNull()
+    expect(screen.queryByRole('textbox', { name: 'プロジェクト名' })).toBeNull()
+  })
+
+  it('開いたままの結び直しのフォームも、記録が消えたら閉じる', async () => {
+    const onCreate = vi.fn<OnCreate>(async () => null)
+    const make = (relink: { id: string; name: string } | null) => (
+      <AccountProjectsSection items={[]} canEdit create={{ accountId: 'acc-1', initialName: '商談', disabledReason: null, relink, onCreate }} />
+    )
+    const view = render(make(created))
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを結び直す' }))
+    expect(screen.getByRole('button', { name: '結び直す' })).toBeInTheDocument()
+    view.rerender(make(null))
+    expect(screen.queryByRole('button', { name: '結び直す' })).toBeNull()
+    expect(screen.queryByRole('textbox', { name: 'プロジェクト名' })).toBeNull()
+  })
+})

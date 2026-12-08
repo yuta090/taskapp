@@ -4,7 +4,7 @@ import { renderHook, render as renderUi, screen, waitFor, act, fireEvent } from 
 import { QueryClient, QueryClientProvider, onlineManager, useQuery } from '@tanstack/react-query'
 import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
-import { beginCandidateCheck, discardUnlinkedProject, getUnlinkedProject, isCheckingCandidates as storeChecking } from '@/lib/crm/accountProjectsStore'
+import { beginCandidateCheck, discardUnlinkedProject, getUnlinkedProject, isCheckingCandidates as storeChecking, subscribeAccountProjectsStore } from '@/lib/crm/accountProjectsStore'
 import { AccountProjectsSection } from '@/components/crm/AccountProjectsSection'
 import type { CrmAccountProject } from '@/types/database'
 
@@ -2288,6 +2288,64 @@ describe('useCrmAccountProjects — 応答待ちの登録は、処理の前で�
     } finally {
       spy.mockRestore()
     }
+  })
+})
+
+describe('useCrmAccountProjects — 応答待ちの登録は、処理を始める前に済ませる', () => {
+  it('ストア購読者への同期通知の中から同じ組の linkProject を呼んでも、INSERT は 1 回だけで、両方が同じ結果になる', async () => {
+    const insertGate = deferred()
+    const { mock } = setupDb([], (call) => (hasOp(call, 'insert') ? insertGate.promise : undefined))
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+
+    // 最初の応答待ちが始まった通知（doLink の最初の await より前）の中から、同じ組をもう一度結ぶ
+    let second: Promise<unknown> = Promise.resolve()
+    let called = false
+    const unsubscribe = subscribeAccountProjectsStore(qc, () => {
+      if (called) return
+      called = true
+      second = result.current.linkProject('proj-x').then(() => 'ok', (e) => e)
+    })
+    let first: Promise<unknown> = Promise.resolve()
+    act(() => { first = result.current.linkProject('proj-x').then(() => 'ok', (e) => e) })
+    unsubscribe()
+    expect(called).toBe(true)
+
+    await act(async () => {
+      insertGate.resolve({ data: link({ id: 'a', project_space_id: 'proj-x' }), error: null })
+      await Promise.all([first, second])
+    })
+    await expect(first).resolves.toBe('ok')
+    await expect(second).resolves.toBe('ok')
+    expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(1)
+  })
+
+  it('INSERT が失敗したときも、同期通知の中から呼んだ側は同じ失敗を受け取る（INSERT は 1 回だけ）', async () => {
+    const insertGate = deferred()
+    const { mock } = setupDb([], (call) => (hasOp(call, 'insert') ? insertGate.promise : undefined))
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+
+    let second: Promise<unknown> = Promise.resolve()
+    let called = false
+    const unsubscribe = subscribeAccountProjectsStore(qc, () => {
+      if (called) return
+      called = true
+      second = result.current.linkProject('proj-x').then(() => 'ok', (e) => e)
+    })
+    let first: Promise<unknown> = Promise.resolve()
+    act(() => { first = result.current.linkProject('proj-x').then(() => 'ok', (e) => e) })
+    unsubscribe()
+
+    await act(async () => {
+      insertGate.resolve({ data: null, error: { code: '42501', message: 'rls' } })
+      await Promise.all([first, second])
+    })
+    expect(await first).toBeInstanceOf(Error)
+    expect(await second).toBe(await first)
+    expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(1)
   })
 })
 

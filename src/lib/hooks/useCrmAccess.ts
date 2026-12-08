@@ -5,6 +5,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { getCachedUser } from '@/lib/supabase/cached-auth'
+import { readAllByCursor } from '@/lib/supabase/cursorPages'
+import { TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
 import { beginSelfAccessChange, endSelfAccessChange, releaseSelfAccessHold } from '@/lib/crm/accountProjectsStore'
 import { getFetchTracker } from '@/lib/crm/fetchTracker'
@@ -77,13 +79,21 @@ export function useCrmAccessMine(
     queryFn: async () => {
       const { user } = await getCachedUser(supabase)
       if (!user) throw new Error('ログインが必要です')
-      const { data: rows, error } = await supabase
-        .from('crm_space_access')
-        .select('space_id, can_write')
-        .eq('org_id', orgId)
-        .eq('user_id', user.id)
-      if (error) throw error
-      return (rows ?? []) as CrmMyAccessRow[]
+      // PostgREST の 1,000 件の上限で切れないよう、space_id のカーソルで全件読む（主キーが (space_id, user_id) で、user_id を絞るので space_id は一意）
+      const fetchPage = async (after: string | null) => {
+        let query = supabase
+          .from('crm_space_access')
+          .select('space_id, can_write')
+          .eq('org_id', orgId)
+          .eq('user_id', user.id)
+          .order('space_id', { ascending: true })
+          .limit(TASKS_PAGE_SIZE)
+        if (after !== null) query = query.gt('space_id', after)
+        const { data: rows, error } = await query
+        if (error) throw error
+        return (rows ?? []) as CrmMyAccessRow[]
+      }
+      return readAllByCursor<CrmMyAccessRow>(fetchPage, (r) => r.space_id)
     },
     enabled: !!orgId && enabled,
     ...(refreshOnOpen
