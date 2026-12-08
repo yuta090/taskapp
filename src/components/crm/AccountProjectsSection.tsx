@@ -23,6 +23,10 @@ export interface AccountProjectsSectionData {
   items: readonly AccountProjectItem[]
   /** 読み込み中（まだ 1 回も届いていない）。この間は件数を出さず「読み込み中」と出す（0 件に見せない） */
   isPending?: boolean
+  /** 一度も取れないまま取得に失敗した。「結んだプロジェクトはまだありません」と出さず、取得失敗の文言と、onReload があれば「もう一度読み込む」を出す */
+  isLoadingError?: boolean
+  /** 一覧の取得をやり直す（取得に失敗したときの「もう一度読み込む」） */
+  onReload?: () => void
   /** 結べるプロジェクト（呼び出し側が絞って渡す。onLink があるときの選択肢） */
   candidates?: ReadonlyArray<{ id: string; name: string }>
   /** プロジェクトを結ぶ。渡さなければ「＋」を出さない（商談の Inspector は一覧だけ） */
@@ -80,6 +84,8 @@ const NO_CANDIDATES: ReadonlyArray<{ id: string; name: string }> = []
 export function AccountProjectsSection({
   items,
   isPending = false,
+  isLoadingError = false,
+  onReload,
   candidates = NO_CANDIDATES,
   onLink,
   onUnlink,
@@ -183,7 +189,7 @@ export function AccountProjectsSection({
   return (
     <section aria-label="プロジェクト" className="space-y-2">
       <div className="flex items-center gap-2">
-        <h3 className="text-xs font-semibold text-gray-700">{isPending ? 'プロジェクト' : `プロジェクト (${items.length})`}</h3>
+        <h3 className="text-xs font-semibold text-gray-700">{isPending || isLoadingError ? 'プロジェクト' : `プロジェクト (${items.length})`}</h3>
         {canLink && (
           <button
             type="button"
@@ -230,6 +236,21 @@ export function AccountProjectsSection({
 
       {isPending ? (
         <p className="text-xs text-gray-400">読み込み中…</p>
+      ) : isLoadingError ? (
+        <div className="space-y-1">
+          <p role="alert" className="text-xs text-gray-500">
+            結んだプロジェクトを読み込めませんでした
+          </p>
+          {onReload && (
+            <button
+              type="button"
+              onClick={onReload}
+              className="text-xs text-gray-500 underline underline-offset-2 hover:text-gray-900"
+            >
+              もう一度読み込む
+            </button>
+          )}
+        </div>
       ) : items.length === 0 ? (
         <p className="text-xs text-gray-400">結んだプロジェクトはまだありません</p>
       ) : (

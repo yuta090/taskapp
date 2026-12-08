@@ -339,6 +339,24 @@ describe('AccountProjectsSection — 取引先が変わったときの「プロ�
   })
 })
 
+describe('AccountProjectsSection — 結んだプロジェクトの取得に失敗したとき', () => {
+  it('「結んだプロジェクトはまだありません」ではなく、取得失敗の文言と「もう一度読み込む」を出す。押すと onReload を呼ぶ', () => {
+    const onReload = vi.fn()
+    setup({ items: [], isLoadingError: true, onReload })
+    expect(screen.queryByText('結んだプロジェクトはまだありません')).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent('結んだプロジェクトを読み込めませんでした')
+    expect(screen.getByRole('heading', { name: 'プロジェクト' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'もう一度読み込む' }))
+    expect(onReload).toHaveBeenCalledTimes(1)
+  })
+
+  it('失敗していなければ、「もう一度読み込む」は出さない', () => {
+    setup({ items: [], onReload: vi.fn() })
+    expect(screen.getByText('結んだプロジェクトはまだありません')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'もう一度読み込む' })).toBeNull()
+  })
+})
+
 describe('AccountProjectsSection — 候補の確認に失敗したとき', () => {
   type OnCreate = NonNullable<AccountProjectsSectionData['create']>['onCreate']
 

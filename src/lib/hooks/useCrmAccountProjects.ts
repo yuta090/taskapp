@@ -4,7 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'r
 import { hashKey, skipToken, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
-import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
+import { TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
+import { readAllByCursor } from '@/lib/supabase/cursorPages'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
 import { localTimestamp } from '@/lib/crm/time'
 import { CREATE_PROJECT_UNKNOWN_MESSAGE, createProjectFailureMessage, linkFailureMessage } from '@/lib/crm/accountProjects'
@@ -148,6 +149,8 @@ export interface UseCrmAccountProjectsResult {
   /** 一度も取れていない（キャッシュも無い）間だけ true */
   isPending: boolean
   isLoadingError: boolean
+  /** 一覧を取り直す（取得に失敗したときの「もう一度読み込む」から呼ぶ） */
+  refetch: () => Promise<void>
   error: Error | null
   /**
    * 作ったかどうか分からない失敗のあと、space の候補をサーバーから取り直して確認できるまで true（userId ごとに画面をまたいで共有する）。
@@ -180,21 +183,30 @@ export interface UseCrmAccountProjectsResult {
   createProjectAndLink: (name: string, existing?: { id: string; name: string }) => Promise<CreateProjectAndLinkResult>
 }
 
+/** 画面の並び（created_at, id の昇順）。サーバーは id のカーソルで読むので、全件読んだあとに手元で並べ直す */
+function byCreatedAtThenId<T extends { created_at: string; id: string }>(a: T, b: T): number {
+  if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+}
+
 async function fetchLinks(supabase: SupabaseClient, spaceId: string, accountId: string): Promise<CrmAccountProject[]> {
-  // PostgREST の上限 1,000 件で切れないよう全ページ読む（どこかのページが失敗したら、途中までは返さず全体を失敗にする）
-  const fetchPage = (from: number, to: number) =>
-    supabase
+  // PostgREST の上限 1,000 件で切れないよう全ページ読む。オフセットだと、ページ間で先頭側の行が消えたとき後ろの行を取りこぼすため、
+  // 前ページ末尾の id を起点（カーソル）に読む（どこかのページが失敗したら、途中までは返さず全体を失敗にする）
+  const fetchPage = async (after: string | null) => {
+    let query = supabase
       .from(TABLE)
       .select('*')
       .eq('space_id', spaceId)
       .eq('account_id', accountId)
-      .order('created_at', { ascending: true })
       .order('id', { ascending: true })
-      .range(from, to)
-      .then((res) => ({ data: (res.data ?? null) as CrmAccountProject[] | null, error: res.error }))
-  const first = await fetchPage(0, TASKS_PAGE_SIZE - 1)
-  if (first.error) throw first.error
-  return collectRemainingPages<CrmAccountProject>(first.data ?? [], fetchPage, TASKS_PAGE_SIZE)
+      .limit(TASKS_PAGE_SIZE)
+    if (after !== null) query = query.gt('id', after)
+    const res = await query
+    if (res.error) throw res.error
+    return (res.data ?? []) as CrmAccountProject[]
+  }
+  const rows = await readAllByCursor<CrmAccountProject>(fetchPage, (r) => r.id)
+  return rows.sort(byCreatedAtThenId)
 }
 
 /**
@@ -219,13 +231,17 @@ export function useCrmAccountProjects({
 
   const queryKey = crmQueryKeys.accountProjects(spaceId, accountId)
 
-  const { data, isPending, isLoadingError, error } = useQuery<CrmAccountProject[]>({
+  const { data, isPending, isLoadingError, error, refetch: refetchLinks } = useQuery<CrmAccountProject[]>({
     queryKey,
     queryFn: () => fetchLinks(supabase, spaceId, accountId),
     enabled: enabled && !!spaceId && !!accountId,
   })
 
   const links = data ?? EMPTY_LINKS
+  // Inspector の effect の依存に入るので、毎回新しい関数にしない
+  const refetch = useCallback(async () => {
+    await refetchLinks()
+  }, [refetchLinks])
 
   // 結ぶ操作の応答をまだ処理し終えていない結び付け（画面で「外す」を止める用）。一覧の行の印には頼らず、フックの外（QueryClient ごと）で持つ。
   // 別の書き込みの確定で取り直しが走って、その行が DB の一覧から出てきても、応答を処理し終えるまでは外せない
@@ -605,6 +621,7 @@ export function useCrmAccountProjects({
     pendingIds,
     isPending: !!spaceId && !!accountId && isPending && !data,
     isLoadingError,
+    refetch,
     error: error ?? null,
     isCheckingCandidates,
     isCandidatesCheckFailed,
@@ -631,6 +648,7 @@ export interface AccountProjectOrgRow {
 
 interface OrgRowRaw {
   id: string
+  created_at: string
   space_id: string
   account_id: string
   project_space_id: string
@@ -639,21 +657,22 @@ interface OrgRowRaw {
 
 async function fetchProjectRows(supabase: SupabaseClient, orgId: string, projectSpaceId: string): Promise<AccountProjectOrgRow[]> {
   // 取引先への外部キーは名前で指定する（同じ表を指す外部キーが複数あっても、どれを使うか迷わせない）。
-  // (org_id, project_space_id) の索引で絞り、1000 件ずつ range で読む（API の既定の上限を超えても欠けない）
-  const fetchPage = (from: number, to: number) =>
-    supabase
+  // (org_id, project_space_id) の索引で絞り、1000 件ずつ読む。オフセットだと、ページ間で先頭側の行が消えたとき
+  // 後ろの行を取りこぼすため、前ページ末尾の id を起点（カーソル）にする。並びは全件読んだあとに手元で created_at, id にそろえる
+  const fetchPage = async (after: string | null) => {
+    let query = supabase
       .from(TABLE)
-      .select('id, space_id, account_id, project_space_id, crm_accounts!crm_account_projects_account_fkey(name)')
+      .select('id, created_at, space_id, account_id, project_space_id, crm_accounts!crm_account_projects_account_fkey(name)')
       .eq('org_id', orgId)
       .eq('project_space_id', projectSpaceId)
-      .order('created_at', { ascending: true })
       .order('id', { ascending: true })
-      .range(from, to)
-      .then((res) => ({ data: (res.data ?? null) as unknown as OrgRowRaw[] | null, error: res.error }))
-
-  const first = await fetchPage(0, TASKS_PAGE_SIZE - 1)
-  if (first.error) throw first.error
-  const rows = await collectRemainingPages<OrgRowRaw>(first.data ?? [], fetchPage, TASKS_PAGE_SIZE)
+      .limit(TASKS_PAGE_SIZE)
+    if (after !== null) query = query.gt('id', after)
+    const res = await query
+    if (res.error) throw res.error
+    return (res.data ?? []) as unknown as OrgRowRaw[]
+  }
+  const rows = (await readAllByCursor<OrgRowRaw>(fetchPage, (r) => r.id)).sort(byCreatedAtThenId)
   return rows.map((r) => {
     const account = Array.isArray(r.crm_accounts) ? r.crm_accounts[0] : r.crm_accounts
     return {

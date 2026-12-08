@@ -145,6 +145,8 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     links: projectLinks,
     pendingIds: projectPendingIds,
     isPending: projectLinksPending,
+    isLoadingError: projectLinksLoadingError,
+    refetch: refetchProjectLinks,
     isCheckingCandidates: projectCandidatesChecking,
     isCandidatesCheckFailed: projectCandidatesCheckFailed,
     recheckCandidates,
@@ -297,6 +299,8 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
         }
       }),
       isPending: projectLinksPending,
+      isLoadingError: projectLinksLoadingError,
+      onReload: () => void refetchProjectLinks(),
       candidates: linkableProjects(userSpaces, {
         orgId,
         salesSpaceId: spaceId,
@@ -656,6 +660,8 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     projectLinks,
     projectPendingIds,
     projectLinksPending,
+    projectLinksLoadingError,
+    refetchProjectLinks,
     projectCandidatesChecking,
     projectCandidatesCheckFailed,
     recheckCandidates,

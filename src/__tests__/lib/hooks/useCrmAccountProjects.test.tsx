@@ -51,6 +51,23 @@ function deferred() {
   return { promise, resolve }
 }
 
+/**
+ * 呼ばれた回ごとに行集合を変えられる、ページ読みのモック。サーバーと同じく id の昇順に並べ、
+ * range（オフセット）にも gt + limit（id のカーソル）にも答える（ページ間で先頭側の行が消える状況を、読み方によらず再現する）
+ */
+function pagedReader<T extends { id: string }>(rowsAt: (callNo: number) => T[]) {
+  let callNo = 0
+  return (call: RecordedCall): Result => {
+    callNo += 1
+    const rows = [...rowsAt(callNo)].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    const range = opArgs(call, 'range') as [number, number] | undefined
+    if (range) return { data: rows.slice(range[0], range[1] + 1), error: null }
+    const after = opArgs(call, 'gt')?.[1] as string | undefined
+    const limit = (opArgs(call, 'limit')?.[0] as number | undefined) ?? 1000
+    return { data: rows.filter((r) => after === undefined || r.id > after).slice(0, limit), error: null }
+  }
+}
+
 const isRead = (call: RecordedCall) => hasOp(call, 'select') && !hasOp(call, 'insert') && !hasOp(call, 'delete')
 
 function setup(rows: CrmAccountProject[], write: (call: RecordedCall) => Result | Promise<Result> = () => ({ data: null, error: null })) {
@@ -70,7 +87,8 @@ function setupDb(initial: CrmAccountProject[], write?: (call: RecordedCall, db: 
     const custom = write?.(call, db)
     if (custom) return custom
     if (hasOp(call, 'insert')) {
-      const stored = link(opArgs(call, 'insert')?.[0] as CrmAccountProject)
+      // 結んだ行は、先にあった行より新しい（一覧は created_at の昇順なので、後ろに並ぶ）
+      const stored = link({ ...(opArgs(call, 'insert')?.[0] as CrmAccountProject), created_at: '2026-06-01T00:00:00+00:00' })
       db.push(stored)
       return { data: stored, error: null }
     }
@@ -109,30 +127,67 @@ describe('useCrmAccountProjects — 読み込み', () => {
     expect(eqs).toEqual([['space_id', SPACE], ['account_id', ACC]])
   })
 
-  it('1,000 件を超える結びつきも 1,000 件ずつ全ページ読む（1,001 件目の行が一覧に出る）。並びは created_at, id', async () => {
+  it('1,000 件を超える結びつきも 1,000 件ずつ全ページ読む（1,001 件目の行が一覧に出る）。2 ページ目は前ページ末尾の id を起点にする', async () => {
     const all = Array.from({ length: 1001 }, (_, i) => link({ id: `r${String(i).padStart(4, '0')}` }))
-    const mock = makeSupabaseMock((call) => {
-      const [from, to] = opArgs(call, 'range') as [number, number]
-      return { data: all.slice(from, to + 1), error: null }
-    })
+    const mock = makeSupabaseMock(pagedReader(() => all))
     mocks.client = mock.client
     const { result } = render(newClient())
     await waitFor(() => expect(result.current.links).toHaveLength(1001))
     expect(result.current.links.some((r) => r.id === 'r1000')).toBe(true)
-    expect(mock.calls.map((c) => opArgs(c, 'range'))).toEqual([[0, 999], [1000, 1999]])
-    expect(mock.calls[0].ops.filter((o) => o.op === 'order').map((o) => o.args[0])).toEqual(['created_at', 'id'])
+    expect(mock.calls).toHaveLength(2)
+    expect(mock.calls.map((c) => opArgs(c, 'limit'))).toEqual([[1000], [1000]])
+    expect(mock.calls.map((c) => opArgs(c, 'gt'))).toEqual([undefined, ['id', 'r0999']])
+    expect(mock.calls.every((c) => !hasOp(c, 'range'))).toBe(true)
+    expect(mock.calls[0].ops.filter((o) => o.op === 'order').map((o) => o.args[0])).toEqual(['id'])
+  })
+
+  it('1 ページ目を読んだあとに先頭側の行が 1 件消えても、1,001 件目の行を取りこぼさない', async () => {
+    const all = Array.from({ length: 1001 }, (_, i) => link({ id: `r${String(i).padStart(4, '0')}` }))
+    // 1 回目の読みのあと、先頭の行が外される
+    const mock = makeSupabaseMock(pagedReader((n) => (n === 1 ? all : all.slice(1))))
+    mocks.client = mock.client
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    expect(result.current.links).toHaveLength(1001)
+    expect(result.current.links.some((r) => r.id === 'r1000')).toBe(true)
+  })
+
+  it('サーバーは id の順で返すが、一覧は created_at, id の昇順に並べて返す', async () => {
+    const rows = [
+      link({ id: 'a', created_at: '2026-01-03T00:00:00+00:00' }),
+      link({ id: 'b', created_at: '2026-01-01T00:00:00+00:00' }),
+      link({ id: 'c', created_at: '2026-01-02T00:00:00+00:00' }),
+      link({ id: 'd', created_at: '2026-01-02T00:00:00+00:00' }),
+    ]
+    mocks.client = makeSupabaseMock(pagedReader(() => rows)).client
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.links).toHaveLength(4))
+    expect(result.current.links.map((r) => r.id)).toEqual(['b', 'c', 'd', 'a'])
   })
 
   it('途中のページが失敗したら、読めたところまでを返さず一覧の取得が失敗する', async () => {
     const all = Array.from({ length: 1001 }, (_, i) => link({ id: `r${String(i).padStart(4, '0')}` }))
-    const mock = makeSupabaseMock((call) => {
-      const [from, to] = (opArgs(call, 'range') ?? [0, 999]) as [number, number]
-      return from === 0 ? { data: all.slice(from, to + 1), error: null } : { data: null, error: { code: '', message: 'page2 down' } }
-    })
+    const read = pagedReader(() => all)
+    const mock = makeSupabaseMock((call) =>
+      hasOp(call, 'gt') ? { data: null, error: { code: '', message: 'page2 down' } } : read(call)
+    )
     mocks.client = mock.client
     const { result } = render(newClient())
     await waitFor(() => expect(result.current.isLoadingError).toBe(true))
     expect(result.current.links).toEqual([])
+  })
+
+  it('取得に失敗したあと refetch を呼ぶと、取り直して一覧が出る', async () => {
+    let failing = true
+    mocks.client = makeSupabaseMock(() =>
+      failing ? { data: null, error: { code: '', message: 'down' } } : { data: [link({ id: 'a' })], error: null }
+    ).client
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    failing = false
+    await act(async () => { await result.current.refetch() })
+    await waitFor(() => expect(result.current.links.map((r) => r.id)).toEqual(['a']))
+    expect(result.current.isLoadingError).toBe(false)
   })
 
   it('取引先が無い・enabled が false の間は取りに行かない', () => {
@@ -227,7 +282,7 @@ describe('useCrmAccountProjects — 書き込みの確定前に始まった取�
       if (isRead(call)) {
         reads += 1
         if (reads === 2) return staleRead.promise
-        return { data: insertedId ? [link({ id: 'a' }), link({ id: insertedId, project_space_id: 'proj-new' })] : [link({ id: 'a' })], error: null }
+        return { data: insertedId ? [link({ id: 'a' }), link({ id: insertedId, project_space_id: 'proj-new', created_at: '2026-06-01T00:00:00+00:00' })] : [link({ id: 'a' })], error: null }
       }
       insertedId = (opArgs(call, 'insert')?.[0] as { id: string }).id
       return insert.promise
@@ -461,7 +516,7 @@ describe('useCrmAccountProjectsByProject — 初回の取得中に結んだら�
     }
     const mock = makeSupabaseMock((call) => {
       // プロジェクト側の読みは、取引先の名前を埋め込んだ select（取引先ごとの一覧の読みと見分ける）
-      if (hasOp(call, 'range') && String(opArgs(call, 'select')?.[0]).includes('crm_accounts')) {
+      if (String(opArgs(call, 'select')?.[0]).includes('crm_accounts')) {
         byProjectReads += 1
         if (byProjectReads === 1) return staleByProject.promise
         return { data: [byProjectRow], error: null }
@@ -525,9 +580,8 @@ describe('useCrmAccountProjects — 結んだ結果が分からないとき（�
           const row = inserted ? target : null
           return { data: row && eqs.every(([c, v]) => (row as unknown as Record<string, unknown>)[c] === v) ? row : null, error: null }
         }
-        const [from, to] = opArgs(call, 'range') as [number, number]
         // 結べていた行は一覧の 1,006 件目（1 ページ目には入らない）
-        return { data: (inserted ? [...many, target] : many).slice(from, to + 1), error: null }
+        return pagedReader(() => (inserted ? [...many, target] : many))(call)
       }
       inserted = true
       return Promise.reject(new Error('network down'))
@@ -1794,8 +1848,9 @@ describe('useCrmAccountProjects — 作る操作は取引先ごと・作成済�
 })
 
 describe('useCrmAccountProjectsByProject — 展開中のプロジェクトの結びつき（LeftNav 用）', () => {
-  const row = (id: string, projectId: string, name: string | null) => ({
+  const row = (id: string, projectId: string, name: string | null, createdAt = '2026-01-01T00:00:00+00:00') => ({
     id,
+    created_at: createdAt,
     space_id: SPACE,
     account_id: `acc-${id}`,
     project_space_id: projectId,
@@ -1810,7 +1865,9 @@ describe('useCrmAccountProjectsByProject — 展開中のプロジェクトの�
     expect(mock.calls).toHaveLength(1)
     expect(mock.calls[0].table).toBe('crm_account_projects')
     expect(mock.calls[0].ops.filter((o) => o.op === 'eq').map((o) => o.args)).toEqual([['org_id', ORG], ['project_space_id', 'p1']])
-    expect(opArgs(mock.calls[0], 'range')).toEqual([0, 999])
+    expect(opArgs(mock.calls[0], 'limit')).toEqual([1000])
+    expect(opArgs(mock.calls[0], 'order')).toEqual(['id', { ascending: true }])
+    expect(hasOp(mock.calls[0], 'range')).toBe(false)
     expect(String(opArgs(mock.calls[0], 'select')?.[0])).toContain('crm_accounts!crm_account_projects_account_fkey(name)')
     expect(result.current.rows[0]).toEqual({
       id: '1', spaceId: SPACE, accountId: 'acc-1', projectSpaceId: 'p1', accountName: '株式会社A',
@@ -1847,16 +1904,48 @@ describe('useCrmAccountProjectsByProject — 展開中のプロジェクトの�
     expect(mock.calls).toHaveLength(0)
   })
 
-  it('1000 件ちょうどなら次のページも読み、1000 件ずつ range で全件を集める', async () => {
-    const page = (from: number, n: number) => Array.from({ length: n }, (_, i) => row(`r${from + i}`, 'p1', `取引先${from + i}`))
-    const mock = makeSupabaseMock((call) => {
-      const [from] = opArgs(call, 'range') as [number, number]
-      return { data: from === 0 ? page(0, 1000) : page(1000, 3), error: null }
-    })
+  it('1000 件ちょうどなら次のページも読み、1000 件ずつ id のカーソルで全件を集める', async () => {
+    const all = Array.from({ length: 1003 }, (_, i) => row(`r${String(i).padStart(4, '0')}`, 'p1', `取引先${i}`))
+    const mock = makeSupabaseMock(pagedReader(() => all))
     mocks.client = mock.client
     const { result } = renderHook(() => useCrmAccountProjectsByProject(ORG, 'p1'), { wrapper: wrap(newClient()) })
     await waitFor(() => expect(result.current.rows).toHaveLength(1003))
-    expect(mock.calls.map((c) => opArgs(c, 'range'))).toEqual([[0, 999], [1000, 1999]])
+    expect(mock.calls.map((c) => opArgs(c, 'gt'))).toEqual([undefined, ['id', 'r0999']])
+    expect(mock.calls.every((c) => !hasOp(c, 'range'))).toBe(true)
     expect(result.current.rows[1002].id).toBe('r1002')
+  })
+
+  it('1 ページ目を読んだあとに先頭側の行が 1 件消えても、1,001 件目の取引先を取りこぼさない', async () => {
+    const all = Array.from({ length: 1001 }, (_, i) => row(`r${String(i).padStart(4, '0')}`, 'p1', `取引先${i}`))
+    const mock = makeSupabaseMock(pagedReader((n) => (n === 1 ? all : all.slice(1))))
+    mocks.client = mock.client
+    const { result } = renderHook(() => useCrmAccountProjectsByProject(ORG, 'p1'), { wrapper: wrap(newClient()) })
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    expect(result.current.rows).toHaveLength(1001)
+    expect(result.current.rows.some((r) => r.id === 'r1000')).toBe(true)
+  })
+
+  it('サーバーは id の順で返すが、一覧は created_at, id の昇順に並べて返す', async () => {
+    const rows = [
+      row('a', 'p1', 'A', '2026-01-03T00:00:00+00:00'),
+      row('b', 'p1', 'B', '2026-01-01T00:00:00+00:00'),
+      row('c', 'p1', 'C', '2026-01-02T00:00:00+00:00'),
+      row('d', 'p1', 'D', '2026-01-02T00:00:00+00:00'),
+    ]
+    mocks.client = makeSupabaseMock(pagedReader(() => rows)).client
+    const { result } = renderHook(() => useCrmAccountProjectsByProject(ORG, 'p1'), { wrapper: wrap(newClient()) })
+    await waitFor(() => expect(result.current.rows).toHaveLength(4))
+    expect(result.current.rows.map((r) => r.id)).toEqual(['b', 'c', 'd', 'a'])
+  })
+
+  it('途中のページが失敗したら、読めたところまでを返さず取得が失敗する', async () => {
+    const all = Array.from({ length: 1001 }, (_, i) => row(`r${String(i).padStart(4, '0')}`, 'p1', `取引先${i}`))
+    const read = pagedReader(() => all)
+    mocks.client = makeSupabaseMock((call) =>
+      hasOp(call, 'gt') ? { data: null, error: { code: '', message: 'page2 down' } } : read(call)
+    ).client
+    const { result } = renderHook(() => useCrmAccountProjectsByProject(ORG, 'p1'), { wrapper: wrap(newClient()) })
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    expect(result.current.rows).toEqual([])
   })
 })

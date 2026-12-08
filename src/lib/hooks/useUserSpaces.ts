@@ -4,6 +4,7 @@ import { useCallback, useMemo, useRef } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { createClient } from '@/lib/supabase/client'
 import { TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
+import { readAllByCursor } from '@/lib/supabase/cursorPages'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { useCurrentUser } from './useCurrentUser'
 
@@ -77,14 +78,7 @@ export function useUserSpaces(options?: UseUserSpacesOptions) {
         if (res.error) throw res.error
         return (res.data ?? []) as Array<Record<string, unknown>>
       }
-      const memberships: Array<Record<string, unknown>> = []
-      let cursor: string | null = null
-      for (;;) {
-        const page = await fetchPage(cursor)
-        memberships.push(...page)
-        if (page.length < TASKS_PAGE_SIZE) break
-        cursor = String(page[page.length - 1].space_id)
-      }
+      const memberships = await readAllByCursor(fetchPage, (m) => String(m.space_id))
 
       const mapped = memberships.map((m: Record<string, unknown>) => {
         const space = m.spaces as {

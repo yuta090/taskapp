@@ -132,6 +132,8 @@ function projectsResult(over: Record<string, unknown> = {}) {
     links: h.EMPTY,
     pendingIds: h.EMPTY_SET,
     isPending: false,
+    isLoadingError: false,
+    refetch: vi.fn(),
     isCheckingCandidates: false,
     isCandidatesCheckFailed: false,
     recheckCandidates: vi.fn(),
@@ -300,6 +302,24 @@ describe('useCrmInspector — 結んだプロジェクトの行・作って結�
       renderHarness({ kind: 'opportunity', id: 'o1' })
       await screen.findByTestId('opportunity-inspector')
       expect(createOf().disabledReason).toContain('候補を確認しています')
+    })
+
+    it('結んだプロジェクトの一覧の取得に失敗したときは、失敗の印と再読み込みの操作を渡す。押すと refetch を呼ぶ', async () => {
+      const refetch = vi.fn()
+      h.projects.mockReturnValue(projectsResult({ isLoadingError: true, refetch }))
+      renderHarness({ kind: 'opportunity', id: 'o1' })
+      await screen.findByTestId('opportunity-inspector')
+      const section = (h.inspectorProps.current as { projectsSection: { isLoadingError?: boolean; onReload?: () => void } }).projectsSection
+      expect(section.isLoadingError).toBe(true)
+      section.onReload?.()
+      expect(refetch).toHaveBeenCalledTimes(1)
+    })
+
+    it('取得に失敗していなければ、失敗の印は立てない', async () => {
+      renderHarness({ kind: 'opportunity', id: 'o1' })
+      await screen.findByTestId('opportunity-inspector')
+      const section = (h.inspectorProps.current as { projectsSection: { isLoadingError?: boolean } }).projectsSection
+      expect(section.isLoadingError).toBeFalsy()
     })
 
     it('確認の取得に失敗したときは、失敗の理由と「もう一度確認する」の操作を渡す。押すと recheckCandidates を呼ぶ', async () => {
