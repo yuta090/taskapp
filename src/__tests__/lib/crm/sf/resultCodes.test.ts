@@ -37,6 +37,18 @@ describe('sfResultMessage', () => {
   })
 })
 
+describe('競合・確認失敗の結果コード', () => {
+  it('changed・failed は列挙にあり、error の文言を持つ', () => {
+    expect(parseSfResult('changed')).toBe('changed')
+    expect(parseSfResult('failed')).toBe('failed')
+    expect(sfResultMessage('changed')).toEqual({
+      tone: 'error',
+      text: 'ほかの操作と重なりました。もう一度つないでください。',
+    })
+    expect(sfResultMessage('failed').tone).toBe('error')
+  })
+})
+
 describe('resolveLoginHostInput', () => {
   it('本番・Sandbox はプリセットのホストを返す', () => {
     expect(resolveLoginHostInput('production', '')).toBe('login.salesforce.com')

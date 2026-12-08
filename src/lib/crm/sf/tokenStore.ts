@@ -3,10 +3,13 @@
  * ほかから encryptToken / decryptToken を SF 用に直接呼ばない。
  *
  * 裁定: .claude/handoffs/crm/pr20-sf-connection-decision.md（B・トークンの出し入れ・切断）
- * - アクセストークンは保存しない。更新の応答に refresh_token があれば保存し直す（Rotation を切っていても守りとして）。
+ * - アクセストークンは保存しない。Salesforce の External Client App は Refresh Token Rotation が必須なので、
+ *   更新の応答に新しい refresh_token があれば必ず保存し直す（古いトークンの再利用は最新のトークンまで失効させる）。
+ * - 同じ接続の更新は 1 本に絞る。更新を送る前に refresh_lock_until の「借り」を取り（30 秒）、取れなければ temporary。
+ * - DB の比較条件は暗号文でなく世代番号（token_version）。トークンを書き換える update は必ず +1 する。
  * - 切断は「行を消す → revoke」。revoke が失敗しても切断は成立させ、revoked: false を返す。
- * - つなぎ直しは「新しいトークンを保存 → 古いトークンを revoke（失敗は無視）」。
- * - needs_reauth にするのは invalid_grant と復号結果が空のときだけ。条件に status='active' と読んだトークンの値を付ける。
+ * - つなぎ直しは「世代番号つきで新しいトークンを保存 → 置き換えた行の古いトークンを revoke（失敗は無視）」。
+ * - needs_reauth にするのは invalid_grant と復号結果が空のときだけ。条件に status='active' と読んだ世代番号を付ける。
  * - 5xx・429・通信の失敗・復号の RPC の失敗では何も変えない。invalid_client など設定の誤りは運営へ知らせるだけ。
  * - fetch はリダイレクトを追わず、5 秒で打ち切る。トークン・code・SF のエラー文をログにも戻り値にも出さない。
  *
@@ -17,6 +20,8 @@ import { decryptToken, encryptToken } from '@/lib/integrations/token-crypto'
 import { loginBaseUrl, parseIdentityUrl, parseInstanceUrl, parseLoginHost } from './loginHost'
 
 const TIMEOUT_MS = 5000
+/** 更新の「借り」の期限。fetch の打ち切り（5 秒）と保存のやり直しより十分長く、失敗時に待たせすぎない長さ */
+const REFRESH_LEASE_MS = 30_000
 
 export type SfConnStatus = 'active' | 'needs_reauth'
 
@@ -31,6 +36,8 @@ export type SfConnRow = {
   status: SfConnStatus
   lastErrorCode: string | null
   connectedBy: string | null
+  /** トークンを書き換えるたびに 1 増える世代番号（DB の比較条件に使う） */
+  tokenVersion: number
 }
 
 /** 書き込みの結果。error は SQLSTATE（分かるとき）か 'error' */
@@ -40,14 +47,18 @@ type CountResult = { count: number; error: string | null }
 export interface SfConnRepo {
   read(spaceId: string): Promise<SfConnRow | null>
   insert(row: SfConnRow): Promise<WriteResult>
-  /** sf_org_id が同じ行だけを直す */
-  updateConnection(spaceId: string, sfOrgId: string, fields: Partial<SfConnRow>): Promise<CountResult>
-  /** 読んだトークンのままの行だけを消す（直前のつなぎ直しを消さない） */
-  deleteIfToken(spaceId: string, tokenEnc: string): Promise<CountResult>
-  /** status='active' かつ読んだトークンのままの行だけを needs_reauth にする */
-  markNeedsReauth(spaceId: string, tokenEnc: string, code: string): Promise<CountResult>
-  /** 読んだトークンのままの行だけ、トークンを差し替える */
-  replaceToken(spaceId: string, oldEnc: string, newEnc: string): Promise<CountResult>
+  /** sf_org_id が同じで、読んだ世代番号のままの行だけを直す（世代番号を +1 し、借りを外す） */
+  updateConnection(spaceId: string, sfOrgId: string, version: number, fields: Partial<SfConnRow>): Promise<CountResult>
+  /** 読んだ世代番号のままの行だけを消す（直前のつなぎ直し・差し替えを消さない） */
+  deleteIfVersion(spaceId: string, version: number): Promise<CountResult>
+  /** status='active' かつ読んだ世代番号のままの行だけを needs_reauth にする（借りも外す） */
+  markNeedsReauth(spaceId: string, version: number, code: string): Promise<CountResult>
+  /** 更新の「借り」を取る。active・読んだ世代番号・借りが無いか期限切れの行だけ。件数 1 で取れた */
+  acquireRefreshLock(spaceId: string, version: number, untilIso: string, nowIso: string): Promise<CountResult>
+  /** 読んだ世代番号のままの行だけ、トークンを差し替える（世代番号 +1・借りを外す） */
+  replaceToken(spaceId: string, version: number, newEnc: string): Promise<CountResult>
+  /** 借りだけ外す（世代番号は変えない） */
+  releaseRefreshLock(spaceId: string, version: number): Promise<CountResult>
 }
 
 export interface SfDeps {
@@ -58,6 +69,8 @@ export interface SfDeps {
   clientId: string
   clientSecret: string
   sleep?: (ms: number) => Promise<void>
+  /** 現在時刻（ミリ秒）。借りの期限に使う。既定は Date.now */
+  now?: () => number
   onNeedsReauth?: (row: SfConnRow, code: string) => Promise<void> | void
   onConfigError?: (code: string) => Promise<void> | void
 }
@@ -163,7 +176,8 @@ export async function exchangeSfCode(
 // 保存（つなぐ・つなぎ直す）
 // ---------------------------------------------------------------------------
 
-export type SaveResult = { ok: true } | { ok: false; code: 'org_mismatch' | 'duplicate_org' | 'save_failed' }
+export type SaveCode = 'org_mismatch' | 'duplicate_org' | 'changed' | 'save_failed'
+export type SaveResult = { ok: true } | { ok: false; code: SaveCode }
 
 export async function saveSfConnection(
   repo: SfConnRepo,
@@ -179,7 +193,7 @@ export async function saveSfConnection(
   },
   deps: SfDeps,
 ): Promise<SaveResult> {
-  const refuse = async (code: 'org_mismatch' | 'duplicate_org' | 'save_failed'): Promise<SaveResult> => {
+  const refuse = async (code: SaveCode): Promise<SaveResult> => {
     await revokeSfToken(input.loginHost, input.refreshToken, deps)
     return { ok: false, code }
   }
@@ -207,20 +221,32 @@ export async function saveSfConnection(
   let saved = false
   try {
     if (existing) {
-      const u = await repo.updateConnection(input.spaceId, input.sfOrgId, fields)
+      // 読んだ世代番号のままの行だけを置き換える。0 件（別のつなぎ直し・更新・切断が先に入った）は競合
+      const u = await repo.updateConnection(input.spaceId, input.sfOrgId, existing.tokenVersion, fields)
       if (u.error) return refuse('save_failed')
-      saved = u.count > 0
+      if (u.count === 0) return refuse('changed')
+      saved = true
     }
     if (!saved) {
-      const ins = await repo.insert({ spaceId: input.spaceId, orgId: input.orgId, sfOrgId: input.sfOrgId, ...fields })
-      if (ins.error === '23505') return refuse('duplicate_org')
+      const ins = await repo.insert({
+        spaceId: input.spaceId,
+        orgId: input.orgId,
+        sfOrgId: input.sfOrgId,
+        tokenVersion: 1,
+        ...fields,
+      })
+      if (ins.error === '23505') {
+        // 同じ space に先に入ったのなら競合、無ければほかの space が同じ SF 組織をつないでいる
+        const now = await repo.read(input.spaceId)
+        return refuse(now ? 'changed' : 'duplicate_org')
+      }
       if (ins.error) return refuse('save_failed')
     }
   } catch {
     return refuse('save_failed')
   }
 
-  // 保存が成功してから、古いトークンを取り消す（失敗は無視）
+  // 保存が成功してから、置き換えた行の古いトークンを取り消す（失敗は無視）
   if (existing && existing.refreshTokenEncrypted !== enc) {
     try {
       const old = await deps.decrypt(existing.refreshTokenEncrypted)
@@ -258,7 +284,7 @@ export async function disconnectSf(repo: SfConnRepo, spaceId: string, deps: SfDe
 
   let del: CountResult
   try {
-    del = await repo.deleteIfToken(spaceId, row.refreshTokenEncrypted)
+    del = await repo.deleteIfVersion(spaceId, row.tokenVersion)
   } catch {
     return { ok: false, code: 'failed' }
   }
@@ -280,7 +306,7 @@ export type AccessTokenResult =
 
 async function toNeedsReauth(repo: SfConnRepo, row: SfConnRow, code: string, deps: SfDeps): Promise<AccessTokenResult> {
   try {
-    const r = await repo.markNeedsReauth(row.spaceId, row.refreshTokenEncrypted, code)
+    const r = await repo.markNeedsReauth(row.spaceId, row.tokenVersion, code)
     if (r.error) return { ok: false, code: 'temporary' }
     if (r.count === 0) return { ok: false, code: 'temporary' } // 直前につなぎ直された。次回やり直す
   } catch {
@@ -315,6 +341,27 @@ export async function getSfAccessToken(repo: SfConnRepo, spaceId: string, deps: 
   const host = parseLoginHost(row.loginHost)
   if (!host) return { ok: false, code: 'temporary' }
 
+  // 更新を送る前に「借り」を取る（Rotation 下では、同じトークンでの更新が 2 本走ると最新のトークンまで失効する）
+  const nowMs = (deps.now ?? Date.now)()
+  try {
+    const claim = await repo.acquireRefreshLock(
+      spaceId,
+      row.tokenVersion,
+      new Date(nowMs + REFRESH_LEASE_MS).toISOString(),
+      new Date(nowMs).toISOString(),
+    )
+    if (claim.error || claim.count !== 1) return { ok: false, code: 'temporary' }
+  } catch {
+    return { ok: false, code: 'temporary' }
+  }
+  const release = async () => {
+    try {
+      await repo.releaseRefreshLock(spaceId, row.tokenVersion)
+    } catch {
+      // 借りは期限で切れる。外せなくても結果は変えない
+    }
+  }
+
   let res: Response
   try {
     res = await postForm(deps, `${loginBaseUrl(host)}/services/oauth2/token`, {
@@ -324,14 +371,20 @@ export async function getSfAccessToken(repo: SfConnRepo, spaceId: string, deps: 
       client_secret: deps.clientSecret,
     })
   } catch {
+    await release()
     return { ok: false, code: 'temporary' }
   }
 
-  if (res.status >= 500 || res.status === 429) return { ok: false, code: 'temporary' }
+  if (res.status >= 500 || res.status === 429) {
+    await release()
+    return { ok: false, code: 'temporary' }
+  }
   const body = await readJson(res)
   if (res.status !== 200) {
     const err = typeof body?.error === 'string' ? body.error : ''
+    // needs_reauth にする update が借りも外す
     if (res.status === 400 && err === 'invalid_grant') return toNeedsReauth(repo, row, 'invalid_grant', deps)
+    await release()
     const code = /^[a-z_]{1,40}$/.test(err) ? err : 'unknown_error'
     try {
       await deps.onConfigError?.(code)
@@ -341,20 +394,33 @@ export async function getSfAccessToken(repo: SfConnRepo, spaceId: string, deps: 
     return { ok: false, code: 'config_error' }
   }
 
+  // 新しい refresh_token が来たら、古いものはもう使えない。アクセストークンより先に保存する
+  const rotated = typeof body?.refresh_token === 'string' ? body.refresh_token : ''
+  if (rotated && rotated !== refreshToken) {
+    if (!(await replaceRotatedToken(repo, row, rotated, deps))) return { ok: false, code: 'temporary' }
+  } else {
+    await release()
+  }
+
   const accessToken = typeof body?.access_token === 'string' ? body.access_token : ''
   const instanceUrl = typeof body?.instance_url === 'string' ? parseInstanceUrl(body.instance_url) : null
   if (!accessToken || !instanceUrl) return { ok: false, code: 'temporary' }
+  return { ok: true, accessToken, instanceUrl }
+}
 
-  const rotated = typeof body?.refresh_token === 'string' ? body.refresh_token : ''
-  if (rotated && rotated !== refreshToken) {
+/** 差し替えを保存する。失敗・0 件なら 1 回だけやり直し、それでもだめなら false（成功を返さない） */
+async function replaceRotatedToken(repo: SfConnRepo, row: SfConnRow, rotated: string, deps: SfDeps): Promise<boolean> {
+  let enc: string | null = null
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const enc = await deps.encrypt(rotated)
-      await repo.replaceToken(spaceId, row.refreshTokenEncrypted, enc)
+      enc ??= await deps.encrypt(rotated)
+      const r = await repo.replaceToken(row.spaceId, row.tokenVersion, enc)
+      if (!r.error && r.count === 1) return true
     } catch {
-      // 保存できなくても、今回のアクセストークンは使える
+      // やり直す
     }
   }
-  return { ok: true, accessToken, instanceUrl }
+  return false
 }
 
 // ---------------------------------------------------------------------------
@@ -362,7 +428,7 @@ export async function getSfAccessToken(repo: SfConnRepo, spaceId: string, deps: 
 // ---------------------------------------------------------------------------
 
 const COLS =
-  'space_id, org_id, sf_org_id, sf_user_id, instance_url, login_host, refresh_token_encrypted, status, last_error_code, connected_by'
+  'space_id, org_id, sf_org_id, sf_user_id, instance_url, login_host, refresh_token_encrypted, status, last_error_code, connected_by, token_version'
 
 type DbRow = {
   space_id: string
@@ -375,6 +441,7 @@ type DbRow = {
   status: SfConnStatus
   last_error_code: string | null
   connected_by: string | null
+  token_version: number | string
 }
 
 function fromDb(r: DbRow): SfConnRow {
@@ -389,6 +456,7 @@ function fromDb(r: DbRow): SfConnRow {
     status: r.status,
     lastErrorCode: r.last_error_code,
     connectedBy: r.connected_by,
+    tokenVersion: Number(r.token_version),
   }
 }
 
@@ -403,6 +471,7 @@ function toDb(f: Partial<SfConnRow>): Record<string, unknown> {
   if (f.refreshTokenEncrypted !== undefined) out.refresh_token_encrypted = f.refreshTokenEncrypted
   if (f.status !== undefined) out.status = f.status
   if (f.lastErrorCode !== undefined) out.last_error_code = f.lastErrorCode
+  if (f.tokenVersion !== undefined) out.token_version = f.tokenVersion
   if (f.connectedBy !== undefined) {
     out.connected_by = f.connectedBy
     out.connected_at = new Date().toISOString()
@@ -428,36 +497,55 @@ export function supabaseSfConnRepo(db: SupabaseClient): SfConnRepo {
       const { error } = await t().insert(toDb(row))
       return { error: errCode(error) }
     },
-    async updateConnection(spaceId, sfOrgId, fields) {
+    async updateConnection(spaceId, sfOrgId, version, fields) {
       const { data, error } = await t()
-        .update(toDb(fields))
+        .update({ ...toDb(fields), token_version: version + 1, refresh_lock_until: null })
         .eq('space_id', spaceId)
         .eq('sf_org_id', sfOrgId)
+        .eq('token_version', version)
         .select('space_id')
       return { count: data?.length ?? 0, error: errCode(error) }
     },
-    async deleteIfToken(spaceId, tokenEnc) {
+    async deleteIfVersion(spaceId, version) {
       const { data, error } = await t()
         .delete()
         .eq('space_id', spaceId)
-        .eq('refresh_token_encrypted', tokenEnc)
+        .eq('token_version', version)
         .select('space_id')
       return { count: data?.length ?? 0, error: errCode(error) }
     },
-    async markNeedsReauth(spaceId, tokenEnc, code) {
+    async markNeedsReauth(spaceId, version, code) {
       const { data, error } = await t()
-        .update({ status: 'needs_reauth', last_error_code: code })
+        .update({ status: 'needs_reauth', last_error_code: code, refresh_lock_until: null })
         .eq('space_id', spaceId)
         .eq('status', 'active')
-        .eq('refresh_token_encrypted', tokenEnc)
+        .eq('token_version', version)
         .select('space_id')
       return { count: data?.length ?? 0, error: errCode(error) }
     },
-    async replaceToken(spaceId, oldEnc, newEnc) {
+    async acquireRefreshLock(spaceId, version, untilIso, nowIso) {
       const { data, error } = await t()
-        .update({ refresh_token_encrypted: newEnc })
+        .update({ refresh_lock_until: untilIso })
         .eq('space_id', spaceId)
-        .eq('refresh_token_encrypted', oldEnc)
+        .eq('token_version', version)
+        .eq('status', 'active')
+        .or(`refresh_lock_until.is.null,refresh_lock_until.lt.${nowIso}`)
+        .select('space_id')
+      return { count: data?.length ?? 0, error: errCode(error) }
+    },
+    async replaceToken(spaceId, version, newEnc) {
+      const { data, error } = await t()
+        .update({ refresh_token_encrypted: newEnc, token_version: version + 1, refresh_lock_until: null })
+        .eq('space_id', spaceId)
+        .eq('token_version', version)
+        .select('space_id')
+      return { count: data?.length ?? 0, error: errCode(error) }
+    },
+    async releaseRefreshLock(spaceId, version) {
+      const { data, error } = await t()
+        .update({ refresh_lock_until: null })
+        .eq('space_id', spaceId)
+        .eq('token_version', version)
         .select('space_id')
       return { count: data?.length ?? 0, error: errCode(error) }
     },

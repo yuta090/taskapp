@@ -17,7 +17,9 @@ export const SF_RESULT_CODES = [
   'invalid_response',
   'org_mismatch',
   'duplicate_org',
+  'changed',
   'save_failed',
+  'failed',
   'not_configured',
 ] as const
 
@@ -62,7 +64,9 @@ const MESSAGES: Record<SfResultCode, { tone: SfResultTone; text: string }> = {
     tone: 'error',
     text: 'この Salesforce の組織は、ほかのプロジェクトにつながっています。1 つの組織は 1 つのプロジェクトにだけつなげます。',
   },
+  changed: { tone: 'error', text: 'ほかの操作と重なりました。もう一度つないでください。' },
   save_failed: { tone: 'error', text: '接続を保存できませんでした。もう一度やり直してください。' },
+  failed: { tone: 'error', text: '接続の確認ができませんでした。時間をおいてやり直してください。' },
   not_configured: {
     tone: 'error',
     text: 'Salesforce 接続の準備がまだ済んでいません。運営にお問い合わせください。',

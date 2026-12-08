@@ -44,6 +44,7 @@ export async function POST(request: NextRequest) {
 
   const perm = await checkSfPermission(supabase as unknown as SupabaseClient, spaceId)
   if (!perm.ok) {
+    if (perm.reason === 'failed') return NextResponse.json({ error: 'failed' }, { status: 500 })
     return NextResponse.json({ error: perm.reason }, { status: perm.reason === 'not_found' ? 404 : 403 })
   }
 

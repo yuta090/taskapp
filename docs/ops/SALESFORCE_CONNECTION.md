@@ -9,8 +9,11 @@ Salesforce 側の External Client App（または Connected App）は、次の�
 - OAuth の範囲は `api` と `refresh_token` の 2 つだけにする
 - コールバック URL は `https://<アプリのドメイン>/api/crm/salesforce/callback` を 1 つだけ登録する
 - 「Web サーバーフローで secret を要求」「更新トークンフローで secret を要求」「PKCE を要求」を有効にする
-- **Refresh Token Rotation は切る**。cron と「今すぐ同期」が同時に更新すると、片方が `invalid_grant` になり、つながっている space が再接続待ちになる
+- **Refresh Token Rotation は必須（新規の External Client App は外せない）**。更新のたびに新しい refresh token が返り、使い終わった古いものを再利用すると最新のものまで失効する。TaskApp は差し替えを保存し、同じ接続の更新を 1 本に絞る（更新の前に 30 秒の「借り」を取り、取れなければ今回は見送る）
+- **PKCE も必須**。TaskApp は常に PKCE（S256）を付けて認可を始める
+- **30 日使わないと refresh token が切れる**（アイドル期限）。切れた接続は「つなぎ直す」が出る
 - 本番と develop は接続アプリを分ける。本番の client secret を develop・preview の環境変数に置かない
+- **配布**: Local の External Client App は、作った Salesforce 組織でしか使えない。お客様の組織でつなぐには、Packageable にしてパッケージで配布する（具体の手順は Developer Edition 2 つでの実機確認のあとで書く）
 
 ## 環境変数
 

@@ -139,6 +139,14 @@ describe('POST /api/crm/salesforce/disconnect', () => {
     expect(createAdminMock).not.toHaveBeenCalled()
   })
 
+  it('権限確認の読み込み失敗は 500 failed（404 にしない）。行には触れない', async () => {
+    checkPermMock.mockResolvedValue({ ok: false, reason: 'failed' })
+    const res = await call({ spaceId: SPACE })
+    expect(res.status).toBe(500)
+    expect(await res.json()).toEqual({ error: 'failed' })
+    expect(createAdminMock).not.toHaveBeenCalled()
+  })
+
   it('成功: 200 {ok:true, revoked:true}。admin は channel app・本人で作り、revoke は本文で送る', async () => {
     const res = await call({ spaceId: SPACE })
     expect(res.status).toBe(200)

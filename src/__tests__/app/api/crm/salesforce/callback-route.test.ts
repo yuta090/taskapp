@@ -136,7 +136,13 @@ beforeEach(() => {
           db.inserted.push(row)
           return { error: db.insertError }
         },
-        update: () => ({ eq: () => ({ eq: () => ({ select: async () => ({ data: [{ space_id: SPACE }], error: null }) }) }) }),
+        update: () => {
+          const chain: { eq: () => typeof chain; select: () => Promise<unknown> } = {
+            eq: () => chain,
+            select: async () => ({ data: [{ space_id: SPACE }], error: null }),
+          }
+          return chain
+        },
       }
     },
   }))
@@ -162,6 +168,8 @@ describe('GET /api/crm/salesforce/callback', () => {
     expect(location(res)).toBe(`${SETTINGS}&sf=connected`)
     expect(createAdminMock).toHaveBeenCalledWith({ channel: 'app', actorUserId: USER })
     expect(checkPermMock).toHaveBeenCalledWith(userClient, SPACE)
+    // 開始から戻るまでと、交換のあと保存の直前に、権限を確かめ直す
+    expect(checkPermMock).toHaveBeenCalledTimes(2)
 
     const [tokenUrl, init] = tokenCalls()[0] as [string, RequestInit]
     expect(tokenUrl).toBe('https://login.salesforce.com/services/oauth2/token')
@@ -205,7 +213,8 @@ describe('GET /api/crm/salesforce/callback', () => {
     const res = await call({ query: { code: 'c', state: 's' }, cookies: { '__Host-crm_sf_pkce_abc': 'v', crm_sf_pkce_def: 'v' } })
     expect(new URL(location(res)).pathname).toBe('/')
     expect(new URL(location(res)).searchParams.get('sf')).toBe('not_configured')
-    expectCleared(res, ['__Host-crm_sf_pkce_abc', 'crm_sf_pkce_def'])
+    // state を確かめられないので、どの cookie も消さない（10 分で切れる）
+    expect(res.headers.getSetCookie()).toEqual([])
     expect(getUserCalled()).toBe(false)
   })
 
@@ -251,7 +260,7 @@ describe('GET /api/crm/salesforce/callback', () => {
     expect(db.inserted).toHaveLength(0)
   })
 
-  it('cc と合わない cookie は pkce_mismatch。ほかの cookie も消す', async () => {
+  it('cc と合わない cookie は pkce_mismatch。消すのは state の cc の cookie だけ', async () => {
     const s = makeState()
     const wrong = createPkcePair().verifier
     const res = await call({
@@ -261,8 +270,20 @@ describe('GET /api/crm/salesforce/callback', () => {
     expect(location(res)).toBe(`${SETTINGS}&sf=pkce_mismatch`)
     expect(tokenCalls()).toHaveLength(0)
     expect(db.inserted).toHaveLength(0)
-    expectCleared(res, [s.cookieName, 'crm_sf_pkce_old'])
-    expect(res.headers.getSetCookie().some((c) => c.startsWith('unrelated='))).toBe(false)
+    expectCleared(res, [s.cookieName])
+    const set = res.headers.getSetCookie()
+    expect(set.some((c) => c.startsWith('crm_sf_pkce_old='))).toBe(false)
+    expect(set.some((c) => c.startsWith('unrelated='))).toBe(false)
+  })
+
+  it('state が無効なら、どの cookie も消さない', async () => {
+    const good = makeState()
+    const res = await call({
+      query: { code: 'c', state: 'broken' },
+      cookies: { [good.cookieName]: good.verifier, crm_sf_pkce_old: 'x' },
+    })
+    expect(location(res)).toBe(`${APP}/?sf=invalid_state`)
+    expect(res.headers.getSetCookie()).toEqual([])
   })
 
   it('期限切れの state は invalid_state', async () => {
@@ -315,6 +336,39 @@ describe('GET /api/crm/salesforce/callback', () => {
     expect(tokenCalls()).toHaveLength(0)
     expect(db.inserted).toHaveLength(0)
     expectCleared(res, [s.cookieName])
+  })
+
+  it('交換のあと保存の直前に権限が無くなっていたら、取得したトークンを取り消して forbidden。保存しない', async () => {
+    checkPermMock.mockResolvedValueOnce({ ok: true, orgId: ORG }).mockResolvedValueOnce({ ok: false, reason: 'forbidden' })
+    const s = makeState()
+    const res = await call({ query: { code: 'c', state: s.state }, cookies: { [s.cookieName]: s.verifier } })
+    expect(location(res)).toBe(`${SETTINGS}&sf=forbidden`)
+    expect(tokenCalls()).toHaveLength(1)
+    expect(revokeCalls()).toHaveLength(1)
+    const [, init] = revokeCalls()[0] as [string, RequestInit]
+    expect(new URLSearchParams(String(init.body)).get('token')).toBe('RT-secret')
+    expect(createAdminMock).not.toHaveBeenCalled()
+    expect(db.inserted).toHaveLength(0)
+    expect(location(res)).not.toContain('RT-secret')
+    expectCleared(res, [s.cookieName])
+  })
+
+  it('保存の直前の再確認で orgId が変わっていても、トークンを取り消して forbidden', async () => {
+    checkPermMock.mockResolvedValueOnce({ ok: true, orgId: ORG }).mockResolvedValueOnce({ ok: true, orgId: OTHER_USER })
+    const s = makeState()
+    const res = await call({ query: { code: 'c', state: s.state }, cookies: { [s.cookieName]: s.verifier } })
+    expect(location(res)).toBe(`${SETTINGS}&sf=forbidden`)
+    expect(revokeCalls()).toHaveLength(1)
+    expect(db.inserted).toHaveLength(0)
+  })
+
+  it('保存の直前の再確認が読み込み失敗でも、トークンを取り消して forbidden', async () => {
+    checkPermMock.mockResolvedValueOnce({ ok: true, orgId: ORG }).mockResolvedValueOnce({ ok: false, reason: 'failed' })
+    const s = makeState()
+    const res = await call({ query: { code: 'c', state: s.state }, cookies: { [s.cookieName]: s.verifier } })
+    expect(location(res)).toBe(`${SETTINGS}&sf=forbidden`)
+    expect(revokeCalls()).toHaveLength(1)
+    expect(db.inserted).toHaveLength(0)
   })
 
   it('space が消えていた（not_found）ときも forbidden', async () => {

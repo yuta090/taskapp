@@ -8,7 +8,7 @@
 --
 -- 節:
 --   1) 準備（チェックの行・接続・人の対応）
---   2) 列の権限（refresh_token_encrypted は select * も 42501）
+--   2) 列の権限（refresh_token_encrypted・token_version・refresh_lock_until は authenticated が読めない。select * も 42501）
 --   3) 役割 × 操作の表（読める人だけ select・authenticated は書けない・service_role は書ける）
 --   4) 制約（形・許可するホスト・status・token）
 --   5) unique (org_id, sf_org_id)・space_id が主キー・crm_touch
@@ -149,6 +149,22 @@ select test.check('col_token_select_sadm', test.as('authenticated', :'sadm', 'se
 select test.check('col_token_select_madm_aal2', test.as('authenticated', :'madm', 'select refresh_token_encrypted from public.crm_sf_connections', 'aal2'), 'error:42501');
 select test.check('col_token_select_mfa_aal2', test.as('authenticated', :'mfa', 'select refresh_token_encrypted from public.crm_sf_connections', 'aal2'), 'error:42501');
 select test.check('col_token_in_where', test.as('authenticated', :'wr', 'select count(space_id) from public.crm_sf_connections where refresh_token_encrypted is not null'), 'error:42501');
+-- 世代番号と借りの期限（Refresh Token Rotation の競合を止める列）。authenticated には読ませない
+select test.check('col_version_select_wr', test.as('authenticated', :'wr', 'select token_version from public.crm_sf_connections'), 'error:42501');
+select test.check('col_version_select_sadm', test.as('authenticated', :'sadm', 'select token_version from public.crm_sf_connections'), 'error:42501');
+select test.check('col_lock_select_wr', test.as('authenticated', :'wr', 'select refresh_lock_until from public.crm_sf_connections'), 'error:42501');
+select test.check('col_lock_select_sadm', test.as('authenticated', :'sadm', 'select refresh_lock_until from public.crm_sf_connections'), 'error:42501');
+select test.check('col_version_exists', (select coalesce(string_agg(a.attname || ':' || format_type(a.atttypid, a.atttypmod) || ':' || a.attnotnull::text || ':' || coalesce(pg_get_expr(d.adbin, d.adrelid), ''), ',' order by a.attname), '')
+  from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+  where a.attrelid = to_regclass('public.crm_sf_connections') and a.attname in ('token_version', 'refresh_lock_until') and not a.attisdropped),
+  'refresh_lock_until:timestamp with time zone:false:,token_version:bigint:true:1');
+select test.check('col_version_default_s1', test.pg('select token_version::text || ''/'' || coalesce(refresh_lock_until::text, ''null'') from public.crm_sf_connections where space_id = ''b1000000-0000-0000-0000-000000000001'''), '1/null');
+select test.check('col_version_cas_update', test.as('service_role', null,
+  'update public.crm_sf_connections set token_version = token_version + 1, refresh_lock_until = now() where space_id = ''b1000000-0000-0000-0000-000000000001'' and token_version = 1'), 'rows:1');
+select test.check('col_version_cas_stale', test.as('service_role', null,
+  'update public.crm_sf_connections set token_version = token_version + 1 where space_id = ''b1000000-0000-0000-0000-000000000001'' and token_version = 1'), 'rows:0');
+select test.check('col_version_cas_reset', test.as('service_role', null,
+  'update public.crm_sf_connections set token_version = 1, refresh_lock_until = null where space_id = ''b1000000-0000-0000-0000-000000000001'''), 'rows:1');
 select test.check('col_select_star_wr', test.as('authenticated', :'wr', 'select count(*) from (select * from public.crm_sf_connections) t'), 'error:42501');
 select test.check('col_select_star_sadm', test.as('authenticated', :'sadm', 'select count(*) from (select * from public.crm_sf_connections) t'), 'error:42501');
 select test.check('col_returning_star_not_reachable', test.as('authenticated', :'wr', 'select to_jsonb(c)::text from public.crm_sf_connections c'), 'error:42501');
@@ -444,6 +460,12 @@ select test.check('tp_map_delete_table',   test.tbl_priv('authenticated', 'publi
 select test.check('tp_conn_token_select',  test.col_priv('authenticated', 'public.crm_sf_connections', 'refresh_token_encrypted', 'select'), 'false');
 select test.check('tp_conn_token_insert',  test.col_priv('authenticated', 'public.crm_sf_connections', 'refresh_token_encrypted', 'insert'), 'false');
 select test.check('tp_conn_token_update',  test.col_priv('authenticated', 'public.crm_sf_connections', 'refresh_token_encrypted', 'update'), 'false');
+select test.check('tp_conn_version_select', test.col_priv('authenticated', 'public.crm_sf_connections', 'token_version', 'select'), 'false');
+select test.check('tp_conn_version_update', test.col_priv('authenticated', 'public.crm_sf_connections', 'token_version', 'update'), 'false');
+select test.check('tp_conn_version_insert', test.col_priv('authenticated', 'public.crm_sf_connections', 'token_version', 'insert'), 'false');
+select test.check('tp_conn_lock_select',    test.col_priv('authenticated', 'public.crm_sf_connections', 'refresh_lock_until', 'select'), 'false');
+select test.check('tp_conn_lock_update',    test.col_priv('authenticated', 'public.crm_sf_connections', 'refresh_lock_until', 'update'), 'false');
+select test.check('tp_conn_lock_insert',    test.col_priv('authenticated', 'public.crm_sf_connections', 'refresh_lock_until', 'insert'), 'false');
 select test.check('tp_conn_status_select', test.col_priv('authenticated', 'public.crm_sf_connections', 'status', 'select'), 'true');
 select test.check('tp_conn_sf_org_select', test.col_priv('authenticated', 'public.crm_sf_connections', 'sf_org_id', 'select'), 'true');
 select test.check('tp_conn_status_update', test.col_priv('authenticated', 'public.crm_sf_connections', 'status', 'update'), 'false');

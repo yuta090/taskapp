@@ -50,7 +50,8 @@ export function isSameOrigin(request: Request, appOrigin: string): boolean {
   return request.headers.get('origin') === appOrigin
 }
 
-export type SfPermissionResult = { ok: true; orgId: string } | { ok: false; reason: 'not_found' | 'forbidden' }
+/** failed: spaces の読み取りの失敗（行が無いのとは区別する）。呼び出し側は 500 にする */
+export type SfPermissionResult = { ok: true; orgId: string } | { ok: false; reason: 'not_found' | 'forbidden' | 'failed' }
 
 /**
  * 営業機能が開いていて、チェックを付けられる人（app_can_manage_crm）かつ編集できる人（app_can_write_crm）か。
@@ -58,15 +59,16 @@ export type SfPermissionResult = { ok: true; orgId: string } | { ok: false; reas
  */
 export async function checkSfPermission(supabase: SupabaseClient, spaceId: string): Promise<SfPermissionResult> {
   const { data, error } = await supabase.from('spaces').select('org_id').eq('id', spaceId).maybeSingle()
+  if (error) return { ok: false, reason: 'failed' }
   const orgId = (data as { org_id?: unknown } | null)?.org_id
-  if (error || typeof orgId !== 'string' || !orgId) return { ok: false, reason: 'not_found' }
+  if (typeof orgId !== 'string' || !orgId) return { ok: false, reason: 'not_found' }
   if (!isCrmEnabledForOrg(orgId)) return { ok: false, reason: 'forbidden' }
   const args = { p_space: spaceId, p_org: orgId }
   const [manage, write] = await Promise.all([
     supabase.rpc('app_can_manage_crm', args),
     supabase.rpc('app_can_write_crm', args),
   ])
-  if (manage.error || write.error) return { ok: false, reason: 'forbidden' }
+  if (manage.error || write.error) return { ok: false, reason: 'failed' }
   if (manage.data !== true || write.data !== true) return { ok: false, reason: 'forbidden' }
   return { ok: true, orgId }
 }

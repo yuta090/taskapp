@@ -124,6 +124,14 @@ describe('POST /api/crm/salesforce/connect', () => {
     expect(res.headers.get('set-cookie')).toBeNull()
   })
 
+  it('権限確認の読み込み失敗は 500 failed（404 にしない）', async () => {
+    checkPermMock.mockResolvedValue({ ok: false, reason: 'failed' })
+    const res = await call(good)
+    expect(res.status).toBe(500)
+    expect(await res.json()).toEqual({ error: 'failed' })
+    expect(res.headers.get('set-cookie')).toBeNull()
+  })
+
   it('成功: 200 JSON の url・cookie・state', async () => {
     const before = Date.now()
     const res = await call({ spaceId: SPACE, loginHost: 'Acme.My.Salesforce.com' })

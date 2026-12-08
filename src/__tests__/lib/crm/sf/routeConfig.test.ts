@@ -137,9 +137,10 @@ describe('checkSfPermission', () => {
     expect(s.rpc).not.toHaveBeenCalled()
   })
 
-  it('spaces の読み込みエラーも not_found', async () => {
+  it('spaces の読み込みエラーは not_found にせず failed（行が無いのとは区別する）', async () => {
     const s = fakeSupabase({ fromError: true })
-    await expect(checkSfPermission(s.client, SPACE)).resolves.toEqual({ ok: false, reason: 'not_found' })
+    await expect(checkSfPermission(s.client, SPACE)).resolves.toEqual({ ok: false, reason: 'failed' })
+    expect(s.rpc).not.toHaveBeenCalled()
   })
 
   it('営業機能が開いていない組織は forbidden', async () => {
@@ -152,12 +153,27 @@ describe('checkSfPermission', () => {
   it.each([
     ['manage が false', { manage: { data: false, error: null } }],
     ['write が false', { write: { data: false, error: null } }],
-    ['manage の rpc エラー', { manage: { data: null, error: { message: 'x' } } }],
-    ['write の rpc エラー', { write: { data: null, error: { message: 'x' } } }],
     ['manage が true 以外', { manage: { data: 'true', error: null } }],
   ])('%s は forbidden', async (_n, opts) => {
     const s = fakeSupabase(opts)
     await expect(checkSfPermission(s.client, SPACE)).resolves.toEqual({ ok: false, reason: 'forbidden' })
+  })
+})
+
+describe('checkSfPermission（確認の失敗）', () => {
+  it.each([
+    ['manage の rpc エラー', 'manage'],
+    ['write の rpc エラー', 'write'],
+  ])('%s は forbidden にせず failed', async (_n, which) => {
+    const rpc = vi.fn(async (fn: string) =>
+      fn === `app_can_${which}_crm` ? { data: null, error: { message: 'x' } } : { data: true, error: null },
+    )
+    const client = {
+      from: () => ({ select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: { org_id: ORG }, error: null }) }) }) }),
+      rpc,
+    } as never
+    isCrmEnabledMock.mockReturnValue(true)
+    await expect(checkSfPermission(client, SPACE)).resolves.toEqual({ ok: false, reason: 'failed' })
   })
 })
 

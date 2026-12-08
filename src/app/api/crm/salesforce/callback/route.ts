@@ -6,28 +6,29 @@ import { mfaRedirectResponse } from '@/lib/auth/apiMfaGuard'
 import { pkceChallengeOf, pkceCookieName, verifySfState } from '@/lib/crm/sf/oauthState'
 import type { SfResultCode } from '@/lib/crm/sf/resultCodes'
 import { checkSfPermission, readSfConfig, sfDeps, sfSettingsPath } from '@/lib/crm/sf/routeConfig'
-import { exchangeSfCode, saveSfConnection, supabaseSfConnRepo } from '@/lib/crm/sf/tokenStore'
+import { exchangeSfCode, revokeSfToken, saveSfConnection, supabaseSfConnRepo } from '@/lib/crm/sf/tokenStore'
 
 /**
  * Salesforce 接続の戻り先。裁定: .claude/handoffs/crm/pr20-sf-connection-decision.md
- * - どの分岐の応答でも verifier の cookie を消す（二度踏みは cookie と SF の認可コード 1 回きりで止める）。
+ * - 署名を確かめられた state の cc に対応する verifier の cookie だけを、応答で消す（二度踏みは cookie と SF の認可コード 1 回きりで止める）。
+ *   state が無効・設定が無いときは何も消さない（cookie は 10 分で切れる）。
  * - 戻り先は appOrigin＋サーバーが組んだパスだけ。クエリには結果コードの列挙の値だけを載せる。
  *   SF の error_description・code・state・トークンは URL にもログにも出さない。
  */
 export const runtime = 'nodejs'
 
-const PKCE_COOKIE_PREFIXES = ['__Host-crm_sf_pkce_', 'crm_sf_pkce_']
-
 export async function GET(request: NextRequest) {
   const config = readSfConfig()
 
-  /** 応答に、リクエストにある verifier の cookie の削除を足す */
+  /** 署名を確かめられた state の cc に対応する verifier の cookie の名前（確かめるまでは null） */
+  let pkceCookie: string | null = null
+
+  /** 応答に、その verifier の cookie の削除を足す */
   const finish = (response: NextResponse): NextResponse => {
-    for (const { name } of request.cookies.getAll()) {
-      if (!PKCE_COOKIE_PREFIXES.some((p) => name.startsWith(p))) continue
-      response.cookies.set(name, '', {
+    if (pkceCookie) {
+      response.cookies.set(pkceCookie, '', {
         httpOnly: true,
-        secure: name.startsWith('__Host-') || (config?.secureCookie ?? false),
+        secure: pkceCookie.startsWith('__Host-') || (config?.secureCookie ?? false),
         sameSite: 'lax',
         path: '/',
         maxAge: 0,
@@ -50,14 +51,16 @@ export async function GET(request: NextRequest) {
   let back: string | null = null
 
   try {
+    const params = request.nextUrl.searchParams
+    const state = verifySfState(params.get('state') ?? '', config.stateSecret)
+    if (state) pkceCookie = pkceCookieName(state.cc, config.secureCookie)
+
     const supabase = await createClient()
     const {
       data: { user },
     } = await supabase.auth.getUser()
     if (!user) return finish(NextResponse.redirect(`${appOrigin}/login`))
 
-    const params = request.nextUrl.searchParams
-    const state = verifySfState(params.get('state') ?? '', config.stateSecret)
     const settings = state ? sfSettingsPath(state.orgId, state.spaceId) : null
 
     // 二要素認証: 戻り先は設定画面（callback の URL は入れない）
@@ -87,6 +90,13 @@ export async function GET(request: NextRequest) {
       deps,
     )
     if (!exchanged.ok) return to(back, exchanged.code)
+
+    // 交換のあと保存の直前にも、権限を確かめ直す（外されていたら、取得したトークンを取り消して保存しない）
+    const permAfter = await checkSfPermission(supabase as unknown as SupabaseClient, state.spaceId)
+    if (!permAfter.ok || permAfter.orgId !== state.orgId) {
+      await revokeSfToken(state.loginHost, exchanged.refreshToken, deps)
+      return to(back, 'forbidden')
+    }
 
     const admin = createAdminClient({ channel: 'app', actorUserId: user.id }) as SupabaseClient
     const saved = await saveSfConnection(

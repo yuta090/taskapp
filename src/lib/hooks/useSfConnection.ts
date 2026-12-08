@@ -97,10 +97,10 @@ export function useSfConnection({ spaceId, enabled = true }: UseSfConnectionOpti
       queryClient.setQueryData(queryKey, null)
       return { revoked: data.revoked === true }
     }
-    if (status === 404) {
-      // もう切断されていた。こちらに写しが無いので、SF 側の取り消しを頼む材料も無い
+    if (status === 404 && data.error === 'not_connected') {
+      // もう切断されていた。SF 側を取り消したかは分からないので、手で取り消す案内を出す側に倒す
       queryClient.setQueryData(queryKey, null)
-      return { revoked: true }
+      return { revoked: false }
     }
     // 409 は直前につなぎ直された。いまの状態を読み直して見せる
     if (status === 409) void queryClient.invalidateQueries({ queryKey })

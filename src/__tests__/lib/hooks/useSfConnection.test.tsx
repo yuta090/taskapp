@@ -112,7 +112,7 @@ describe('useSfConnection.disconnect', () => {
     expect(qc.getQueryData(crmQueryKeys.sfConnection(SPACE))).toBeNull()
   })
 
-  it('404（もう切断済み）は手元を消し、手動の取り消しの案内は出さない（revoked:true）', async () => {
+  it('404 の not_connected（もう切断済み）は手元を消し、取り消したかは分からないので revoked:false（手で取り消す案内を出す側）', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: 'not_connected' }), { status: 404 })))
     const { qc, result } = setup(row)
     await waitFor(() => expect(result.current.connection).toEqual(row))
@@ -120,8 +120,24 @@ describe('useSfConnection.disconnect', () => {
     await act(async () => {
       out = await result.current.disconnect()
     })
-    expect(out).toEqual({ revoked: true })
+    expect(out).toEqual({ revoked: false })
     expect(qc.getQueryData(crmQueryKeys.sfConnection(SPACE))).toBeNull()
+  })
+
+  it('それ以外の 404（space が見つからない）は例外にし、手元の接続は残す', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: 'not_found' }), { status: 404 })))
+    const { qc, result } = setup(row)
+    await waitFor(() => expect(result.current.connection).toEqual(row))
+    await expect(result.current.disconnect()).rejects.toThrow()
+    expect(qc.getQueryData(crmQueryKeys.sfConnection(SPACE))).toEqual(row)
+  })
+
+  it('本文が読めない 404 も例外にし、手元の接続は残す', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('<html>', { status: 404 })))
+    const { qc, result } = setup(row)
+    await waitFor(() => expect(result.current.connection).toEqual(row))
+    await expect(result.current.disconnect()).rejects.toThrow()
+    expect(qc.getQueryData(crmQueryKeys.sfConnection(SPACE))).toEqual(row)
   })
 
   it('500 は例外にし、手元の接続は残す', async () => {

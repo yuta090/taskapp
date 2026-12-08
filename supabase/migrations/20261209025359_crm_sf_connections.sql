@@ -19,8 +19,9 @@
 --   refresh_token_encrypted は authenticated に grant しない（select * も 42501 になる）。
 --   トークンの列を返す definer 関数・ビューは作らない。Realtime の publication に入れない。
 --   change_log では列名が encrypted で終わるので [redacted] になる。
+--   token_version・refresh_lock_until（Refresh Token Rotation の世代番号と借りの期限）も authenticated に grant しない。
 --
--- 冪等: create table if not exists・制約は名前つき・crm_attach と grant は毎回やり直す。
+-- 冪等: create table if not exists・add column if not exists・制約は名前つき・crm_attach と grant は毎回やり直す。
 -- 当て方: 新しい表を作るだけ。既存の表・行は変えない。migration とコードの順番は問わない（コードが先でも表が無いだけ）。
 -- 不可逆な点: なし。
 -- ロールバック:
@@ -72,6 +73,13 @@ create table if not exists public.crm_sf_connections (
     check (last_error_code is null or last_error_code ~ '^[a-z_]{1,40}$'),
   constraint crm_sf_connections_token_check check (char_length(refresh_token_encrypted) > 0)
 );
+
+-- Salesforce の External Client App は Refresh Token Rotation が必須。古い refresh token を再利用すると最新のものまで失効する。
+-- token_version: トークンを書き換えるたびに 1 増やす世代番号（暗号文を比較条件にしないため）。
+-- refresh_lock_until: 更新を送る前に取る「借り」の期限（同じ接続の更新を 1 本に絞る）。
+-- どちらも authenticated に grant しない（下の列指定の grant に入れない）。
+alter table public.crm_sf_connections add column if not exists token_version bigint not null default 1;
+alter table public.crm_sf_connections add column if not exists refresh_lock_until timestamptz;
 
 comment on table public.crm_sf_connections is
   'CRM の Salesforce の接続（space ごとに 1 行）。refresh_token_encrypted は authenticated に grant しない。書くのは service role のルートだけ';
