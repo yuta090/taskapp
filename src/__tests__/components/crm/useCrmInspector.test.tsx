@@ -262,6 +262,7 @@ describe('useCrmInspector — 結んだプロジェクトの行・作って結�
           projectsSection: {
             create: {
               disabledReason: string | null
+              onDiscard: () => void
               onCreate: (
                 name: string,
                 resume?: { id: string; name: string }
@@ -324,6 +325,20 @@ describe('useCrmInspector — 結んだプロジェクトの行・作って結�
       await expect(createOf().onCreate('導入')).resolves.toEqual({ message: '結べませんでした', created })
       await expect(createOf().onCreate('導入', created)).resolves.toBeNull()
       expect(createProjectAndLink).toHaveBeenLastCalledWith('導入', created)
+    })
+
+    it('結び直しが DB に断られたときは、その理由の文を返す。取りやめは discardUnlinked を呼ぶ', async () => {
+      const created = { id: 'p9', name: '導入' }
+      const discardUnlinked = vi.fn()
+      const createProjectAndLink = vi.fn().mockResolvedValue({ ok: false, message: '結べませんでした', createdProject: created, linkRejected: true })
+      h.projects.mockReturnValue(projectsResult({ createProjectAndLink, discardUnlinked }))
+      renderHarness({ kind: 'opportunity', id: 'o1' })
+      await screen.findByTestId('opportunity-inspector')
+
+      const out = await createOf().onCreate('導入', created)
+      expect(out).toMatchObject({ created, message: expect.stringContaining('メンバーでなくなった') })
+      createOf().onDiscard()
+      expect(discardUnlinked).toHaveBeenCalledTimes(1)
     })
   })
 })

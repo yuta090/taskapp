@@ -361,4 +361,59 @@ describe('AccountProjectsSection — 作成済みで結べなかったプロジ�
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '結び直す' })) })
     expect(onCreate).toHaveBeenCalledWith('導入 A', { id: 'p9', name: '導入 A' })
   })
+
+  it('「このプロジェクトを結ばずに閉じる」を押すと onDiscard を呼び、フォームを閉じる（onCreate は呼ばない）。「やめる」では呼ばない', async () => {
+    const onCreate = vi.fn<OnCreate>(async () => null)
+    const onDiscard = vi.fn()
+    render(
+      <AccountProjectsSection
+        items={[]}
+        canEdit
+        create={{ accountId: 'acc-1', initialName: '商談', disabledReason: null, relink: { id: 'p9', name: '導入 A' }, onCreate, onDiscard }}
+      />
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを結び直す' }))
+    fireEvent.click(screen.getByRole('button', { name: 'やめる' }))
+    expect(onDiscard).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを結び直す' }))
+    fireEvent.click(screen.getByRole('button', { name: 'このプロジェクトを結ばずに閉じる' }))
+    expect(onDiscard).toHaveBeenCalledTimes(1)
+    expect(onCreate).not.toHaveBeenCalled()
+    expect(screen.queryByRole('textbox', { name: 'プロジェクト名' })).toBeNull()
+  })
+
+  it('フォームを閉じた状態の「結び直す」の案内にも、取りやめるボタンを出す。押すと onDiscard を呼ぶ', () => {
+    const onDiscard = vi.fn()
+    render(
+      <AccountProjectsSection
+        items={[]}
+        canEdit
+        create={{ accountId: 'acc-1', initialName: '商談', disabledReason: null, relink: { id: 'p9', name: '導入 A' }, onCreate: vi.fn<OnCreate>(async () => null), onDiscard }}
+      />
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'このプロジェクトを結ばずに閉じる' }))
+    expect(onDiscard).toHaveBeenCalledTimes(1)
+  })
+
+  it('結び直しが断られた理由を出し、その場で取りやめられる。取りやめると「作る」の形に戻る', async () => {
+    const created = { id: 'p9', name: '導入 A' }
+    const onDiscard = vi.fn()
+    const onCreate = vi.fn<OnCreate>(async () => ({ message: '導入 A は結べません。削除されたか、メンバーでなくなった可能性があります', created }))
+    render(<AccountProjectsSection items={[]} canEdit create={{ accountId: 'acc-1', initialName: '商談', disabledReason: null, onCreate, onDiscard }} />)
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '作る' })) })
+    expect(await screen.findByRole('alert')).toHaveTextContent('削除されたか')
+    fireEvent.click(screen.getByRole('button', { name: 'このプロジェクトを結ばずに閉じる' }))
+    expect(onDiscard).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('alert')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    expect(screen.getByRole('textbox', { name: 'プロジェクト名' })).toBeEnabled()
+  })
+
+  it('結び直す前（作った直後）には取りやめるボタンを出さない', () => {
+    render(<AccountProjectsSection items={[]} canEdit create={{ accountId: 'acc-1', initialName: '商談', disabledReason: null, onCreate: vi.fn<OnCreate>(async () => null), onDiscard: vi.fn() }} />)
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    expect(screen.queryByRole('button', { name: 'このプロジェクトを結ばずに閉じる' })).toBeNull()
+  })
 })

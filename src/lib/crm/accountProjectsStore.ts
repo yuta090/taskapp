@@ -190,6 +190,12 @@ export function clearUnlinkedProject(queryClient: QueryClient, userId: string, s
   emit(store)
 }
 
+/** 結ばずに取りやめる（作ったプロジェクトは残したまま、「結び直す」の記録を消して「作る」に戻す） */
+export function discardUnlinkedProject(queryClient: QueryClient, userId: string, spaceId: string, accountId: string): void {
+  const store = storeOf(queryClient)
+  if (store.unlinked.delete(creatingKey(userId, spaceId, accountId))) emit(store)
+}
+
 /** 自分の権限を変えた space の一覧（変わるたびに別の Map。変わらない間は同じ値） */
 export function getSelfAccessHolds(queryClient: QueryClient): ReadonlyMap<string, SelfAccessHold> {
   return storeOf(queryClient).selfAccess

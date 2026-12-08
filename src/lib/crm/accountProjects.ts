@@ -60,6 +60,11 @@ export function linkFailureMessage(projectName: string): string {
   return `プロジェクト「${projectName}」は作りました。結べませんでした。取引先のプロジェクトの節から結び直してください`
 }
 
+/** 結び直しが DB に断られた（プロジェクトの削除・メンバーでなくなった）ときの文。取りやめれば、新しく作れる */
+export function linkRejectedMessage(projectName: string): string {
+  return `プロジェクト「${projectName}」は結べません。削除されたか、メンバーでなくなった可能性があります。「このプロジェクトを結ばずに閉じる」を押すと、新しく作れます`
+}
+
 /** プロジェクトを作る API から応答が無かったときの文（作れたかどうか分からない。作られていれば space の候補に出る） */
 export const CREATE_PROJECT_UNKNOWN_MESSAGE =
   'プロジェクトが作られた可能性があります。候補にあれば選んで結んでください。無ければ、もう一度作ってください'

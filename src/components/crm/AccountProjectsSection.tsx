@@ -54,6 +54,11 @@ export interface AccountProjectsSectionData {
       name: string,
       resume?: { id: string; name: string }
     ) => Promise<string | null | { message: string; created: { id: string; name: string } }>
+    /**
+     * 「結び直す」を取りやめる（作ったプロジェクトは消さず、結ばずに閉じて「プロジェクトを作る」へ戻す）。
+     * 渡さなければ取りやめるボタンを出さない。フォームを閉じるだけの「やめる」とは別の操作
+     */
+    onDiscard?: () => void
   }
 }
 
@@ -125,6 +130,11 @@ export function AccountProjectsSection({
     setCreating(false)
     setError(null)
     setResume(null)
+  }
+  // 結び直しを取りやめる（記録を消す。やめる・通信の失敗では消さない）
+  const discardResume = () => {
+    create?.onDiscard?.()
+    closeCreate()
   }
 
   const submitCreate = async () => {
@@ -247,7 +257,14 @@ export function AccountProjectsSection({
                 {storedResume ? 'プロジェクトを結び直す' : 'プロジェクトを作る'}
               </button>
               {storedResume ? (
-                <p className="text-xs text-gray-500">{linkFailureMessage(storedResume.name)}</p>
+                <>
+                  <p className="text-xs text-gray-500">{linkFailureMessage(storedResume.name)}</p>
+                  {create.onDiscard && (
+                    <button type="button" onClick={discardResume} className="text-xs text-gray-500 underline underline-offset-2 hover:text-gray-900">
+                      このプロジェクトを結ばずに閉じる
+                    </button>
+                  )}
+                </>
               ) : (
                 create.disabledReason != null && <p className="text-xs text-gray-500">{create.disabledReason}</p>
               )}
@@ -292,6 +309,16 @@ export function AccountProjectsSection({
                 >
                   やめる
                 </button>
+                {activeResume && create.onDiscard && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={discardResume}
+                    className="text-xs text-gray-500 underline underline-offset-2 hover:text-gray-900 disabled:opacity-50"
+                  >
+                    このプロジェクトを結ばずに閉じる
+                  </button>
+                )}
               </div>
               {!activeResume && create.disabledReason != null && <p className="text-xs text-gray-500">{create.disabledReason}</p>}
               {error && (

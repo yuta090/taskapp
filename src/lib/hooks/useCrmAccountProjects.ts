@@ -13,6 +13,7 @@ import {
   beginPendingLink,
   claimCandidateFetch,
   clearUnlinkedProject,
+  discardUnlinkedProject,
   endCandidateFetch,
   getCreatingProject,
   getPendingLinks,
@@ -56,8 +57,21 @@ function isUnknownLinkOutcome(err: unknown): boolean {
   return code === '23505' || code == null || code === ''
 }
 
+/**
+ * 結び直しが DB に確定して断られたか（結ぶ先のプロジェクトが無い 23503・メンバーでなくなった 42501）。
+ * 通信の失敗や一意制約違反とは違い、結び直しを繰り返しても通らない
+ */
+function isRejectedLink(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code
+  return code === '23503' || code === '42501'
+}
+
 function toError(err: unknown, fallback: string): Error {
-  return err instanceof Error ? err : new Error((err as { message?: string } | null)?.message ?? fallback)
+  if (err instanceof Error) return err
+  const out = new Error((err as { message?: string } | null)?.message ?? fallback)
+  const code = (err as { code?: unknown } | null)?.code
+  if (code !== undefined) (out as Error & { code?: unknown }).code = code
+  return out
 }
 
 /**
@@ -124,7 +138,7 @@ export interface UseCrmAccountProjectsOptions {
 export type CreateProjectAndLinkResult =
   | { ok: true; project: { id: string; name: string } }
   /** createdProject は、プロジェクトは作れたが結べなかったときだけ入る（再試行は、これを渡して結ぶだけにする） */
-  | { ok: false; message: string; createdProject?: { id: string; name: string } }
+  | { ok: false; message: string; createdProject?: { id: string; name: string }; linkRejected?: boolean }
 
 export interface UseCrmAccountProjectsResult {
   links: CrmAccountProject[]
@@ -144,6 +158,8 @@ export interface UseCrmAccountProjectsResult {
    * ある間は、新しく作る操作を通さず、このプロジェクトへ結び直す操作だけにする。結べたら消える
    */
   unlinkedProject: UnlinkedProject | null
+  /** 「結び直す」の記録を消して、新しく作れるようにする（作ったプロジェクトは消えない。画面から明示的に取りやめたときだけ呼ぶ） */
+  discardUnlinked: () => void
   /** 取引先に、同じ組織のプロジェクト（space）を結ぶ */
   linkProject: (projectSpaceId: string) => Promise<void>
   /** 結びつきを外す（プロジェクトそのものは消えない） */
@@ -227,6 +243,16 @@ export function useCrmAccountProjects({
     [queryClient, spaceId, accountId]
   )
 
+  // 確定した行だけ（応答待ちの結び付けに入っている組の行は、楽観行も取り直しで出た行も除く）。
+  // 「すでに結んである」の判定と、結び直しの記録の解除は、確定した行だけで行う（INSERT が失敗すれば消える行で、記録を消さない）
+  const confirmedRows = useCallback(
+    (rows: CrmAccountProject[]) => {
+      const pending = getPendingLinks(queryClient, spaceId, accountId)
+      return pending.size === 0 ? rows : rows.filter((r) => !isPendingLink(pending, r.id, r.project_space_id))
+    },
+    [queryClient, spaceId, accountId]
+  )
+
   // 書く前に、通信中の取得を止める（遅れて届いた古い一覧で、書いた結果を上書きさせない）
   const cancelInFlightList = useCallback(
     () => queryClient.cancelQueries({ queryKey }),
@@ -276,7 +302,7 @@ export function useCrmAccountProjects({
 
   const linkProject = useCallback(
     async (projectSpaceId: string): Promise<void> => {
-      if (readList().some((r) => r.project_space_id === projectSpaceId)) throw new Error('このプロジェクトはすでに結んであります')
+      if (confirmedRows(readList()).some((r) => r.project_space_id === projectSpaceId)) throw new Error('このプロジェクトはすでに結んであります')
 
       const id = crypto.randomUUID()
       const now = localTimestamp()
@@ -307,11 +333,15 @@ export function useCrmAccountProjects({
           const { data: createdRow, error: err } = await supabase.from(TABLE).insert(payload).select('*').single()
           if (err) throw err
           created = createdRow
+          // INSERT が確定した。どの経路から結んでも、結び直しの記録は要らない
+          clearUnlinkedProject(queryClient, meId ?? '', spaceId, accountId, projectSpaceId)
         } catch (err) {
           // 応答が無い・一意制約違反は、DB に入ったかどうか分からない（入ったあとに応答を失った・別の画面で先に結んだ）。
           // DB の一覧を見て、同じ取引先とプロジェクトの組があれば成功として扱う（結び直しで同じ失敗を繰り返さない）
           const found = isUnknownLinkOutcome(err) ? await findLinked(projectSpaceId) : null
           if (found) {
+            // DB に結んである（結べた）ので、結び直しの記録は要らない
+            clearUnlinkedProject(queryClient, meId ?? '', spaceId, accountId, projectSpaceId)
             await settleWrite((rows) => placeRow(rows, id, found))
             void markOrgStale(projectSpaceId)
             return
@@ -330,7 +360,7 @@ export function useCrmAccountProjects({
         endPending()
       }
     },
-    [queryClient, spaceId, orgId, accountId, meId, supabase, readList, patchList, cancelInFlightList, findLinked, settleWrite, markOrgStale]
+    [queryClient, spaceId, orgId, accountId, meId, supabase, readList, confirmedRows, patchList, cancelInFlightList, findLinked, settleWrite, markOrgStale]
   )
 
   const unlinkProject = useCallback(
@@ -418,12 +448,17 @@ export function useCrmAccountProjects({
     () => getUnlinkedProject(queryClient, meId ?? '', spaceId, accountId),
     () => null
   )
-  // 一覧に出た（別の経路で結べた・取り直しで見えた）なら、結び直しの元は要らない
+  // 確定した行として一覧に出た（取り直しで見えた）なら、結び直しの元は要らない。応答待ちの行（楽観行）では消さない
   useEffect(() => {
-    if (unlinkedProject && links.some((r) => r.project_space_id === unlinkedProject.id)) {
+    if (unlinkedProject && confirmedRows(links).some((r) => r.project_space_id === unlinkedProject.id)) {
       clearUnlinkedProject(queryClient, meId ?? '', spaceId, accountId, unlinkedProject.id)
     }
-  }, [queryClient, meId, spaceId, accountId, unlinkedProject, links])
+  }, [queryClient, meId, spaceId, accountId, unlinkedProject, links, pendingLinks, confirmedRows])
+
+  const discardUnlinked = useCallback(
+    () => discardUnlinkedProject(queryClient, meId ?? '', spaceId, accountId),
+    [queryClient, meId, spaceId, accountId]
+  )
 
   const createProjectAndLink = useCallback(
     (rawName: string, existing?: { id: string; name: string }): Promise<CreateProjectAndLinkResult> => {
@@ -445,7 +480,7 @@ export function useCrmAccountProjects({
         if (existing) {
           // 作成済みのプロジェクトへ結ぶだけ（再試行）。すでに結んであれば、何もせず成功にする
           project = existing
-          if (readList().some((r) => r.project_space_id === project.id)) {
+          if (confirmedRows(readList()).some((r) => r.project_space_id === project.id)) {
             clearUnlinkedProject(queryClient, meId ?? '', spaceId, accountId, project.id)
             return { ok: true, project }
           }
@@ -480,16 +515,19 @@ export function useCrmAccountProjects({
             return { ok: false, message: CREATE_PROJECT_UNKNOWN_MESSAGE }
           }
 
-          // 作ったプロジェクトは、結べなくても space の一覧（LeftNav）に出す。useUserSpaces の refetch と同じ無効化
-          void queryClient.invalidateQueries({ queryKey: ['userSpaces'] })
+          // 作ったプロジェクトは、結べなくても space の一覧（LeftNav）に出す。
+          // 候補の初回取得が進行中だと、invalidate だけでは作る前のリクエストを使い回すので、先に取り消してから古くする
+          const spacesKey = meId ? ['userSpaces', meId] : ['userSpaces']
+          await queryClient.cancelQueries({ queryKey: spacesKey })
+          void queryClient.invalidateQueries({ queryKey: spacesKey, refetchType: 'active' })
         }
 
         try {
           await linkProject(project.id)
-        } catch {
-          // 画面を閉じていても結び直せるよう、作成済みのプロジェクトを残す
+        } catch (err) {
+          // 画面を閉じていても結び直せるよう、作成済みのプロジェクトを残す（通信の失敗では消さない）
           setUnlinkedProject(queryClient, meId ?? '', spaceId, accountId, project)
-          return { ok: false, message: linkFailureMessage(project.name), createdProject: project }
+          return { ok: false, message: linkFailureMessage(project.name), createdProject: project, ...(isRejectedLink(err) ? { linkRejected: true } : {}) }
         }
         clearUnlinkedProject(queryClient, meId ?? '', spaceId, accountId, project.id)
         return { ok: true, project }
@@ -498,7 +536,7 @@ export function useCrmAccountProjects({
       // 応答の処理（結果不明なら、確認の開始）が済んだあとに外す
       return trackCreatingProject(queryClient, meId ?? '', spaceId, accountId, run())
     },
-    [orgId, spaceId, accountId, meId, queryClient, linkProject, readList, checkCandidates]
+    [orgId, spaceId, accountId, meId, queryClient, linkProject, readList, confirmedRows, checkCandidates]
   )
 
   return {
@@ -509,6 +547,7 @@ export function useCrmAccountProjects({
     error: error ?? null,
     isCheckingCandidates,
     unlinkedProject,
+    discardUnlinked,
     linkProject,
     unlinkProject,
     createProjectAndLink,

@@ -4,7 +4,7 @@ import { renderHook, waitFor, act } from '@testing-library/react'
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
 import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
-import { isCheckingCandidates as storeChecking } from '@/lib/crm/accountProjectsStore'
+import { getUnlinkedProject, isCheckingCandidates as storeChecking } from '@/lib/crm/accountProjectsStore'
 import type { CrmAccountProject } from '@/types/database'
 
 const mocks = vi.hoisted(() => ({ client: null as unknown }))
@@ -1311,6 +1311,135 @@ describe('useCrmAccountProjects — 作成済みで結び付け失敗は画面�
     const b = render(qc, 'acc-b')
     await waitFor(() => expect(b.result.current.isPending).toBe(false))
     expect(b.result.current.unlinkedProject).toBeNull()
+  })
+})
+
+describe('useCrmAccountProjects — 結び直しの記録は確定した行だけで解く', () => {
+  const REJECT = { code: '42501', message: 'rls' }
+
+  /** 作成は成功・結び付けは失敗して、結び直しの記録（proj-new）が残った状態にする */
+  async function withUnlinked(insertResult: () => Result | Promise<Result>) {
+    const fetchMock = stubCreateApi(200, { space: { id: 'proj-new', name: '開発' } })
+    let failFirst = true
+    const mock = setup([], (call) => {
+      if (!hasOp(call, 'insert')) return { data: null, error: null }
+      if (failFirst) { failFirst = false; return { data: null, error: REJECT } }
+      return insertResult()
+    })
+    const qc = newClient()
+    const hook = render(qc)
+    await waitFor(() => expect(hook.result.current.isPending).toBe(false))
+    await act(async () => { await hook.result.current.createProjectAndLink('開発') })
+    expect(hook.result.current.unlinkedProject).toEqual({ id: 'proj-new', name: '開発' })
+    return { qc, hook, mock, fetchMock }
+  }
+
+  it('取引先 Inspector の手動の結び付けが応答待ちの間（楽観行が一覧にある間）も、失敗したあとも、「結び直す」の記録は残る', async () => {
+    const d = deferred()
+    const { qc, hook, fetchMock } = await withUnlinked(() => d.promise)
+
+    let manual: Promise<unknown> = Promise.resolve()
+    act(() => { manual = hook.result.current.linkProject('proj-new').catch((e) => e) })
+    await waitFor(() => expect(hook.result.current.links.map((l) => l.project_space_id)).toEqual(['proj-new']))
+    expect(hook.result.current.pendingIds.size).toBe(1)
+    expect(hook.result.current.unlinkedProject).toEqual({ id: 'proj-new', name: '開発' })
+
+    await act(async () => { d.resolve({ data: null, error: REJECT }); await manual })
+    expect(hook.result.current.links).toHaveLength(0)
+    expect(hook.result.current.unlinkedProject).toEqual({ id: 'proj-new', name: '開発' })
+
+    // 商談を開き直しても「作る」は通らず、結び直しへ戻る
+    const again = render(qc)
+    await waitFor(() => expect(again.result.current.isPending).toBe(false))
+    let out: Awaited<ReturnType<typeof again.result.current.createProjectAndLink>> = { ok: true, project: { id: '', name: '' } }
+    await act(async () => { out = await again.result.current.createProjectAndLink('別の名前') })
+    expect(out).toMatchObject({ ok: false, createdProject: { id: 'proj-new', name: '開発' } })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('応答待ちの楽観行は「すでに結んである」にならない。結び直しは作らずに結びに行く', async () => {
+    const d = deferred()
+    const { hook, mock } = await withUnlinked(() => d.promise)
+    let manual: Promise<unknown> = Promise.resolve()
+    act(() => { manual = hook.result.current.linkProject('proj-new').catch((e) => e) })
+    await waitFor(() => expect(hook.result.current.pendingIds.size).toBe(1))
+
+    let retry: Promise<unknown> = Promise.resolve()
+    act(() => { retry = hook.result.current.createProjectAndLink('開発', { id: 'proj-new', name: '開発' }) })
+    // 楽観行だけで成功を返さず、INSERT を送る（応答待ちの 1 本と合わせて 3 本目まで）
+    await waitFor(() => expect(writes(mock).filter((c) => hasOp(c, 'insert'))).toHaveLength(3))
+    await act(async () => { d.resolve({ data: null, error: REJECT }); await manual; await retry })
+    expect(hook.result.current.unlinkedProject).toEqual({ id: 'proj-new', name: '開発' })
+  })
+
+  it('結び付けの INSERT が確定したら、画面が外れていても（どの経路からでも）記録を消す', async () => {
+    const d = deferred()
+    const { qc, hook } = await withUnlinked(() => d.promise)
+    let manual: Promise<unknown> = Promise.resolve()
+    act(() => { manual = hook.result.current.linkProject('proj-new') })
+    await waitFor(() => expect(hook.result.current.pendingIds.size).toBe(1))
+    hook.unmount()
+    expect(getUnlinkedProject(qc, 'user-me', SPACE, ACC)).not.toBeNull()
+    await act(async () => { d.resolve({ data: { id: 'x' }, error: null }); await manual })
+    expect(getUnlinkedProject(qc, 'user-me', SPACE, ACC)).toBeNull()
+  })
+})
+
+describe('useCrmAccountProjects — 結び直しの取りやめ', () => {
+  async function failedLink(error: { code?: string; message: string }) {
+    const fetchMock = stubCreateApi(200, { space: { id: 'proj-new', name: '開発' } })
+    setup([], (call) => (hasOp(call, 'insert') ? { data: null, error } : { data: null, error: null }))
+    const qc = newClient()
+    const hook = render(qc)
+    await waitFor(() => expect(hook.result.current.isPending).toBe(false))
+    let out: Awaited<ReturnType<typeof hook.result.current.createProjectAndLink>> = { ok: true, project: { id: '', name: '' } }
+    await act(async () => { out = await hook.result.current.createProjectAndLink('開発') })
+    return { qc, hook, fetchMock, out }
+  }
+
+  it('discardUnlinked で記録が消え、「作る」に戻る（作る API をもう一度呼べる）。作ったプロジェクトは消さない', async () => {
+    const { hook, fetchMock } = await failedLink({ code: '23503', message: 'fk' })
+    expect(hook.result.current.unlinkedProject).not.toBeNull()
+    act(() => hook.result.current.discardUnlinked())
+    expect(hook.result.current.unlinkedProject).toBeNull()
+    await act(async () => { await hook.result.current.createProjectAndLink('開発 2') })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('DB が断った（プロジェクトが無い 23503・メンバーでない 42501）ときは linkRejected を返す。通信の失敗（コード無し）・一意制約違反では付けず、記録も残す', async () => {
+    for (const code of ['23503', '42501']) {
+      const { out } = await failedLink({ code, message: 'x' })
+      expect(out).toMatchObject({ ok: false, linkRejected: true, createdProject: { id: 'proj-new' } })
+    }
+    for (const code of ['', '23505']) {
+      const { out, hook } = await failedLink({ code, message: 'x' })
+      expect((out as { linkRejected?: boolean }).linkRejected).toBeUndefined()
+      expect(hook.result.current.unlinkedProject).toEqual({ id: 'proj-new', name: '開発' })
+    }
+  })
+})
+
+describe('useCrmAccountProjects — 作成に成功したら、先行している候補の取得を取り消して取り直す', () => {
+  it('候補の初回取得が進行中のとき、作成前の応答は最新扱いにならず、取り直しで新しいプロジェクトが入る', async () => {
+    stubCreateApi(200, { space: { id: 'proj-new', name: '開発' } })
+    setupDb([])
+    const qc = newClient()
+    const fetches: Array<(v: Array<{ id: string }>) => void> = []
+    const queryFn = () => new Promise<Array<{ id: string }>>((resolve) => { fetches.push(resolve) })
+    const spaces = renderHook(() => useQuery({ queryKey: ['userSpaces', 'user-me', true], queryFn }), { wrapper: wrap(qc) })
+    const hook = render(qc)
+    await waitFor(() => expect(hook.result.current.isPending).toBe(false))
+    await waitFor(() => expect(fetches).toHaveLength(1))
+
+    await act(async () => { await hook.result.current.createProjectAndLink('開発') })
+    // 作成前に始まった取得は取り消され、取り直しが始まる
+    await waitFor(() => expect(fetches).toHaveLength(2))
+    await act(async () => {
+      fetches[0]([])
+      fetches[1]([{ id: 'proj-new' }])
+      await new Promise((r) => setTimeout(r, 0))
+    })
+    await waitFor(() => expect(spaces.result.current.data).toEqual([{ id: 'proj-new' }]))
   })
 })
 

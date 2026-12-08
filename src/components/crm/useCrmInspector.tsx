@@ -29,7 +29,7 @@ import { defaultEventRange } from '@/lib/crm/activityFields'
 import { NEXT_TODO_SUBJECT } from '@/lib/crm/nextTodo'
 import { convertErrorMessage } from '@/lib/crm/leadFields'
 import { sortCustomFieldDefs, type CustomFieldSobject } from '@/lib/crm/customFields'
-import { linkableProjects, projectNameOf } from '@/lib/crm/accountProjects'
+import { linkableProjects, linkRejectedMessage, projectNameOf } from '@/lib/crm/accountProjects'
 import { useCrmOpportunities } from '@/lib/hooks/useCrmOpportunities'
 import { useCrmOpportunityStages } from '@/lib/hooks/useCrmOpportunityStages'
 import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
@@ -147,6 +147,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     isPending: projectLinksPending,
     isCheckingCandidates: projectCandidatesChecking,
     unlinkedProject,
+    discardUnlinked,
     linkProject,
     unlinkProject,
     createProjectAndLink,
@@ -455,8 +456,11 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
               onCreate: async (name, resume) => {
                 const result = await createProjectAndLink(name, resume)
                 if (result.ok) return null
-                return result.createdProject ? { message: result.message, created: result.createdProject } : result.message
+                if (!result.createdProject) return result.message
+                // 結び直しが DB に断られたときは、その理由（取りやめれば作り直せる）を出す
+                return { message: result.linkRejected ? linkRejectedMessage(result.createdProject.name) : result.message, created: result.createdProject }
               },
+              onDiscard: discardUnlinked,
             },
           })}
           activitySection={activitySectionFor((a) => a.what_opportunity_id === id, { what_opportunity_id: id })}
@@ -647,6 +651,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     projectLinksPending,
     projectCandidatesChecking,
     unlinkedProject,
+    discardUnlinked,
     userSpaces,
     linkProject,
     unlinkProject,
