@@ -266,6 +266,7 @@ describe('useCrmInspector — 結んだプロジェクトの行・作って結�
               disabledReason: string | null
               relinkPending?: boolean
               onDiscard: () => void
+              onRecheck?: () => void
               onCreate: (
                 name: string,
                 resume?: { id: string; name: string }
