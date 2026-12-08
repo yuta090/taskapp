@@ -5,6 +5,7 @@ import { toast } from 'sonner'
 import { AccountsClient } from '@/app/(internal)/[orgId]/project/[spaceId]/crm/accounts/AccountsClient'
 import type { CrmAccount } from '@/types/database'
 import { parseCsv } from '@/lib/crm/csv'
+import { notifyUrlSearchChanged } from '@/components/crm/urlSearchStore'
 
 /**
  * 取引先タブ（一覧 + Inspector）。
@@ -272,9 +273,19 @@ function lastInspector(): React.ReactNode {
   return calls[calls.length - 1]?.[0] ?? null
 }
 
+/** ブラウザの URL のクエリを書き換えて、購読している画面に知らせる（LeftNav のリンクで来た・ブラウザの戻る、と同じ経路） */
+async function setBrowserSearch(search: string) {
+  await act(async () => {
+    window.history.pushState(null, '', `/${search}`)
+    notifyUrlSearchChanged()
+    await Promise.resolve()
+  })
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
   mockParams.value = ''
+  window.history.replaceState(null, '', '/')
   searchCalls.length = 0
   searchState.data = undefined
   searchState.hasMore = false
@@ -453,31 +464,50 @@ describe('AccountsClient — 見るだけの人', () => {
 })
 
 describe('AccountsClient — Inspector', () => {
-  it('一覧を開いたまま URL の ?account= だけが変わったら（LeftNav のリンク）、その取引先の Inspector に切り替わる', () => {
-    const view = setup()
+  it('一覧を開いたまま URL の ?account= だけが変わったら（LeftNav のリンク）、その取引先の Inspector に切り替わる', async () => {
+    setup()
     expect(lastInspector()).toBeNull()
-    mockParams.value = 'account=a2'
-    view.rerender(<AccountsClient orgId="o1" spaceId="s1" />)
+    await setBrowserSearch('?account=a2')
     const first = render(<>{lastInspector()}</>)
     expect(screen.getByLabelText('取引先名')).toHaveValue('ベータ商事')
     first.unmount()
 
     // 別の取引先へのリンク
-    mockParams.value = 'account=a1'
-    view.rerender(<AccountsClient orgId="o1" spaceId="s1" />)
+    await setBrowserSearch('?account=a1')
     render(<>{lastInspector()}</>)
     expect(screen.getByLabelText('取引先名')).toHaveValue('株式会社アルファ')
   })
 
-  it('ブラウザの戻る（?account= が消える）で Inspector が閉じる', () => {
+  it('ブラウザの戻る（?account= が消える）で Inspector が閉じる', async () => {
     mockParams.value = 'account=a2'
-    const view = setup()
+    window.history.replaceState(null, '', '/?account=a2')
+    setup()
     const first = render(<>{lastInspector()}</>)
     expect(screen.getByLabelText('取引先名')).toHaveValue('ベータ商事')
     first.unmount()
-    mockParams.value = ''
-    view.rerender(<AccountsClient orgId="o1" spaceId="s1" />)
+    await setBrowserSearch('')
     expect(lastInspector()).toBeNull()
+  })
+
+  it('Inspector を閉じた直後に、同じ取引先の LeftNav のリンクを押すと、もう一度開く（閉じる処理は Next.js の URL を変えないので、ブラウザの URL を見て追う）', async () => {
+    mockParams.value = 'account=a2'
+    window.history.replaceState(null, '', '/?account=a2')
+    setup()
+    const first = render(<>{lastInspector()}</>)
+    expect(screen.getByLabelText('取引先名')).toHaveValue('ベータ商事')
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '閉じる' }))
+      await Promise.resolve()
+    })
+    first.unmount()
+    expect(lastInspector()).toBeNull()
+    expect(window.location.search).toBe('')
+
+    // Next.js の useSearchParams は ?account=a2 のまま（閉じる処理が知らせていない）。そこへ同じリンクで入り直す
+    await setBrowserSearch('?account=a2')
+    render(<>{lastInspector()}</>)
+    expect(screen.getByLabelText('取引先名')).toHaveValue('ベータ商事')
   })
 
   it('行を押すと、右の Inspector にその取引先が出る（編集できる人は入力欄つき）', () => {

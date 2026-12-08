@@ -77,6 +77,32 @@ describe('useCrmAccessMine — 自分のチェック', () => {
     expect(mock.calls).toHaveLength(0)
   })
 
+  it('取り直しが失敗したら、前回の rows を残したまま isError になる（再び取れたら戻る）', async () => {
+    let fail = false
+    setup(() => (fail ? { data: null, error: { code: '', message: 'down' } } : { data: [{ space_id: SPACE, can_write: true }], error: null }))
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccessMine(ORG), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.rows).toHaveLength(1))
+    expect(result.current.isError).toBe(false)
+
+    fail = true
+    await act(async () => { await result.current.refetch() })
+    await waitFor(() => expect(result.current.isError).toBe(true))
+    expect(result.current.rows).toHaveLength(1)
+
+    fail = false
+    await act(async () => { await result.current.refetch() })
+    await waitFor(() => expect(result.current.isError).toBe(false))
+  })
+
+  it('refreshOnOpen なら、開いたとき（キャッシュが新しくても）取り直す', async () => {
+    const mock = setup(() => ({ data: [{ space_id: SPACE, can_write: true }], error: null }))
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+    qc.setQueryData(crmQueryKeys.accessMine(ORG), [{ space_id: SPACE, can_write: true }])
+    renderHook(() => useCrmAccessMine(ORG, { refreshOnOpen: true }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(mock.calls).toHaveLength(1))
+  })
+
   it('キャッシュがあれば isPending にならず、すぐ値を返す', () => {
     setup(() => new Promise(() => {}))
     const qc = newClient()

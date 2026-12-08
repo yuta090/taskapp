@@ -1,12 +1,13 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { Check, MagnifyingGlass } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useCrmInspector } from '@/components/crm/useCrmInspector'
 import { replaceQuery } from '@/components/crm/replaceQuery'
+import { readUrlParam, subscribeUrlSearch } from '@/components/crm/urlSearchStore'
 import { SortHeaderCell } from '@/components/crm/SortHeaderCell'
 import { useCrmListSort } from '@/components/crm/useCrmListSort'
 import { CrmSavedViewsMenu } from '@/components/crm/CrmSavedViewsMenu'
@@ -39,6 +40,8 @@ const NOT_SELECTABLE_TITLE = '検索で見つけた行はまとめて変えら�
 const SORT_KEYS = ['name', 'number', 'phone', 'owner', 'updated'] as const
 // 列の幅（ヘッダーと行で同じにする）。モバイルでは番号・電話・更新を隠す
 const GRID = 'grid grid-cols-[minmax(0,1fr)_72px] md:grid-cols-[minmax(0,1fr)_72px_132px_96px_56px] items-center gap-3 px-4'
+
+const readAccountParam = () => readUrlParam('account')
 
 function errorText(err: unknown, fallback: string): string {
   return err instanceof Error && err.message ? err.message : fallback
@@ -151,8 +154,11 @@ export function AccountsClient({ orgId, spaceId }: AccountsClientProps) {
   )
 
   // URL の ?account= が変わったら選択に反映する（一覧を開いたまま LeftNav のリンクで別の取引先へ・ブラウザの戻る）。
-  // 自分で選んだ・閉じたときも URL を同じ値に書くので、変わったときだけ追う（初回は初期値で足りる）
-  const accountParam = searchParams.get('account')
+  // 自分で選んだ・閉じたときも URL を同じ値に書くので、変わったときだけ追う（初回は初期値で足りる）。
+  // 読むのはブラウザの URL（urlSearchStore）。閉じる処理の replaceQuery は Next.js に伝わらず、useSearchParams は
+  // 開いていたときの値のままなので、閉じた直後に同じ取引先のリンクを押しても変化に見えない。
+  // サーバーでの描画と、その直後の hydration だけは Next.js の値を使う
+  const accountParam = useSyncExternalStore(subscribeUrlSearch, readAccountParam, () => searchParams.get('account'))
   const prevAccountParam = useRef(accountParam)
   useEffect(() => {
     if (prevAccountParam.current === accountParam) return

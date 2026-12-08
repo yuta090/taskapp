@@ -7,7 +7,7 @@ import { createClient } from '@/lib/supabase/client'
 import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
 import { localTimestamp } from '@/lib/crm/time'
-import { createProjectFailureMessage, linkFailureMessage } from '@/lib/crm/accountProjects'
+import { CREATE_PROJECT_UNKNOWN_MESSAGE, createProjectFailureMessage, linkFailureMessage } from '@/lib/crm/accountProjects'
 import type { CrmAccountProject, CrmAccountProjectInsert } from '@/types/database'
 
 const TABLE = 'crm_account_projects'
@@ -33,6 +33,15 @@ function pickServerOwned(row: Partial<CrmAccountProject> | null | undefined): Pa
     if (row[key] !== undefined) out[key] = row[key]
   }
   return out as Partial<CrmAccountProject>
+}
+
+/**
+ * 結んだ結果が分からない失敗か（通信が落ちて応答が無い・DB の一意制約違反）。
+ * 応答が無いとき、supabase-js は例外にせず code が空のエラーを返すので、code の有無でも見分ける
+ */
+function isUnknownLinkOutcome(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code
+  return code === '23505' || code == null || code === ''
 }
 
 function toError(err: unknown, fallback: string): Error {
@@ -149,8 +158,16 @@ export function useCrmAccountProjects({
     return neverLoaded
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [queryClient, spaceId, accountId])
+  // 書き込みの返事が来たとき、いま走っている取得を止める。その取得は書き込みが DB に入る前に始まっていて、
+  // 古い一覧を持って返事のあとに届き、確定した結果（結んだ行・外した行）を戻してしまうため。戻り値は「止めた取得があったか」
+  const cancelRunningFetch = useCallback(async (): Promise<boolean> => {
+    const running = queryClient.isFetching({ queryKey }) > 0
+    if (running) await queryClient.cancelQueries({ queryKey })
+    return running
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queryClient, spaceId, accountId])
   const markListStale = useCallback(
-    (neverLoaded: boolean) => queryClient.invalidateQueries({ queryKey, refetchType: neverLoaded ? 'active' : 'none' }),
+    (refetchNow: boolean) => queryClient.invalidateQueries({ queryKey, refetchType: refetchNow ? 'active' : 'none' }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [queryClient, spaceId, accountId]
   )
@@ -158,6 +175,28 @@ export function useCrmAccountProjects({
   const markOrgStale = useCallback(
     () => queryClient.invalidateQueries({ queryKey: crmQueryKeys.accountProjectsByOrg(orgId) }),
     [queryClient, orgId]
+  )
+
+  // 結んだ結果が分からないとき、DB の一覧を読んで、同じ取引先とプロジェクトの組があるか確かめる。あれば手元の一覧を DB の行に揃える
+  // （他の「追加の返事待ち」の行は残す）。読めなかったときは「無かった」と同じに扱う（呼び出し側が元のエラーを返す）
+  const confirmLinked = useCallback(
+    async (projectSpaceId: string, optimisticId: string): Promise<boolean> => {
+      try {
+        const fetched = await fetchLinks(supabase, spaceId, accountId)
+        if (!fetched.some((r) => r.project_space_id === projectSpaceId)) return false
+        await cancelRunningFetch()
+        patchList((rows) => {
+          const others = rows.filter(
+            (r) => (r as CachedLink).__pending && r.id !== optimisticId && !fetched.some((f) => f.id === r.id || f.project_space_id === r.project_space_id)
+          )
+          return [...fetched, ...others]
+        })
+        return true
+      } catch {
+        return false
+      }
+    },
+    [supabase, spaceId, accountId, cancelRunningFetch, patchList]
   )
 
   const linkProject = useCallback(
@@ -192,6 +231,12 @@ export function useCrmAccountProjects({
         if (err) throw err
         created = createdRow
       } catch (err) {
+        // 応答が無い・一意制約違反は、DB に入ったかどうか分からない（入ったあとに応答を失った・別の画面で先に結んだ）。
+        // DB の一覧を見て、同じ取引先とプロジェクトの組があれば成功として扱う（結び直しで同じ失敗を繰り返さない）
+        if (isUnknownLinkOutcome(err) && (await confirmLinked(projectSpaceId, id))) {
+          void markOrgStale()
+          return
+        }
         // エラー返却も通信の例外も同じ。楽観行を戻し、最初の読み込みを止めていたなら取り直す（空配列を確定させない）
         patchList((rows) => rows.filter((r) => r.id !== id))
         void markListStale(neverLoaded)
@@ -199,6 +244,8 @@ export function useCrmAccountProjects({
       }
 
       const serverOwned = pickServerOwned(created as CrmAccountProject | null)
+      // 書き込みが DB に入る前に始まった取得は止めてから、確定した結果を反映する（止めた分は、確定のあとで取り直す）
+      const cancelled = await cancelRunningFetch()
       // 返事を待つ間に取り直しが走ると楽観行は消えている。そのときは取り直して新しい行を見せる
       const stillCached = readList().some((r) => r.id === id)
       patchList((rows) =>
@@ -209,10 +256,10 @@ export function useCrmAccountProjects({
           return settled
         })
       )
-      void markListStale(neverLoaded || !stillCached)
+      void markListStale(neverLoaded || !stillCached || cancelled)
       void markOrgStale()
     },
-    [spaceId, orgId, accountId, meId, supabase, readList, patchList, cancelInFlightList, markListStale, markOrgStale]
+    [spaceId, orgId, accountId, meId, supabase, readList, patchList, cancelInFlightList, cancelRunningFetch, confirmLinked, markListStale, markOrgStale]
   )
 
   const unlinkProject = useCallback(
@@ -243,13 +290,15 @@ export function useCrmAccountProjects({
       if (Array.isArray(deleted) && deleted.length === 0) {
         void queryClient.invalidateQueries({ queryKey })
       } else {
-        void markListStale(neverLoaded)
+        // 外す前に始まった取得は止める（外す前の一覧が届いて、外した行が戻らないように）。止めた分は、確定のあとで取り直す
+        const cancelled = await cancelRunningFetch()
+        void markListStale(neverLoaded || cancelled)
       }
       void markOrgStale()
     },
     // queryKey は spaceId・accountId から決まる（readList などが依存で持っている）
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [queryClient, supabase, readList, patchList, cancelInFlightList, markListStale, markOrgStale]
+    [queryClient, supabase, readList, patchList, cancelInFlightList, cancelRunningFetch, markListStale, markOrgStale]
   )
 
   // 作っている最中の呼び出しは、取引先ごとに持つ（別の取引先の呼び出しに、前の取引先向けの結果を返さない）
@@ -280,7 +329,10 @@ export function useCrmAccountProjects({
             }
             project = { id: body.space.id, name: body.space.name ?? name }
           } catch {
-            return { ok: false, message: createProjectFailureMessage(0, null) }
+            // 応答が無い。サーバーでは作られているかもしれない（作ったあとに応答を失った）ので、space の一覧を取り直して候補に出す。
+            // 作成 API は何度呼んでも同じプロジェクトを返す作りではないため、勝手に再送せず、候補から選んで結ぶ案内を返す
+            void queryClient.invalidateQueries({ queryKey: ['userSpaces'] })
+            return { ok: false, message: CREATE_PROJECT_UNKNOWN_MESSAGE }
           }
 
           // 作ったプロジェクトは、結べなくても space の一覧（LeftNav）に出す。useUserSpaces の refetch と同じ無効化

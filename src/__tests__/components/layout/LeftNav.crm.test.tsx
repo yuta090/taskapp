@@ -255,6 +255,55 @@ describe('LeftNav — プロジェクトの下の「取引先: 〇〇」', () =>
     )
   })
 
+  it('チェックの再取得が失敗したら（前回の rows が残っていても）、対応表の行を伏せる。再び取れたら出る', () => {
+    // 取り直しの失敗は isLoadingError にならず、前回の rows を持ったまま isError になる
+    mockMine.mockReturnValue({
+      rows: [{ space_id: 'space1', can_write: false }, { space_id: 'sales1', can_write: false }],
+      isPending: false,
+      isLoadingError: false,
+      isError: true,
+    })
+    mockProjectLinks.mockReturnValue({ rows: [link()], isPending: false, isLoadingError: false })
+    const view = renderNav()
+    expect(screen.queryByRole('link', { name: /取引先:/ })).toBeNull()
+    view.unmount()
+
+    mockMine.mockReturnValue({
+      rows: [{ space_id: 'space1', can_write: false }, { space_id: 'sales1', can_write: false }],
+      isPending: false,
+      isLoadingError: false,
+      isError: false,
+    })
+    renderNav()
+    expect(screen.getByRole('link', { name: /取引先: 株式会社A/ })).toBeInTheDocument()
+  })
+
+  it('チェックは取り直せたが、対応表の取り直しだけが失敗したとき（メモリの古い行が残る）、失効した営業 A の行は出さず B は残す', () => {
+    mockMine.mockReturnValue({
+      rows: [{ space_id: 'salesB', can_write: false }],
+      isPending: false,
+      isLoadingError: false,
+      isError: false,
+    })
+    mockProjectLinks.mockReturnValue({
+      rows: [
+        link({ id: 'l1', spaceId: 'salesA', accountId: 'accA', accountName: '株式会社A' }),
+        link({ id: 'l2', spaceId: 'salesB', accountId: 'accB', accountName: 'ベータ商事' }),
+      ],
+      isPending: false,
+      isLoadingError: false,
+      isError: true,
+    })
+    renderNav()
+    expect(screen.queryByText(/株式会社A/)).toBeNull()
+    expect(screen.getByRole('link', { name: /取引先: ベータ商事/ })).toBeInTheDocument()
+  })
+
+  it('開いたとき・フォーカス復帰でチェックを取り直す設定で読む（refreshOnOpen）', () => {
+    renderNav()
+    expect(mockMine).toHaveBeenCalledWith('org1', expect.objectContaining({ refreshOnOpen: true }))
+  })
+
   it('チェックの取得が済んでいない・失敗している間は、対応表の行を出さない', () => {
     mockMine.mockReturnValue({ rows: [], isPending: false, isLoadingError: true })
     mockProjectLinks.mockReturnValue({ rows: [link()], isPending: false, isLoadingError: false })

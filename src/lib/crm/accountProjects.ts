@@ -59,3 +59,7 @@ export function createProjectFailureMessage(status: number, code: string | null 
 export function linkFailureMessage(projectName: string): string {
   return `プロジェクト「${projectName}」は作りました。結べませんでした。取引先のプロジェクトの節から結び直してください`
 }
+
+/** プロジェクトを作る API から応答が無かったときの文（作れたかどうか分からない。作られていれば space の候補に出る） */
+export const CREATE_PROJECT_UNKNOWN_MESSAGE =
+  'プロジェクトが作られた可能性があります。候補にあれば選んで結んでください。無ければ、もう一度作ってください'
