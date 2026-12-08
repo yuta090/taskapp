@@ -3,6 +3,7 @@
 import { useCallback, useMemo, useRef } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { createClient } from '@/lib/supabase/client'
+import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { useCurrentUser } from './useCurrentUser'
 
@@ -46,30 +47,42 @@ export function useUserSpaces(options?: UseUserSpacesOptions) {
     queryFn: async (): Promise<UserSpace[]> => {
       if (!user) return []
 
-      // ユーザーのスペースメンバーシップを取得
-      const { data: memberships, error: memberError } = await (supabase as SupabaseClient)
-        .from('space_memberships')
-        .select(`
-          role,
-          space_id,
-          spaces (
-            id,
-            name,
-            org_id,
-            archived_at,
-            group_id,
-            sort_order,
-            organizations (
+      // ユーザーのスペースメンバーシップを取得（PostgREST の上限 1,000 件で切れないよう全ページ読む。
+      // どこかのページが失敗したら、途中までの結果は返さず全体を失敗にする）
+      const fetchPage = async (from: number, to: number) => {
+        const res = await (supabase as SupabaseClient)
+          .from('space_memberships')
+          .select(`
+            role,
+            space_id,
+            spaces (
               id,
-              name
+              name,
+              org_id,
+              archived_at,
+              group_id,
+              sort_order,
+              organizations (
+                id,
+                name
+              )
             )
-          )
-        `)
-        .eq('user_id', user.id)
+          `)
+          .eq('user_id', user.id)
+          .order('space_id', { ascending: true })
+          .range(from, to)
+        // collectRemainingPages がページ跨ぎの重複除去に使う id は space_id（1 人につき 1 space 1 行）
+        const rows = ((res.data ?? null) as Array<Record<string, unknown>> | null)?.map((m) => ({
+          ...m,
+          id: String(m.space_id),
+        })) ?? null
+        return { data: rows, error: res.error }
+      }
+      const first = await fetchPage(0, TASKS_PAGE_SIZE - 1)
+      if (first.error) throw first.error
+      const memberships = await collectRemainingPages(first.data ?? [], fetchPage, TASKS_PAGE_SIZE)
 
-      if (memberError) throw memberError
-
-      const mapped = (memberships || []).map((m: Record<string, unknown>) => {
+      const mapped = memberships.map((m: Record<string, unknown>) => {
         const space = m.spaces as {
           id: string
           name: string

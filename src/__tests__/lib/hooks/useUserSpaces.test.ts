@@ -22,6 +22,8 @@ vi.mock('@/lib/hooks/useCurrentUser', () => ({
 
 const mockSelect = vi.fn()
 const mockEqUser = vi.fn()
+const mockOrder = vi.fn()
+const mockRange = vi.fn()
 
 vi.mock('@/lib/supabase/client', () => ({
   createClient: () => ({ from: vi.fn(() => ({ select: mockSelect })) }),
@@ -45,7 +47,9 @@ describe('useUserSpaces', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     mockSelect.mockReturnValue({ eq: mockEqUser })
-    mockEqUser.mockReturnValue(builder([]))
+    mockEqUser.mockReturnValue({ order: mockOrder })
+    mockOrder.mockReturnValue({ range: mockRange })
+    mockRange.mockReturnValue(builder([]))
   })
 
   afterEach(() => {
@@ -92,7 +96,7 @@ describe('useUserSpaces', () => {
   // useCrmInspector のように spaces を effect の依存に入れる呼び出し側が、取得中・失敗中に毎回新しい [] を受け取って
   // 再描画ループ（effect → setInspector → 再描画 → 新しい []）にならないよう、空のときの配列は同じ参照を返す
   it('取得中・失敗中の spaces は、再描画しても同じ空配列の参照を返す', async () => {
-    mockEqUser.mockReturnValue({
+    mockRange.mockReturnValue({
       then: (_resolve: unknown, reject: (e: Error) => unknown) => reject(new Error('boom')),
     })
     const { Wrapper } = createWrapper()
@@ -108,7 +112,7 @@ describe('useUserSpaces', () => {
   })
 
   it('一度も取れないまま失敗すると isLoadingError が true になる', async () => {
-    mockEqUser.mockReturnValue({
+    mockRange.mockReturnValue({
       then: (
         resolve: (v: { data: null; error: null }) => unknown,
         reject: (e: Error) => unknown
@@ -124,14 +128,14 @@ describe('useUserSpaces', () => {
   // 呼び出し側(useCanEditSpace(s))が「前回取れた役割を使い続けてよいか」を isLoadingError
   // だけで判定できるようにするための回帰: 一度取れたあとの裏の取り直し失敗は isLoadingError=false
   it('データが取れたあとの裏の取り直しが失敗しても isLoadingError は false のまま（前回のデータは残る）', async () => {
-    mockEqUser.mockReturnValueOnce(builder([{ role: 'editor', space_id: 's1', spaces: null }]))
+    mockRange.mockReturnValueOnce(builder([{ role: 'editor', space_id: 's1', spaces: null }]))
     const { Wrapper, queryClient } = createWrapper()
     const { result } = renderHook(() => useUserSpaces(), { wrapper: Wrapper })
 
     await waitFor(() => expect(result.current.loading).toBe(false))
     expect(result.current.spaces).toHaveLength(1)
 
-    mockEqUser.mockReturnValue({
+    mockRange.mockReturnValue({
       then: (
         _resolve: (v: { data: null; error: null }) => unknown,
         reject: (e: Error) => unknown
@@ -145,5 +149,52 @@ describe('useUserSpaces', () => {
     expect(result.current.isLoadingError).toBe(false)
     // 前回取れたデータはそのまま残る（DBに問い合わせ直すまでの最後の砦）
     expect(result.current.spaces).toHaveLength(1)
+  })
+
+  // 所属が PostgREST の上限（1,000 件）を超える利用者でも、後ろのページの所属を取りこぼさない
+  // （useCrmAccountProjects が「作成済みのプロジェクトが候補にあるか」で確認待ちを解くため）
+  describe('所属一覧のページング', () => {
+    const rows = (from: number, count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        role: 'editor',
+        space_id: `s${from + i}`,
+        spaces: {
+          id: `s${from + i}`,
+          name: `P${from + i}`,
+          org_id: 'o1',
+          archived_at: null,
+          group_id: null,
+          sort_order: 0,
+          organizations: { name: 'Org' },
+        },
+      }))
+
+    it('space_id で並べ、1,000 件ずつ range で全ページ読む（2 ページ目の所属も返る）', async () => {
+      mockRange.mockImplementation((from: number) =>
+        builder(from === 0 ? rows(0, 1000) : rows(1000, 5)),
+      )
+      const { Wrapper } = createWrapper()
+      const { result } = renderHook(() => useUserSpaces(), { wrapper: Wrapper })
+
+      await waitFor(() => expect(result.current.loading).toBe(false))
+      expect(mockOrder).toHaveBeenCalledWith('space_id', { ascending: true })
+      expect(mockRange.mock.calls).toEqual([[0, 999], [1000, 1999]])
+      expect(result.current.spaces).toHaveLength(1005)
+      expect(result.current.spaces.some((s) => s.id === 's1004')).toBe(true)
+    })
+
+    it('2 ページ目が失敗したら、1 ページ目だけを返さず全体が失敗する', async () => {
+      mockRange.mockImplementation((from: number) =>
+        from === 0
+          ? builder(rows(0, 1000))
+          : { then: (resolve: (v: { data: null; error: Error }) => unknown) => resolve({ data: null, error: new Error('page2 down') }) },
+      )
+      const { Wrapper } = createWrapper()
+      const { result } = renderHook(() => useUserSpaces(), { wrapper: Wrapper })
+
+      await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+      expect(result.current.spaces).toEqual([])
+      expect(result.current.error).toBe('page2 down')
+    })
   })
 })

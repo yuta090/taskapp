@@ -4,7 +4,7 @@ import { renderHook, waitFor, act } from '@testing-library/react'
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
 import { makeSupabaseMock, hasOp, opArgs, type RecordedCall } from './crmSupabaseMock'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
-import { discardUnlinkedProject, getUnlinkedProject, isCheckingCandidates as storeChecking } from '@/lib/crm/accountProjectsStore'
+import { beginCandidateCheck, discardUnlinkedProject, getUnlinkedProject, isCheckingCandidates as storeChecking } from '@/lib/crm/accountProjectsStore'
 import type { CrmAccountProject } from '@/types/database'
 
 const mocks = vi.hoisted(() => ({ client: null as unknown }))
@@ -1044,20 +1044,33 @@ describe('useCrmAccountProjects — 作れたか分からないとき、候補�
     await waitFor(() => expect(result.current.isCheckingCandidates).toBe(false))
   })
 
-  it('確認の開始より前に始まった取得の成功では解けない（取り消されないまま終わった古い取得）', async () => {
+  it('確認の開始より前に始まった取得の成功では解けない（確認の世代が進んだあとに、取り消されないまま終わった古い取得）', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network') }))
     setup([])
     const qc = newClient()
     const { result, fetches } = renderWithSpaces(qc)
     await waitFor(() => expect(result.current.isPending).toBe(false))
     await waitFor(() => expect(fetches).toHaveLength(1))
-    // 確認の開始より前に始まった取得が、取り消されずに残っている想定。開始前の成功は確認に数えない
-    await act(async () => { fetches[0].resolve([]); await Promise.resolve() })
-    expect(result.current.isCheckingCandidates).toBe(false)
-
+    // 1 回目の確認の取得（fetches[1]）を、保留したまま動かしておく
     await act(async () => { await result.current.createProjectAndLink('開発') })
     await waitFor(() => expect(fetches).toHaveLength(2))
     expect(result.current.isCheckingCandidates).toBe(true)
+
+    // その取得を保留したまま、確認の世代を進める（取り消しは通さない。取り消されずに残った古い取得の想定）
+    act(() => { beginCandidateCheck(qc, 'user-me') })
+    expect(fetches[1].signalAborted()).toBe(false)
+
+    // 古い取得（世代が進む前に始まった）が成功しても、確認は数えない
+    await act(async () => { fetches[1].resolve([{ id: 'proj-new' }]); await Promise.resolve() })
+    await waitFor(() => expect(qc.getQueryState(SPACES_KEY)?.fetchStatus).toBe('idle'))
+    expect(qc.getQueryState(SPACES_KEY)?.status).toBe('success')
+    expect(result.current.isCheckingCandidates).toBe(true)
+
+    // 世代が進んだあとに始まった取得が成功したら、解ける
+    await act(async () => { void qc.refetchQueries({ queryKey: SPACES_KEY }) })
+    await waitFor(() => expect(fetches).toHaveLength(3))
+    await act(async () => { fetches[2].resolve([{ id: 'proj-new' }]); await Promise.resolve() })
+    await waitFor(() => expect(result.current.isCheckingCandidates).toBe(false))
   })
 
   it('確認の取得が失敗したら isCandidatesCheckFailed が立つ。recheckCandidates で確認をやり直し、成功したら解ける', async () => {
