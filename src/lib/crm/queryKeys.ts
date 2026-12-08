@@ -130,6 +130,8 @@ export const crmQueryKeys = {
   taskStatuses: (spaceId: string) => ['crm', 'task-statuses', spaceId, TASK_STATUSES_KEY_VERSION] as const,
   /** space のカスタム項目の定義（全種類・全件。数は種類ごとに 100 個まで） */
   customFieldDefs: (spaceId: string) => ['crm', 'custom-field-defs', spaceId, CUSTOM_FIELD_DEFS_KEY_VERSION] as const,
+  /** space の Salesforce 接続（秘密でない列だけ。無ければ null）。形が変わったら末尾の版を上げる */
+  sfConnection: (spaceId: string) => ['crm', 'sf-connection', spaceId, 'v1'] as const,
   /** space のリード（すべて）のキーの先頭。未変換と取引開始済みの両方をまとめて無効にするときに使う */
   leadsAll: (spaceId: string) => ['crm', 'leads', spaceId] as const,
   /** space の未変換のリード（全件）。一覧の既定。Inspector もここから引く */

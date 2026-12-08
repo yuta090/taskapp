@@ -45,4 +45,12 @@ describe('ToolConnectOverview', () => {
     // このorg横断コンソールには偽の書き出しボタンを置かない
     expect(screen.queryByRole('button', { name: /エクスポート/ })).not.toBeInTheDocument()
   })
+
+  it('salesforce(project_settings)はプロジェクト設定の「営業」から接続する案内を出す(接続ボタンは置かない)', () => {
+    render(<ToolConnectOverview def={INTEGRATIONS.salesforce} />)
+    expect(screen.getByText('Salesforce')).toBeInTheDocument()
+    expect(screen.getByText(/各プロジェクトの.*設定.*営業.*から接続します/)).toBeInTheDocument()
+    expect(screen.queryByText('Pro')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button')).not.toBeInTheDocument()
+  })
 })

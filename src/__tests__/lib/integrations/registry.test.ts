@@ -40,7 +40,7 @@ describe('integration (tool) registry', () => {
     }
   })
 
-  it('カテゴリは CATEGORY_ORDER の3種のいずれか & 全カテゴリにラベルがある', () => {
+  it('カテゴリは CATEGORY_ORDER の4種のいずれか & 全カテゴリにラベルがある', () => {
     for (const def of listIntegrations()) {
       expect(CATEGORY_ORDER).toContain(def.category)
     }
@@ -298,9 +298,50 @@ describe('integration registry — プロジェクト管理/タスク管理ツ�
 
 // カテゴリ網羅性の軽いスモーク（IntegrationCategory の型と CATEGORY_ORDER のズレ検出）
 describe('integration registry — カテゴリ定義', () => {
-  it('CATEGORY_ORDER は3カテゴリ（task_sync/data_export/accounting）', () => {
-    const expected: IntegrationCategory[] = ['task_sync', 'data_export', 'accounting']
+  it('CATEGORY_ORDER は4カテゴリ（task_sync/data_export/accounting/crm）', () => {
+    const expected: IntegrationCategory[] = ['task_sync', 'data_export', 'accounting', 'crm']
     expect([...CATEGORY_ORDER]).toEqual(expected)
+  })
+
+  it('crm の表示名は「営業（CRM）」', () => {
+    expect(CATEGORY_LABEL.crm).toBe('営業（CRM）')
+  })
+})
+
+// Salesforce は接続の実体をカタログ側に持たない。接続は space（プロジェクト）単位で、
+// プロジェクト設定 → 営業 から行う。カタログは案内するだけ（surface='project_settings'）。
+describe('integration registry — Salesforce（プロジェクト設定へ案内するだけ）', () => {
+  it('salesforce は crm カテゴリ・双方向・beta・project_settings・oauth・featured', () => {
+    const def = getIntegration('salesforce')
+    expect(def).not.toBeNull()
+    expect(def).toMatchObject({
+      id: 'salesforce',
+      label: 'Salesforce',
+      category: 'crm',
+      direction: 'two_way',
+      status: 'beta',
+      surface: 'project_settings',
+      setupComplexity: 'oauth',
+      featured: true,
+    })
+  })
+
+  it('salesforce は proOnly・connectorKind・sinkProvider・capabilities を持たない（タスク同期エンジンに載らない）', () => {
+    const def = getIntegration('salesforce')!
+    expect(def.proOnly).toBeUndefined()
+    expect(def.connectorKind).toBeUndefined()
+    expect(def.sinkProvider).toBeUndefined()
+    expect(def.capabilities).toBeUndefined()
+  })
+
+  it('salesforce の notes はプロジェクト設定の「営業」から接続することを案内する', () => {
+    expect(getIntegration('salesforce')?.notes).toBe(
+      '取引先・担当者・商談を Salesforce と同期する。接続はプロジェクトごとに、プロジェクト設定の「営業」から行う。',
+    )
+  })
+
+  it('crm カテゴリは CATEGORY_ORDER の最後', () => {
+    expect(CATEGORY_ORDER[CATEGORY_ORDER.length - 1]).toBe('crm')
   })
 })
 

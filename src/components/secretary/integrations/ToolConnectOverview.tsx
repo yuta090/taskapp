@@ -11,7 +11,7 @@ const STATUS_LABEL: Record<IntegrationDefinition['status'], { label: string; cls
 
 /**
  * 「ツール連携」カタログの汎用詳細概要（ChannelConnectOverview踏襲）。
- * planned(未実装/掲載のみ)・export(その場書き出し)・catalog全般に使う。
+ * planned(未実装/掲載のみ)・export(その場書き出し)・project_settings(設定画面への案内)・catalog全般に使う。
  * 実接続のUI(connector/sink)は各専用コンポーネント(ConnectorSyncPane/SinkProviderPanel)が持つため、
  * ここでは「何ができる/できる予定か」の説明に徹する。
  */
@@ -50,6 +50,13 @@ export function ToolConnectOverview({ def }: { def: IntegrationDefinition }) {
           タスクのCSVは各プロジェクトの「設定 → データ管理 →
           データエクスポート」から書き出せます（freee・マネーフォワード等の会計ソフトへの取り込み用途）。
           このコンソールは複数プロジェクトを横断するため、実際の書き出しは各プロジェクトの設定画面で行います。
+        </p>
+      )}
+
+      {def.surface === 'project_settings' && (
+        <p className="text-sm text-gray-600 mb-6">
+          接続はプロジェクトごとに行います。各プロジェクトの「設定 → 営業」から接続します。
+          このコンソールは複数プロジェクトを横断するため、実際の接続は各プロジェクトの設定画面で行います。
         </p>
       )}
 

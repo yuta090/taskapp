@@ -27,7 +27,7 @@ interface IntegrationsConsoleClientProps {
  * 右詳細はレジストリの surface で出し分ける:
  *   - connector: 双方向同期(gtasks/multica)・受信専用(generic_inbound) → 下記参照
  *   - sink:      通知連携(webhook/notion/google_sheets) → SinkProviderPanel(provider絞り込み)
- *   - export/catalog: その場書き出し・未実装(planned) → ToolConnectOverview
+ *   - export/catalog/project_settings: その場書き出し・未実装(planned)・プロジェクト設定への案内 → ToolConnectOverview
  *
  * connector のうち gtasks/multica は専用ワーカー担当なので従来の ConnectorSyncPane、
  * アダプタ実装済み(implementedTaskSyncProviders())のツール
@@ -122,7 +122,7 @@ export function IntegrationsConsoleClient({ orgId }: IntegrationsConsoleClientPr
         )}
         {def.surface === 'sink' && showNotionImportPanel && <NotionImportPanel orgId={orgId} />}
 
-        {(def.surface === 'export' || def.surface === 'catalog') && (
+        {(def.surface === 'export' || def.surface === 'catalog' || def.surface === 'project_settings') && (
           <ToolConnectOverview def={def} />
         )}
       </div>

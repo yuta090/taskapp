@@ -13,6 +13,7 @@
  * DB の読み書きは SfConnRepo（supabaseSfConnRepo）に閉じる。ここは判断と順番だけを持つ。
  */
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { decryptToken, encryptToken } from '@/lib/integrations/token-crypto'
 import { loginBaseUrl, parseIdentityUrl, parseInstanceUrl, parseLoginHost } from './loginHost'
 
 const TIMEOUT_MS = 5000
@@ -59,6 +60,17 @@ export interface SfDeps {
   sleep?: (ms: number) => Promise<void>
   onNeedsReauth?: (row: SfConnRow, code: string) => Promise<void> | void
   onConfigError?: (code: string) => Promise<void> | void
+}
+
+/** ルートから使う SfDeps。SF 用の暗号・復号の呼び出しはここに閉じる（fetch は呼ぶたびに globalThis から引く） */
+export function createSfDeps(args: { clientId: string; clientSecret: string }): SfDeps {
+  return {
+    fetch: (input, init) => fetch(input, init),
+    encrypt: (plaintext) => encryptToken(plaintext),
+    decrypt: (encrypted) => decryptToken(encrypted),
+    clientId: args.clientId,
+    clientSecret: args.clientSecret,
+  }
 }
 
 // ---------------------------------------------------------------------------
