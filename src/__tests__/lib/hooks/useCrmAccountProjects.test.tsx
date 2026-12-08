@@ -109,6 +109,32 @@ describe('useCrmAccountProjects — 読み込み', () => {
     expect(eqs).toEqual([['space_id', SPACE], ['account_id', ACC]])
   })
 
+  it('1,000 件を超える結びつきも 1,000 件ずつ全ページ読む（1,001 件目の行が一覧に出る）。並びは created_at, id', async () => {
+    const all = Array.from({ length: 1001 }, (_, i) => link({ id: `r${String(i).padStart(4, '0')}` }))
+    const mock = makeSupabaseMock((call) => {
+      const [from, to] = opArgs(call, 'range') as [number, number]
+      return { data: all.slice(from, to + 1), error: null }
+    })
+    mocks.client = mock.client
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.links).toHaveLength(1001))
+    expect(result.current.links.some((r) => r.id === 'r1000')).toBe(true)
+    expect(mock.calls.map((c) => opArgs(c, 'range'))).toEqual([[0, 999], [1000, 1999]])
+    expect(mock.calls[0].ops.filter((o) => o.op === 'order').map((o) => o.args[0])).toEqual(['created_at', 'id'])
+  })
+
+  it('途中のページが失敗したら、読めたところまでを返さず一覧の取得が失敗する', async () => {
+    const all = Array.from({ length: 1001 }, (_, i) => link({ id: `r${String(i).padStart(4, '0')}` }))
+    const mock = makeSupabaseMock((call) => {
+      const [from, to] = (opArgs(call, 'range') ?? [0, 999]) as [number, number]
+      return from === 0 ? { data: all.slice(from, to + 1), error: null } : { data: null, error: { code: '', message: 'page2 down' } }
+    })
+    mocks.client = mock.client
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+    expect(result.current.links).toEqual([])
+  })
+
   it('取引先が無い・enabled が false の間は取りに行かない', () => {
     const mock = setup([])
     render(newClient(), '')
@@ -434,7 +460,8 @@ describe('useCrmAccountProjectsByProject — 初回の取得中に結んだら�
       id: 'srv-new', space_id: SPACE, account_id: ACC, project_space_id: 'proj-new', crm_accounts: { name: '株式会社A' },
     }
     const mock = makeSupabaseMock((call) => {
-      if (hasOp(call, 'range')) {
+      // プロジェクト側の読みは、取引先の名前を埋め込んだ select（取引先ごとの一覧の読みと見分ける）
+      if (hasOp(call, 'range') && String(opArgs(call, 'select')?.[0]).includes('crm_accounts')) {
         byProjectReads += 1
         if (byProjectReads === 1) return staleByProject.promise
         return { data: [byProjectRow], error: null }
@@ -485,6 +512,44 @@ describe('useCrmAccountProjects — 結んだ結果が分からないとき（�
     expect(cached(qc).filter((r) => r.project_space_id === 'proj-new')).toHaveLength(1)
     expect(result.current.pendingIds.size).toBe(0)
     expect(qc.getQueryState(byOrg)?.isInvalidated).toBe(true)
+  })
+
+  it('結果の確認は一覧を読まず、営業 space・取引先・プロジェクトを指定した 1 行だけを取る（一覧が 1,000 件を超えていても登録済みと分かる）', async () => {
+    const many = Array.from({ length: 1005 }, (_, i) => link({ id: `r${String(i).padStart(4, '0')}` }))
+    const target = link({ id: 'zsrv-1', project_space_id: 'proj-new' })
+    let inserted = false
+    const mock = makeSupabaseMock((call) => {
+      if (isRead(call)) {
+        if (hasOp(call, 'maybeSingle')) {
+          const eqs = call.ops.filter((o) => o.op === 'eq').map((o) => o.args as [string, unknown])
+          const row = inserted ? target : null
+          return { data: row && eqs.every(([c, v]) => (row as unknown as Record<string, unknown>)[c] === v) ? row : null, error: null }
+        }
+        const [from, to] = opArgs(call, 'range') as [number, number]
+        // 結べていた行は一覧の 1,006 件目（1 ページ目には入らない）
+        return { data: (inserted ? [...many, target] : many).slice(from, to + 1), error: null }
+      }
+      inserted = true
+      return Promise.reject(new Error('network down'))
+    })
+    mocks.client = mock.client
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(result.current.links).toHaveLength(1005))
+    let thrown: unknown = null
+    await act(async () => { await result.current.linkProject('proj-new').catch((e) => { thrown = e }) })
+    expect(thrown).toBeNull()
+    const checks = mock.calls.filter((c) => isRead(c) && hasOp(c, 'maybeSingle'))
+    expect(checks).toHaveLength(1)
+    expect(checks[0].ops.filter((o) => o.op === 'eq').map((o) => o.args)).toEqual([
+      ['space_id', SPACE],
+      ['account_id', ACC],
+      ['project_space_id', 'proj-new'],
+    ])
+    expect(hasOp(checks[0], 'range')).toBe(false)
+    await waitFor(() => expect(cached(qc).filter((r) => r.project_space_id === 'proj-new')).toHaveLength(1))
+    expect(cached(qc)).toHaveLength(1006)
+    expect(result.current.pendingIds.size).toBe(0)
   })
 
   it('一意制約違反（23505）でも、DB に同じ組があれば成功として扱う（結び直しで二重に失敗表示しない）', async () => {

@@ -181,20 +181,25 @@ export interface UseCrmAccountProjectsResult {
 }
 
 async function fetchLinks(supabase: SupabaseClient, spaceId: string, accountId: string): Promise<CrmAccountProject[]> {
-  const { data, error } = await supabase
-    .from(TABLE)
-    .select('*')
-    .eq('space_id', spaceId)
-    .eq('account_id', accountId)
-    .order('created_at', { ascending: true })
-    .order('id', { ascending: true })
-  if (error) throw error
-  return (data ?? []) as CrmAccountProject[]
+  // PostgREST の上限 1,000 件で切れないよう全ページ読む（どこかのページが失敗したら、途中までは返さず全体を失敗にする）
+  const fetchPage = (from: number, to: number) =>
+    supabase
+      .from(TABLE)
+      .select('*')
+      .eq('space_id', spaceId)
+      .eq('account_id', accountId)
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(from, to)
+      .then((res) => ({ data: (res.data ?? null) as CrmAccountProject[] | null, error: res.error }))
+  const first = await fetchPage(0, TASKS_PAGE_SIZE - 1)
+  if (first.error) throw first.error
+  return collectRemainingPages<CrmAccountProject>(first.data ?? [], fetchPage, TASKS_PAGE_SIZE)
 }
 
 /**
  * 取引先 1 件のプロジェクトの結びつきを読む。
- * - 取引先ごとに数件なので、space 全件ではなく開いた取引先の分だけ取る（ページングなし）
+ * - space 全件ではなく開いた取引先の分だけ取る（1,000 件ずつ全ページ読む）
  * - 結ぶ・外すはどちらも楽観的（通信の前に画面へ反映し、失敗したらその分だけ戻す）。保存ボタンは無い
  * - 結んだ・外したあとは、LeftNav が読む一覧（組織ごと）も古くする
  * - 楽観的に足した行は、DB に入るまで外せない。外す delete が 0 行だったときは、一覧を取り直して DB に合わせる
@@ -293,13 +298,20 @@ export function useCrmAccountProjects({
     [queryClient, orgId]
   )
 
-  // 結んだ結果が分からないとき、DB の一覧を読んで、同じ取引先とプロジェクトの組があればその行を返す。
+  // 結んだ結果が分からないとき、営業 space・取引先・プロジェクトを指定して対象の 1 行だけを DB から読む（一覧の件数に左右されない）。
   // 読めなかったときは「無かった」と同じに扱う（呼び出し側が元のエラーを返す）
   const findLinked = useCallback(
     async (projectSpaceId: string): Promise<CrmAccountProject | null> => {
       try {
-        const fetched = await fetchLinks(supabase, spaceId, accountId)
-        return fetched.find((r) => r.project_space_id === projectSpaceId) ?? null
+        const { data, error } = await supabase
+          .from(TABLE)
+          .select('*')
+          .eq('space_id', spaceId)
+          .eq('account_id', accountId)
+          .eq('project_space_id', projectSpaceId)
+          .maybeSingle()
+        if (error) return null
+        return (data ?? null) as CrmAccountProject | null
       } catch {
         return null
       }
