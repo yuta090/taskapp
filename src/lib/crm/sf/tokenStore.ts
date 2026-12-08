@@ -151,13 +151,18 @@ export async function revokeSfToken(loginHost: string, token: string, deps: SfDe
 }
 
 /**
- * 書き込みが成り立たなかったと確定できるエラーだけ true。
- * SQLSTATE のクラス 22（データ）・23（制約）・40（巻き戻し）・42（権限・構文）・57014（文の打ち切り）と、PostgREST の PGRST1xx（リクエストの誤り）・PGRST2xx（スキーマ）。
- * 40 と 57014 は、サーバーがその文を取り消したと返したもので、書き込みは成り立っていない。
- * 08（接続。08007 はコミットの成否不明）・57014 以外の 57・XX・PGRST0xx・PGRST3xx・コードなし・例外は、書けたかもしれないので false
+ * 書き込みが成り立たなかったと確定できるエラーだけ true。コードを個別に許す（クラス単位にしない）。
+ * - SQLSTATE のクラス 22（データ）・23（制約）・42（権限・構文）: 文の実行前か実行中に断られ、コミットに届かない。
+ * - 40001・40P01（直列化の失敗・デッドロック）・57014（文の打ち切り）: サーバーがその文を取り消したと返したもの。
+ * - PGRST100〜PGRST108（リクエストの解釈の誤り）・PGRST2xx（スキーマの照合）: DB に届く前に断られる。
+ * 40003（文の完了が不明）・08（接続。08007 はコミットの成否不明）・ほかの 57・XX・PGRST0xx・PGRST111/112 など
+ * （トランザクションの後の応答作りでも返る）・PGRST3xx・コードなし・例外は、書けたかもしれないので false
  */
 function dbRefused(error: string | null): boolean {
-  return !!error && ((/^(22|23|40|42)[0-9A-Z]{3}$/.test(error) || error === '57014') || /^PGRST[12][0-9]{2}$/.test(error))
+  if (!error) return false
+  if (/^(22|23|42)[0-9A-Z]{3}$/.test(error)) return true
+  if (error === '40001' || error === '40P01' || error === '57014') return true
+  return /^PGRST(10[0-8]|2[0-9]{2})$/.test(error)
 }
 
 function newId(): string {
@@ -453,13 +458,13 @@ export async function getSfAccessToken(repo: SfConnRepo, spaceId: string, deps: 
     return { ok: false, code: 'temporary' }
   }
 
-  if (res.status === 429 || res.status === 503) {
-    // SF が処理していないと言える応答。印を外して次回に回す
+  if (res.status === 429) {
+    // SF が処理していないと言える応答（回数の制限で受け付けていない）。印を外して次回に回す
     await release()
     return { ok: false, code: 'temporary' }
   }
   if (res.status >= 500) {
-    // 500・502・504 など。SF 側で処理済み（差し替え済み）かもしれないので、通信の失敗と同じく印も借りも残す
+    // 500・502・503・504 など。503 も上流の切断で返ることがある。SF 側で処理済み（差し替え済み）かもしれないので、通信の失敗と同じく印も借りも残す
     return { ok: false, code: 'temporary' }
   }
   const body = await readJson(res)
@@ -479,9 +484,20 @@ export async function getSfAccessToken(repo: SfConnRepo, spaceId: string, deps: 
   // 200 なのに本文が読めない。SF が差し替え済みかもしれないので、借りも印も残す
   if (!body) return { ok: false, code: 'temporary' }
 
-  // 新しい refresh_token が来たら、古いものはもう使えない。アクセストークンより先に保存する
+  // Rotation は必須（External Client App では切れない）。新しい refresh_token が無い・空・古いものと同じ 200 は、
+  // 差し替えたかどうかを確かめられないので、結果が分からない扱いにして印も借りも残す（次の呼び出しで refresh_unknown になる）。
+  // 設定の誤りかもしれないので運営に知らせる
   const rotated = typeof body.refresh_token === 'string' ? body.refresh_token : ''
-  if (rotated && rotated !== refreshToken) {
+  if (!rotated || rotated === refreshToken) {
+    try {
+      await deps.onConfigError?.('rotation_missing')
+    } catch {
+      // 知らせの失敗で結果を変えない
+    }
+    return { ok: false, code: 'temporary' }
+  }
+  // 古いものはもう使えない。アクセストークンより先に保存する
+  {
     const saved = await replaceRotatedToken(repo, row, owner, rotated, deps)
     if (saved === 'reauth') {
       try {
@@ -492,8 +508,6 @@ export async function getSfAccessToken(repo: SfConnRepo, spaceId: string, deps: 
       return { ok: false, code: 'needs_reauth' }
     }
     if (saved !== 'saved') return { ok: false, code: 'temporary' }
-  } else {
-    await release()
   }
 
   const accessToken = typeof body.access_token === 'string' ? body.access_token : ''
