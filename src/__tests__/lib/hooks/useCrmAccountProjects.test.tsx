@@ -1927,6 +1927,13 @@ describe('useCrmAccountProjects — 結び直しの取りやめ', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
+  it('readUnlinkedProject は、描画を待たず共有ストアの今の記録を返す。discardUnlinked のあとは null', async () => {
+    const { hook } = await failedLink({ code: '23503', message: 'fk' })
+    expect(hook.result.current.readUnlinkedProject()).toEqual({ id: 'proj-new', name: '開発' })
+    act(() => hook.result.current.discardUnlinked())
+    expect(hook.result.current.readUnlinkedProject()).toBeNull()
+  })
+
   it('DB が断った（プロジェクトが無い 23503・メンバーでない 42501）ときは linkRejected を返す。通信の失敗（コード無し）・一意制約違反では付けず、記録も残す', async () => {
     for (const code of ['23503', '42501']) {
       const { out } = await failedLink({ code, message: 'x' })

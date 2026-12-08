@@ -192,6 +192,11 @@ export interface UseCrmAccountProjectsResult {
    * ある間は、新しく作る操作を通さず、このプロジェクトへ結び直す操作だけにする。結べたら消える
    */
   unlinkedProject: UnlinkedProject | null
+  /**
+   * 「結び直す」の記録の今の値を、共有ストアから同期で読む（描画を待たない）。無ければ、または同じ組が確定した行として一覧にあれば null。
+   * 非同期の応答の処理中に、props へ届くのが遅れた値でなく今の状態で判断するために使う
+   */
+  readUnlinkedProject: () => UnlinkedProject | null
   /** 「結び直す」の記録のプロジェクトへ結ぶ INSERT の応答をまだ処理し終えていない間 true（この間は取りやめられない。フックを作り直しても残る） */
   isRelinking: boolean
   /** 「結び直す」の記録を消して、新しく作れるようにする（作ったプロジェクトは消えない。画面から明示的に取りやめたときだけ呼ぶ。応答待ちの間は何もしない） */
@@ -609,6 +614,11 @@ export function useCrmAccountProjects({
     () => unlinkedProject != null && isPendingLink(pendingLinks, '', unlinkedProject.id),
     [unlinkedProject, pendingLinks]
   )
+  const readUnlinkedProject = useCallback((): UnlinkedProject | null => {
+    const current = getUnlinkedProject(queryClient, meId ?? '', spaceId, accountId)
+    if (current && confirmedRows(readList()).some((r) => r.project_space_id === current.id)) return null
+    return current
+  }, [queryClient, meId, spaceId, accountId, readList, confirmedRows])
   const discardUnlinked = useCallback(() => {
     const current = getUnlinkedProject(queryClient, meId ?? '', spaceId, accountId)
     if (current && isPendingLink(getPendingLinks(queryClient, spaceId, accountId), '', current.id)) return
@@ -717,6 +727,7 @@ export function useCrmAccountProjects({
     recheckCandidates,
     unlinkedProject,
     isRelinking,
+    readUnlinkedProject,
     discardUnlinked,
     linkProject,
     unlinkProject,

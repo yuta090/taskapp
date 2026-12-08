@@ -1,5 +1,5 @@
 import React from 'react'
-import { describe, it, expect, vi } from 'vitest'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react'
 import { AccountProjectsSection, type AccountProjectsSectionData } from '@/components/crm/AccountProjectsSection'
 
@@ -582,6 +582,77 @@ describe('AccountProjectsSection — 結び直しの状態は共有ストア（r
     expect(screen.queryByRole('alert')).toBeNull()
     expect(screen.queryByRole('button', { name: '結び直す' })).toBeNull()
     expect(screen.queryByRole('textbox', { name: 'プロジェクト名' })).toBeNull()
+  })
+
+  const relinkStore: { value: { id: string; name: string } | null; subs: Set<() => void> } = { value: null, subs: new Set() }
+  beforeEach(() => {
+    relinkStore.value = null
+    relinkStore.subs.clear()
+  })
+
+  // 実コンポーネントと同じ受け渡し順（共有ストア → useEffect → props）のまね。
+  // 作成の返事より先にストアへ記録を置くが、props へ届くのは描画のあと（useEffect 経由）になる
+  function StoreHost({ withGetRelink = true }: { withGetRelink?: boolean }) {
+    const store = relinkStore
+    const set = (v: { id: string; name: string } | null) => {
+      store.value = v
+      store.subs.forEach((f) => f())
+    }
+    const [relink, setRelink] = React.useState<{ id: string; name: string } | null>(null)
+    React.useEffect(() => {
+      const f = () => setRelink(store.value)
+      store.subs.add(f)
+      return () => {
+        store.subs.delete(f)
+      }
+    }, [store])
+    const onCreate: OnCreate = async () => {
+      set(created)
+      return { message: '結べませんでした', created }
+    }
+    return (
+      <>
+        <button type="button" onClick={() => set(null)}>外から確定</button>
+        <AccountProjectsSection
+          items={[]}
+          canEdit
+          create={{ accountId: 'acc-1', initialName: '商談', disabledReason: null, relink, getRelink: withGetRelink ? () => store.value : undefined, onCreate }}
+        />
+      </>
+    )
+  }
+
+  it('作成が成功して結び付けが失敗し、共有ストアの記録が props へ届く前に返事が来ても、エラーとフォーム内の「結び直す」が残る', async () => {
+    render(<StoreHost />)
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '作る' })) })
+    expect(await screen.findByRole('alert')).toHaveTextContent('結べませんでした')
+    expect(screen.getByRole('button', { name: '結び直す' })).toBeInTheDocument()
+  })
+
+  it('その後、別経路で確定して記録が消えたら閉じる（getRelink を渡す形でも）', async () => {
+    render(<StoreHost />)
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを作る' }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '作る' })) })
+    expect(await screen.findByRole('alert')).toHaveTextContent('結べませんでした')
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '外から確定' })) })
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByRole('button', { name: '結び直す' })).toBeNull()
+    expect(screen.queryByRole('textbox', { name: 'プロジェクト名' })).toBeNull()
+  })
+
+  it('作成の返事を待つ間に別経路で確定して記録が消えたら、getRelink の今の値で閉じる（props がまだ古くても）', async () => {
+    let finish: (v: CreateResult) => void = () => {}
+    let current: { id: string; name: string } | null = created
+    const onCreate = vi.fn<OnCreate>(() => new Promise<CreateResult>((r) => { finish = r }))
+    // props の relink は作成前の値のまま（useEffect 経由の受け渡しが遅れている状態）。今の値は getRelink だけが知っている
+    render(<AccountProjectsSection items={[]} canEdit create={{ accountId: 'acc-1', initialName: '商談', disabledReason: null, relink: created, getRelink: () => current, onCreate }} />)
+    fireEvent.click(screen.getByRole('button', { name: 'プロジェクトを結び直す' }))
+    fireEvent.click(screen.getByRole('button', { name: '結び直す' }))
+    current = null
+    await act(async () => { finish({ message: '結べませんでした', created }) })
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByRole('button', { name: '結び直す' })).toBeNull()
   })
 
   it('開いたままの結び直しのフォームも、記録が消えたら閉じる', async () => {

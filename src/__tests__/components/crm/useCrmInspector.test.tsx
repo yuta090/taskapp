@@ -267,6 +267,7 @@ describe('useCrmInspector — 結んだプロジェクトの行・作って結�
             create: {
               disabledReason: string | null
               relinkPending?: boolean
+              getRelink?: () => { id: string; name: string } | null
               onDiscard: () => void
               onRecheck?: () => void
               onCreate: (
@@ -392,6 +393,15 @@ describe('useCrmInspector — 結んだプロジェクトの行・作って結�
       const out = await createOf().onCreate('導入', created)
       expect(out).toMatchObject({ created, message: expect.stringContaining('営業 space の編集権限、二要素認証を確認') })
       expect((out as { message: string }).message).not.toContain('新しく作れ')
+    })
+
+    it('結び直しの記録の今の値を読む関数（getRelink）を画面へ渡す', async () => {
+      const readUnlinkedProject = vi.fn().mockReturnValue({ id: 'p9', name: '導入' })
+      h.projects.mockReturnValue(projectsResult({ readUnlinkedProject }))
+      renderHarness({ kind: 'opportunity', id: 'o1' })
+      await screen.findByTestId('opportunity-inspector')
+      expect(createOf().getRelink?.()).toEqual({ id: 'p9', name: '導入' })
+      expect(readUnlinkedProject).toHaveBeenCalled()
     })
 
     it('結び直しの応答待ち（isRelinking）の間は、画面へ relinkPending を渡す', async () => {

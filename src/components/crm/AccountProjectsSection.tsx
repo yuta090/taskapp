@@ -56,6 +56,11 @@ export interface AccountProjectsSectionData {
      * ある間は「プロジェクトを作る」を出さず、このプロジェクトへ結び直す操作だけにする
      */
     relink?: { id: string; name: string } | null
+    /**
+     * 結び直しの記録（共有ストア）の今の値を同期で読む。作成の返事を処理するとき、props（描画のあとに届く）でなく今の記録で判断するために使う。
+     * 渡さなければ relink（props）の最新値で判断する
+     */
+    getRelink?: () => { id: string; name: string } | null
     /** 結び直しの応答を待っている間 true。この間は取りやめられない（応答が失敗したとき、取りやめた記録を戻してしまうため） */
     relinkPending?: boolean
     onCreate: (
@@ -180,6 +185,12 @@ export function AccountProjectsSection({
     </button>
   ) : null
 
+  // 作成の返事を処理する時点で、この組の記録が共有ストアから消えているか。props は描画のあとに届くので、getRelink があれば今の値を直接読む
+  const isRelinkGone = (createdId: string) => {
+    const current = create?.getRelink ? create.getRelink() : relinkRef.current
+    return current !== undefined && current?.id !== createdId
+  }
+
   const submitCreate = async () => {
     const trimmed = name.trim()
     // 結ぶ先の取引先がこの操作の間ずっと同じかを、始めた時点の id で確かめる
@@ -198,7 +209,7 @@ export function AccountProjectsSection({
         setResume(null)
       } else if (typeof result === 'string') {
         setError(result)
-      } else if (relinkRef.current !== undefined && relinkRef.current?.id !== result.created.id) {
+      } else if (isRelinkGone(result.created.id)) {
         // 返事を待つ間に、外から同じ組が確定して結び直しの記録が消えていた。エラーも「結び直す」も出さず閉じる
         closeCreate()
       } else {

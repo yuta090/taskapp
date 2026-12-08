@@ -152,6 +152,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     recheckCandidates,
     unlinkedProject,
     isRelinking: projectRelinking,
+    readUnlinkedProject,
     discardUnlinked,
     linkProject,
     unlinkProject,
@@ -463,6 +464,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
                   : null,
               onRecheck: projectCandidatesChecking && projectCandidatesCheckFailed ? () => void recheckCandidates() : undefined,
               relink: unlinkedProject,
+              getRelink: readUnlinkedProject,
               relinkPending: projectRelinking,
               onCreate: async (name, resume) => {
                 const result = await createProjectAndLink(name, resume)
