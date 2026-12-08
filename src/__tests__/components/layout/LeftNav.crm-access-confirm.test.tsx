@@ -1,10 +1,11 @@
 import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { IsRestoringProvider, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { LeftNav } from '@/components/layout/LeftNav'
 import { ActiveOrgContext, type ActiveOrgContextValue } from '@/lib/org/ActiveOrgProvider'
-import { makeSupabaseMock } from '../../lib/hooks/crmSupabaseMock'
+import { useCrmSpaceAccess } from '@/lib/hooks/useCrmAccess'
+import { hasOp, makeSupabaseMock } from '../../lib/hooks/crmSupabaseMock'
 
 /**
  * 左メニューのプロジェクトの下の「取引先: 〇〇」。実際の QueryClient で、権限の確認（crm_space_access）の流れを検証する。
@@ -67,10 +68,25 @@ let accessInDb: Array<{ space_id: string; can_write: boolean }> = []
 let autoRelease = false
 /** true の間は、取得が失敗する */
 let failAccess = false
+/** 設定したら、自分のチェックの delete の返事をこの値で止める（resolve するまで返らない） */
+let deleteGate: { promise: Promise<{ data: null; error: unknown }>; resolve: (error?: unknown) => void } | null = null
 
 function setupDb() {
   const mock = makeSupabaseMock((call) => {
     if (call.table !== 'crm_space_access') return { data: [], error: null }
+    // 設定の節（useCrmSpaceAccess）の読み書き。space 単位の一覧はすぐ返し、delete は deleteGate で止められる
+    if (hasOp(call, 'delete')) {
+      const gate = deleteGate
+      const spaceId = call.ops.find((o) => o.op === 'eq' && o.args[0] === 'space_id')?.args[1]
+      const apply = (error?: unknown) => {
+        if (!error) accessInDb = accessInDb.filter((r) => r.space_id !== spaceId)
+        return { data: null, error: error ?? null }
+      }
+      return gate ? gate.promise.then((r) => apply(r.error)) : apply()
+    }
+    if (call.ops.some((o) => o.op === 'eq' && o.args[0] === 'space_id') && hasOp(call, 'select')) {
+      return { data: [{ space_id: 'sales1', org_id: 'org1', user_id: 'user-me', can_write: false }], error: null }
+    }
     if (failAccess) return { data: null, error: new Error('boom') }
     const rows = accessInDb.map((r) => ({ ...r }))
     if (autoRelease) return { data: rows, error: null }
@@ -118,6 +134,7 @@ beforeEach(() => {
   gates = []
   autoRelease = false
   failAccess = false
+  deleteGate = null
   accessInDb = [
     { space_id: 'space1', can_write: false },
     { space_id: 'sales1', can_write: false },
@@ -223,6 +240,72 @@ describe('LeftNav — 取引先の行は、きっかけ以降の権限確認が�
     expect(gates.length).toBeGreaterThan(0)
     expect(queryRows()).toBeNull()
     await release(gates.length - 1)
+    await waitFor(() => expect(queryRows()).toBeInTheDocument())
+  })
+})
+
+describe('LeftNav — 自分の権限を変えている間は、その space の取引先の行を伏せる', () => {
+  function newDeleteGate() {
+    let resolveFn: (error?: unknown) => void = () => {}
+    const promise = new Promise<{ data: null; error: unknown }>((r) => { resolveFn = (error) => r({ data: null, error: error ?? null }) })
+    deleteGate = { promise, resolve: resolveFn }
+    return deleteGate
+  }
+
+  async function setup() {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    renderNav(qc)
+    await settle()
+    await release(gates.length - 1)
+    await waitFor(() => expect(queryRows()).toBeInTheDocument())
+    const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    const hook = renderHook(() => useCrmSpaceAccess({ spaceId: 'sales1', orgId: 'org1', meId: 'user-me' }), { wrapper })
+    await waitFor(() => expect(hook.result.current.rows).toHaveLength(1))
+    return { qc, hook }
+  }
+
+  it('削除前の権限取得が、削除の成功より先に返っても、削除後に行は出ない（確認し直しが成功するまで伏せる）', async () => {
+    const { hook } = await setup()
+    // 削除の前に始まった権限の取得（sales1 の権限あり）
+    act(() => { window.dispatchEvent(new Event('focus')) })
+    await settle()
+    const before = gates.length - 1
+
+    const gate = newDeleteGate()
+    let p: Promise<void> = Promise.resolve()
+    act(() => { p = hook.result.current.setLevel('user-me', 'none') })
+    // 変えている間は伏せる
+    await waitFor(() => expect(queryRows()).toBeNull())
+
+    // 削除の前に始まった取得が、削除の成功より先に返る
+    await release(before)
+    expect(queryRows()).toBeNull()
+
+    // 削除が成功する。確認し直しの取得が返るまでは、前の取得の結果で行を出さない
+    const total = gates.length
+    await act(async () => { gate.resolve(); await p; await new Promise((r) => setTimeout(r, 0)) })
+    await waitFor(() => expect(gates.length).toBe(total + 1))
+    expect(queryRows()).toBeNull()
+
+    // 確認し直し（権限なし）が返っても出ない
+    await release(total)
+    await settle()
+    expect(queryRows()).toBeNull()
+  })
+
+  it('削除が失敗したときも、確認し直しが成功するまで伏せ、成功したら戻す', async () => {
+    const { hook } = await setup()
+    const gate = newDeleteGate()
+    let p: Promise<void> = Promise.resolve()
+    act(() => { p = hook.result.current.setLevel('user-me', 'none'); p.catch(() => {}) })
+    await waitFor(() => expect(queryRows()).toBeNull())
+
+    const total = gates.length
+    await act(async () => { gate.resolve(new Error('rls')); await p.catch(() => {}); await new Promise((r) => setTimeout(r, 0)) })
+    await waitFor(() => expect(gates.length).toBe(total + 1))
+    expect(queryRows()).toBeNull()
+
+    await release(total)
     await waitFor(() => expect(queryRows()).toBeInTheDocument())
   })
 })

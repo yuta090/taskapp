@@ -1144,6 +1144,93 @@ describe('useCrmAccountProjects — 作れたか分からないとき、候補�
   })
 })
 
+describe('useCrmAccountProjects — 確認の世代（取り消された古い取得で解除しない）', () => {
+  const SPACES_KEY = ['userSpaces', 'user-me', true]
+  type Spaces = Array<{ id: string }>
+
+  function renderTwo(qc: QueryClient) {
+    const fetches: Array<{ resolve: (v: Spaces) => void; reject: (e: Error) => void }> = []
+    const queryFn = () => new Promise<Spaces>((resolve, reject) => { fetches.push({ resolve, reject }) })
+    const hook = renderHook(
+      () => {
+        useQuery({ queryKey: SPACES_KEY, queryFn })
+        const a = useCrmAccountProjects({ spaceId: SPACE, orgId: ORG, accountId: 'acc-a', meId: 'user-me', enabled: true })
+        const b = useCrmAccountProjects({ spaceId: SPACE, orgId: ORG, accountId: 'acc-b', meId: 'user-me', enabled: true })
+        return { a, b }
+      },
+      { wrapper: wrap(qc) }
+    )
+    return { ...hook, fetches }
+  }
+
+  it('結果不明が 2 回続き、1 回目の確認の取得が取り消されても（キャッシュ値で解決しても）解除しない。最新の取得の成功で解除する', async () => {
+    const releases: Array<(v: unknown) => void> = []
+    vi.stubGlobal('fetch', vi.fn(() => new Promise((r) => { releases.push(r) })))
+    setup([])
+    const qc = newClient()
+    const { result, fetches } = renderTwo(qc)
+    await waitFor(() => expect(fetches).toHaveLength(1))
+    // 候補のキャッシュがある状態（取り消した取得が、このキャッシュ値で解決する）
+    await act(async () => { fetches[0].resolve([{ id: 'old' }]); await Promise.resolve() })
+    await waitFor(() => expect(qc.getQueryData(SPACES_KEY)).toEqual([{ id: 'old' }]))
+
+    // 別々の取引先で、作る操作が同時に走っている（どちらも確認が始まる前に押された）
+    let pa: Promise<unknown> = Promise.resolve()
+    let pb: Promise<unknown> = Promise.resolve()
+    act(() => {
+      pa = result.current.a.createProjectAndLink('A')
+      pb = result.current.b.createProjectAndLink('B')
+    })
+    expect(releases).toHaveLength(2)
+    // 1 つ目が結果不明で返る → 確認の取得（2 本目）が始まる
+    await act(async () => { releases[0]({ ok: false, status: 503, json: async () => ({}) }); await pa })
+    await waitFor(() => expect(fetches).toHaveLength(2))
+    // 2 つ目も結果不明で返る → 1 つ目の確認の取得を取り消し、取り直す（3 本目）
+    await act(async () => { releases[1]({ ok: false, status: 503, json: async () => ({}) }); await pb })
+    await waitFor(() => expect(fetches).toHaveLength(3))
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+    // 取り消された取得はキャッシュ値で解決するが、それは確認の成功ではない
+    expect(result.current.a.isCheckingCandidates).toBe(true)
+
+    await act(async () => { fetches[2].resolve([{ id: 'proj-new' }]); await new Promise((r) => setTimeout(r, 0)) })
+    await waitFor(() => expect(result.current.a.isCheckingCandidates).toBe(false))
+  })
+})
+
+describe('useCrmAccountProjects — 進行中の作成は画面をまたいで共有する', () => {
+  it('作成の応答を待つ間にフックを作り直しても（同じ取引先を開き直す）、2 本目の POST を出さない', async () => {
+    let release: (v: unknown) => void = () => {}
+    const fetchMock = vi.fn(() => new Promise((r) => { release = r }))
+    vi.stubGlobal('fetch', fetchMock)
+    setup([])
+    const qc = newClient()
+    const first = render(qc)
+    await waitFor(() => expect(first.result.current.isPending).toBe(false))
+    let a: Promise<unknown> = Promise.resolve()
+    act(() => { a = first.result.current.createProjectAndLink('開発') })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    first.unmount()
+
+    const second = render(qc)
+    await waitFor(() => expect(second.result.current.isPending).toBe(false))
+    let b: Promise<unknown> = Promise.resolve()
+    act(() => { b = second.result.current.createProjectAndLink('開発') })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      release({ ok: true, status: 200, json: async () => ({ space: { id: 'proj-new', name: '開発' } }) })
+      await Promise.all([a, b])
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // 応答を処理したあとは解除される（失敗後の作り直しは通る）
+    const third = render(qc)
+    await waitFor(() => expect(third.result.current.isPending).toBe(false))
+    act(() => { void third.result.current.createProjectAndLink('別の開発') })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+})
+
 describe('useCrmAccountProjects — 作る操作は取引先ごと・作成済みのプロジェクトへは結ぶだけ', () => {
   it('作っている最中に別の取引先で作ると、前の取引先の結果は返さず、別に作る', async () => {
     const releases: Array<(v: unknown) => void> = []

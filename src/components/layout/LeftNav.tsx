@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback, useContext, useMemo, memo, useRef } from 'react'
+import { useState, useEffect, useCallback, useContext, useMemo, memo, useRef, useSyncExternalStore } from 'react'
 import { useParams, usePathname, useRouter, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
 import { useIsRestoring, useQueryClient } from '@tanstack/react-query'
@@ -61,6 +61,7 @@ import { useCrmAccessMine, selectMyAccess, type CrmMyAccessRow } from '@/lib/hoo
 import { useCrmAccountProjectsByProject } from '@/lib/hooks/useCrmAccountProjects'
 import { useFetchEpoch, useSettledFetch } from '@/lib/hooks/useFetchEpoch'
 import { refetchAfter } from '@/lib/crm/fetchTracker'
+import { getSelfAccessHolds, isSelfAccessHeld, subscribeAccountProjectsStore, type SelfAccessHold } from '@/lib/crm/accountProjectsStore'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
 import { accountPagePath } from '@/lib/crm/accountProjects'
 import { useCrmCrossSpaces } from '@/lib/hooks/useCrmCrossSpaces'
@@ -75,6 +76,7 @@ const LAST_SPACE_KEY = 'taskapp:sidebar:last-space'
 const EMPTY_SPACES: UserSpace[] = []
 const EMPTY_GROUPS: SpaceGroupItem[] = []
 const NO_ACCESS_ROWS: readonly CrmMyAccessRow[] = []
+const NO_HOLDS: ReadonlyMap<string, SelfAccessHold> = new Map()
 
 /** localStorage からグループ折畳状態を復元 */
 function getCollapsedGroups(): Set<string> {
@@ -276,6 +278,13 @@ function CrmAccountLinkNavItems({
     () => (accessConfirmed ? ((accessSettled?.data as CrmMyAccessRow[] | undefined) ?? NO_ACCESS_ROWS) : NO_ACCESS_ROWS),
     [accessConfirmed, accessSettled]
   )
+  // 自分の権限を変えている space（設定の「営業」の節）は、応答待ちの間と、変えたあとの確認し直しが成功するまで伏せる
+  const subscribeHolds = useCallback((listener: () => void) => subscribeAccountProjectsStore(queryClient, listener), [queryClient])
+  const selfAccessHolds = useSyncExternalStore(
+    subscribeHolds,
+    () => getSelfAccessHolds(queryClient),
+    () => NO_HOLDS
+  )
   const { rows } = useCrmAccountProjectsByProject(orgId, projectSpaceId, { enabled: access.length > 0 })
   // 出すのは、今のチェックで読める営業の space の行だけ。対応表はメモリのキャッシュを返し続けるため（取り直しが失敗しても残る）、
   // 同じセッションでチェックを外された営業の取引先名・リンクが残らないよう、最新のチェックで絞る。
@@ -284,8 +293,13 @@ function CrmAccountLinkNavItems({
     () =>
       accessError || !accessConfirmed
         ? []
-        : rows.filter((r) => r.projectSpaceId === projectSpaceId && selectMyAccess(confirmedAccess, r.spaceId).canRead),
-    [rows, confirmedAccess, accessError, accessConfirmed, projectSpaceId]
+        : rows.filter(
+            (r) =>
+              r.projectSpaceId === projectSpaceId &&
+              selectMyAccess(confirmedAccess, r.spaceId).canRead &&
+              !isSelfAccessHeld(selfAccessHolds.get(r.spaceId), accessSettled)
+          ),
+    [rows, confirmedAccess, accessError, accessConfirmed, projectSpaceId, selfAccessHolds, accessSettled]
   )
   if (mine.length === 0) return null
   return (

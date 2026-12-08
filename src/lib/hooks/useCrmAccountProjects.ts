@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
-import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { hashKey, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
@@ -13,10 +13,12 @@ import {
   beginPendingLink,
   claimCandidateFetch,
   endCandidateFetch,
+  getCreatingProject,
   getPendingLinks,
   isCheckingCandidates as readCheckingCandidates,
   isPendingLink,
   subscribeAccountProjectsStore,
+  trackCreatingProject,
 } from '@/lib/crm/accountProjectsStore'
 import type { CrmAccountProject, CrmAccountProjectInsert } from '@/types/database'
 
@@ -66,17 +68,29 @@ function isUnknownCreateStatus(status: number): boolean {
 const candidatesKey = (userId: string) => ['userSpaces', userId, true] as const
 
 /**
- * 候補をサーバーから取り直す。この fetchQuery の成功だけで「作る」の確認が済む（setQueryData・別のキーの取得では済まない）。
+ * 候補をサーバーから取り直す。この取得の queryFn が実際に成功したときだけ「作る」の確認が済む（setQueryData・別のキーの取得では済まない）。
+ * 取り消された取得は、キャッシュがあると取り消し前の値で fetchQuery が解決するので、解決しただけでは成功と見なさない
+ * （キャッシュの成功（manual でない success）を、取得を始める前から見ておく）。
  * 失敗したままなら確認は残り、次に取引先のプロジェクトの節が開かれたとき（useCrmAccountProjects の mount）にもう一度取る。
- * 呼ぶ前に claimCandidateFetch か beginCandidateCheck で、通信中の印を立てておく
+ * generation は、呼ぶ前に claimCandidateFetch か beginCandidateCheck が返した世代（最新の世代の取得だけが、確認を解除できる）
  */
-function fetchCandidatesFromServer(queryClient: QueryClient, userId: string): void {
-  queryClient
-    .fetchQuery({ queryKey: candidatesKey(userId), staleTime: 0 })
-    .then(
-      () => endCandidateFetch(queryClient, userId, true),
-      () => endCandidateFetch(queryClient, userId, false)
-    )
+function fetchCandidatesFromServer(queryClient: QueryClient, userId: string, generation: number): void {
+  const queryKey = candidatesKey(userId)
+  const hash = hashKey(queryKey)
+  let served = false
+  const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+    if (event.type === 'updated' && event.query.queryHash === hash && event.action.type === 'success' && !event.action.manual) served = true
+  })
+  queryClient.fetchQuery({ queryKey, staleTime: 0 }).then(
+    () => {
+      unsubscribe()
+      endCandidateFetch(queryClient, userId, generation, served)
+    },
+    () => {
+      unsubscribe()
+      endCandidateFetch(queryClient, userId, generation, false)
+    }
+  )
 }
 
 /**
@@ -358,7 +372,8 @@ export function useCrmAccountProjects({
   )
   useEffect(() => {
     if (!enabled || !meId || !isCheckingCandidates) return
-    if (claimCandidateFetch(queryClient, meId)) fetchCandidatesFromServer(queryClient, meId)
+    const generation = claimCandidateFetch(queryClient, meId)
+    if (generation !== null) fetchCandidatesFromServer(queryClient, meId, generation)
   }, [queryClient, enabled, meId, isCheckingCandidates])
 
   const checkCandidates = useCallback(async (): Promise<void> => {
@@ -368,19 +383,19 @@ export function useCrmAccountProjects({
       void queryClient.invalidateQueries({ queryKey: ['userSpaces'] })
       return
     }
-    beginCandidateCheck(queryClient, meId)
+    const generation = beginCandidateCheck(queryClient, meId)
     // 初回の取得が走っているときは invalidate だけだと作る前のリクエストを使い回すので、取り消してから取り直す
     await queryClient.cancelQueries({ queryKey: candidatesKey(meId), exact: true })
     // 取り直しが終わるのは待たない（画面を「作っています」のまま止めない）
-    fetchCandidatesFromServer(queryClient, meId)
+    fetchCandidatesFromServer(queryClient, meId, generation)
   }, [queryClient, meId])
 
-  // 作っている最中の呼び出しは、取引先ごとに持つ（別の取引先の呼び出しに、前の取引先向けの結果を返さない）
-  const creatingRef = useRef<Map<string, Promise<CreateProjectAndLinkResult>>>(new Map())
+  // 作っている最中の呼び出しは、userId × 営業 space × 取引先ごとにストアへ置く（別の取引先の呼び出しに、前の取引先向けの結果を返さない。
+  // フックを作り直しても（別の画面へ行って同じ取引先を開き直す）残るので、2 本目の POST を出さない）
 
   const createProjectAndLink = useCallback(
     (rawName: string, existing?: { id: string; name: string }): Promise<CreateProjectAndLinkResult> => {
-      const inflight = creatingRef.current.get(accountId)
+      const inflight = getCreatingProject<CreateProjectAndLinkResult>(queryClient, meId ?? '', spaceId, accountId)
       if (inflight) return inflight
       // 候補を確認している間は作らない（画面でも止めているが、連打・別の経路からも作らせない）。結ぶだけの再試行は止めない
       if (!existing && readCheckingCandidates(queryClient, meId)) {
@@ -437,13 +452,10 @@ export function useCrmAccountProjects({
         return { ok: true, project }
       }
 
-      const promise = run().finally(() => {
-        creatingRef.current.delete(accountId)
-      })
-      creatingRef.current.set(accountId, promise)
-      return promise
+      // 応答の処理（結果不明なら、確認の開始）が済んだあとに外す
+      return trackCreatingProject(queryClient, meId ?? '', spaceId, accountId, run())
     },
-    [orgId, accountId, meId, queryClient, linkProject, readList, checkCandidates]
+    [orgId, spaceId, accountId, meId, queryClient, linkProject, readList, checkCandidates]
   )
 
   return {

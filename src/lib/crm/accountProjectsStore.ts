@@ -1,4 +1,5 @@
 import type { QueryClient } from '@tanstack/react-query'
+import type { SettledFetch } from '@/lib/crm/fetchTracker'
 
 /**
  * 取引先とプロジェクトの結びつきで、フックのインスタンスをまたいで持つ状態（QueryClient ごと）。
@@ -19,14 +20,35 @@ interface Store {
   checking: Set<string>
   /** 確認の取得（fetchQuery）が通信中の userId */
   running: Set<string>
+  /** userId ごとの確認の世代（確認を始めるたびに増える）。古い世代の取得の終わりでは解除しない */
+  generation: Map<string, number>
+  /** 進行中の作成（userId × 営業 space × 取引先）。応答を処理し終えるまで残る */
+  creating: Map<string, Promise<unknown>>
+  /** 自分の権限を変えた space（営業 space の id）。確認し直しが成功するまで LeftNav は取引先の行を伏せる。変わるたびに別の Map */
+  selfAccess: ReadonlyMap<string, SelfAccessHold>
 }
+
+/** pending: 変更の応答待ちの数。epoch: 変更が終わった時点の取得の通し番号（これより後に始まった成功の取得で確認し直せたことになる） */
+export interface SelfAccessHold {
+  pending: number
+  epoch: number
+}
+const NO_HOLDS: ReadonlyMap<string, SelfAccessHold> = new Map()
 
 const stores = new WeakMap<QueryClient, Store>()
 
 function storeOf(queryClient: QueryClient): Store {
   let store = stores.get(queryClient)
   if (!store) {
-    store = { listeners: new Set(), pending: new Map(), checking: new Set(), running: new Set() }
+    store = {
+      listeners: new Set(),
+      pending: new Map(),
+      checking: new Set(),
+      running: new Set(),
+      generation: new Map(),
+      creating: new Map(),
+      selfAccess: NO_HOLDS,
+    }
     stores.set(queryClient, store)
   }
   return store
@@ -79,27 +101,99 @@ export function isCheckingCandidates(queryClient: QueryClient, userId: string | 
   return !!userId && storeOf(queryClient).checking.has(userId)
 }
 
-/** 確認を始める（確認の取得が通信中の扱いにもする） */
-export function beginCandidateCheck(queryClient: QueryClient, userId: string): void {
+function nextGeneration(store: Store, userId: string): number {
+  const gen = (store.generation.get(userId) ?? 0) + 1
+  store.generation.set(userId, gen)
+  return gen
+}
+
+/** 確認を始める（確認の取得が通信中の扱いにもする）。戻り値は、この確認の世代 */
+export function beginCandidateCheck(queryClient: QueryClient, userId: string): number {
   const store = storeOf(queryClient)
   store.running.add(userId)
+  const gen = nextGeneration(store, userId)
   if (!store.checking.has(userId)) {
     store.checking.add(userId)
     emit(store)
   }
+  return gen
 }
 
-/** 確認の取得を始めてよいか（通信中でなければ true）。true を返したら通信中の扱いにする */
-export function claimCandidateFetch(queryClient: QueryClient, userId: string): boolean {
+/** 確認の取得を始めてよいか。通信中なら null。始めてよいときは通信中の扱いにして、新しい世代を返す */
+export function claimCandidateFetch(queryClient: QueryClient, userId: string): number | null {
   const store = storeOf(queryClient)
-  if (store.running.has(userId)) return false
+  if (store.running.has(userId)) return null
   store.running.add(userId)
-  return true
+  return nextGeneration(store, userId)
 }
 
-/** 確認の取得が終わった（成功なら確認も済み。失敗なら確認は残る） */
-export function endCandidateFetch(queryClient: QueryClient, userId: string, succeeded: boolean): void {
+/**
+ * 確認の取得が終わった（成功なら確認も済み。失敗なら確認は残る）。
+ * 自分の世代が最新でないなら、あとから始まった確認が引き継いでいるので何もしない（取り消された取得の終わりで解除しない）
+ */
+export function endCandidateFetch(queryClient: QueryClient, userId: string, generation: number, succeeded: boolean): void {
   const store = storeOf(queryClient)
+  if (store.generation.get(userId) !== generation) return
   store.running.delete(userId)
   if (succeeded && store.checking.delete(userId)) emit(store)
+}
+
+const creatingKey = (userId: string, spaceId: string, accountId: string) => `${userId}:${spaceId}:${accountId}`
+
+/** 進行中の作成（無ければ undefined）。フックを作り直しても同じものが返る */
+export function getCreatingProject<T>(queryClient: QueryClient, userId: string, spaceId: string, accountId: string): Promise<T> | undefined {
+  return storeOf(queryClient).creating.get(creatingKey(userId, spaceId, accountId)) as Promise<T> | undefined
+}
+
+/** 作成を進行中として置く。promise が終わったら（成功・失敗とも）外す */
+export function trackCreatingProject<T>(queryClient: QueryClient, userId: string, spaceId: string, accountId: string, promise: Promise<T>): Promise<T> {
+  const store = storeOf(queryClient)
+  const key = creatingKey(userId, spaceId, accountId)
+  store.creating.set(key, promise)
+  const release = () => {
+    if (store.creating.get(key) === promise) store.creating.delete(key)
+  }
+  promise.then(release, release)
+  return promise
+}
+
+/** 自分の権限を変えた space の一覧（変わるたびに別の Map。変わらない間は同じ値） */
+export function getSelfAccessHolds(queryClient: QueryClient): ReadonlyMap<string, SelfAccessHold> {
+  return storeOf(queryClient).selfAccess
+}
+
+function writeHold(store: Store, spaceId: string, hold: SelfAccessHold | null) {
+  const next = new Map(store.selfAccess)
+  if (hold) next.set(spaceId, hold)
+  else next.delete(spaceId)
+  store.selfAccess = next.size === 0 ? NO_HOLDS : next
+  emit(store)
+}
+
+/** 自分の権限の変更を始める（応答が返るまで、その space の取引先の行を伏せる） */
+export function beginSelfAccessChange(queryClient: QueryClient, spaceId: string): void {
+  const store = storeOf(queryClient)
+  const hold = store.selfAccess.get(spaceId)
+  writeHold(store, spaceId, { pending: (hold?.pending ?? 0) + 1, epoch: hold?.epoch ?? 0 })
+}
+
+/** 変更の応答が返った。epoch より後に始まった権限の取得が成功するまで、伏せたままにする */
+export function endSelfAccessChange(queryClient: QueryClient, spaceId: string, epoch: number): void {
+  const store = storeOf(queryClient)
+  const hold = store.selfAccess.get(spaceId)
+  writeHold(store, spaceId, { pending: Math.max((hold?.pending ?? 1) - 1, 0), epoch: Math.max(hold?.epoch ?? 0, epoch) })
+}
+
+/** 確認し直しが成功した。そのあとに別の変更が始まっていなければ、伏せる印を外す */
+export function releaseSelfAccessHold(queryClient: QueryClient, spaceId: string, epoch: number): void {
+  const store = storeOf(queryClient)
+  const hold = store.selfAccess.get(spaceId)
+  if (hold && hold.pending === 0 && hold.epoch === epoch) writeHold(store, spaceId, null)
+}
+
+/** この space の取引先の行を伏せるか（変更の応答待ち、または、変更のあとに始まった権限の取得がまだ成功していない） */
+export function isSelfAccessHeld(hold: SelfAccessHold | undefined, settled: SettledFetch | undefined): boolean {
+  if (!hold) return false
+  if (hold.pending > 0) return true
+  return !(settled?.ok && settled.start > hold.epoch)
 }

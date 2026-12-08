@@ -6,6 +6,8 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { getCachedUser } from '@/lib/supabase/cached-auth'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { beginSelfAccessChange, endSelfAccessChange, releaseSelfAccessHold } from '@/lib/crm/accountProjectsStore'
+import { getFetchTracker } from '@/lib/crm/fetchTracker'
 import type { CrmAccessLevel } from '@/lib/crm/access'
 
 /** 自分のチェック 1 行（組織内のすべての space ぶんを 1 回で取る） */
@@ -174,6 +176,29 @@ export function useCrmSpaceAccess({ spaceId, orgId, meId, enabled = true }: Spac
     [queryClient, spaceId, orgId, meId]
   )
 
+  /**
+   * 自分の権限を変えた（成功・失敗とも）あとの確認し直し。先に始まっていた権限の取得（変える前の値）は取り消し、
+   * そのあとに始まる取得が成功するまで、LeftNav はこの space の取引先の行を伏せる（ストアの印。取得が成功すれば外れる）
+   */
+  const recheckMine = useCallback(async (): Promise<void> => {
+    await queryClient.cancelQueries({ queryKey: mineKey, exact: true })
+    const tracker = getFetchTracker(queryClient)
+    const epoch = tracker.seq()
+    endSelfAccessChange(queryClient, spaceId, epoch)
+    // 取り直せない query（誰も読んでいない・無効）は触らない（queryFn が無い query を取りに行くとエラーが残る）。
+    // 取り直しの完了は待たない（設定の操作を止めない）。成功したら伏せる印を外す
+    void queryClient
+      .refetchQueries(
+        { queryKey: mineKey, exact: true, predicate: (q) => !!q.options.queryFn && !q.isDisabled() },
+        { cancelRefetch: true }
+      )
+      .then(() => {
+        const hash = queryClient.getQueryCache().find({ queryKey: mineKey, exact: true })?.queryHash
+        const done = hash ? tracker.settled(hash) : undefined
+        if (done?.ok && done.start > epoch) releaseSelfAccessHold(queryClient, spaceId, epoch)
+      })
+  }, [queryClient, mineKey, spaceId])
+
   const setLevel = useCallback(
     async (userId: string, next: CrmAccessLevel): Promise<void> => {
       const previous = queryClient.getQueryData<CrmAccessRow[]>(spaceKey)?.find((r) => r.user_id === userId) ?? null
@@ -182,23 +207,30 @@ export function useCrmSpaceAccess({ spaceId, orgId, meId, enabled = true }: Spac
 
       const nextRow: CrmAccessRow | null =
         next === 'none' ? null : { space_id: spaceId, org_id: orgId, user_id: userId, can_write: next === 'write' }
-      writeRow(userId, nextRow)
+      // 自分の権限を変える間は、LeftNav の取引先の行を伏せる（変える前に始まった権限の取得が、変えたあとに届いても出さない）
+      const isSelf = !!meId && userId === meId
+      if (isSelf) beginSelfAccessChange(queryClient, spaceId)
+      try {
+        writeRow(userId, nextRow)
 
-      const table = supabase.from('crm_space_access')
-      const result =
-        next === 'none'
-          ? await table.delete().eq('space_id', spaceId).eq('user_id', userId)
-          : previous
-            ? await table.update({ can_write: next === 'write' }).eq('space_id', spaceId).eq('user_id', userId)
-            : await table.insert({ space_id: spaceId, org_id: orgId, user_id: userId, can_write: next === 'write' })
+        const table = supabase.from('crm_space_access')
+        const result =
+          next === 'none'
+            ? await table.delete().eq('space_id', spaceId).eq('user_id', userId)
+            : previous
+              ? await table.update({ can_write: next === 'write' }).eq('space_id', spaceId).eq('user_id', userId)
+              : await table.insert({ space_id: spaceId, org_id: orgId, user_id: userId, can_write: next === 'write' })
 
-      if (result.error) {
-        writeRow(userId, previous)
-        throw errorOf(result.error, 'チェックを変えられませんでした')
+        if (result.error) {
+          writeRow(userId, previous)
+          throw errorOf(result.error, 'チェックを変えられませんでした')
+        }
+      } finally {
+        if (isSelf) await recheckMine()
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [queryClient, spaceId, orgId, supabase, writeRow]
+    [queryClient, spaceId, orgId, meId, supabase, writeRow, recheckMine]
   )
 
   /** 営業機能を使い始める（rpc_crm_enable_space）。自分に編集のチェックが付く */
