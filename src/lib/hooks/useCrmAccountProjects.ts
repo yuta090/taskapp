@@ -18,6 +18,7 @@ import {
   getCreatingProject,
   getPendingLinks,
   getUnlinkedProject,
+  isCandidatesCheckFailed as readCandidatesCheckFailed,
   isCheckingCandidates as readCheckingCandidates,
   isPendingLink,
   setUnlinkedProject,
@@ -153,6 +154,10 @@ export interface UseCrmAccountProjectsResult {
    * この間は「作る」を押せなくする（候補に作ったプロジェクトが出るのを待たずに作り直すと、二重に作ってしまう）
    */
   isCheckingCandidates: boolean
+  /** 確認の取得が失敗して止まっている間 true（確認は残っている）。画面は「もう一度確認する」を出し、recheckCandidates で確認をやり直す */
+  isCandidatesCheckFailed: boolean
+  /** 候補の確認をやり直す（確認の取得が失敗して止まったときに、画面の「もう一度確認する」から呼ぶ） */
+  recheckCandidates: () => Promise<void>
   /**
    * 作れたが結べなかったプロジェクト（userId × 営業 space × 取引先ごとに画面をまたいで共有する。無ければ null）。
    * ある間は、新しく作る操作を通さず、このプロジェクトへ結び直す操作だけにする。結べたら消える
@@ -413,6 +418,11 @@ export function useCrmAccountProjects({
     () => readCheckingCandidates(queryClient, meId),
     () => false
   )
+  const isCandidatesCheckFailed = useSyncExternalStore(
+    subscribeStore,
+    () => readCandidatesCheckFailed(queryClient, meId),
+    () => false
+  )
   useEffect(() => {
     if (!enabled || !meId || !isCheckingCandidates) return
     const generation = claimCandidateFetch(queryClient, meId)
@@ -462,6 +472,8 @@ export function useCrmAccountProjects({
     },
     [queryClient, meId, fetchCandidatesChecked]
   )
+
+  const recheckCandidates = useCallback(() => refreshCandidates({ check: true }), [refreshCandidates])
 
   // 作っている最中の呼び出しは、userId × 営業 space × 取引先ごとにストアへ置く（別の取引先の呼び出しに、前の取引先向けの結果を返さない。
   // フックを作り直しても（別の画面へ行って同じ取引先を開き直す）残るので、2 本目の POST を出さない）
@@ -583,6 +595,8 @@ export function useCrmAccountProjects({
     isLoadingError,
     error: error ?? null,
     isCheckingCandidates,
+    isCandidatesCheckFailed,
+    recheckCandidates,
     unlinkedProject,
     isRelinking,
     discardUnlinked,

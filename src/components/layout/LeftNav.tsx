@@ -3,7 +3,7 @@
 import { useState, useEffect, useCallback, useContext, useMemo, memo, useRef, useSyncExternalStore } from 'react'
 import { useParams, usePathname, useRouter, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
-import { useIsRestoring, useQueryClient } from '@tanstack/react-query'
+import { onlineManager, useIsRestoring, useQueryClient } from '@tanstack/react-query'
 import {
   Tray,
   Target,
@@ -268,6 +268,12 @@ function CrmAccountLinkNavItems({
       window.removeEventListener('focus', onReturn)
       document.removeEventListener('visibilitychange', onReturn)
     }
+  }, [advance])
+  // 再接続（offline→online）でも権限を取り直す。この購読の自動の再取得は止めてあり、権限のキャッシュが新しいと他の購読も再取得しない
+  useEffect(() => {
+    return onlineManager.subscribe((online) => {
+      if (online) advance()
+    })
   }, [advance])
   // きっかけ以降に始まった取得が成功するまでは、前回のキャッシュの権限を信じない
   // （確認中・オフラインで取得が止まっている間に、外された営業の取引先名・URL を出し続けないため。取引先の行だけが少し遅れて出る）

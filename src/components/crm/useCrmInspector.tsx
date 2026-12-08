@@ -146,6 +146,8 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     pendingIds: projectPendingIds,
     isPending: projectLinksPending,
     isCheckingCandidates: projectCandidatesChecking,
+    isCandidatesCheckFailed: projectCandidatesCheckFailed,
+    recheckCandidates,
     unlinkedProject,
     isRelinking: projectRelinking,
     discardUnlinked,
@@ -451,8 +453,11 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
               disabledReason: !opportunity.account_id
                 ? '取引先を決めると、プロジェクトを作れます'
                 : projectCandidatesChecking
-                  ? 'プロジェクトの候補を確認しています。確認できると、もう一度作れます'
+                  ? projectCandidatesCheckFailed
+                    ? 'プロジェクトの候補を確認できませんでした。確認できると、もう一度作れます'
+                    : 'プロジェクトの候補を確認しています。確認できると、もう一度作れます'
                   : null,
+              onRecheck: projectCandidatesChecking && projectCandidatesCheckFailed ? () => void recheckCandidates() : undefined,
               relink: unlinkedProject,
               relinkPending: projectRelinking,
               onCreate: async (name, resume) => {
@@ -652,6 +657,8 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     projectPendingIds,
     projectLinksPending,
     projectCandidatesChecking,
+    projectCandidatesCheckFailed,
+    recheckCandidates,
     unlinkedProject,
     projectRelinking,
     discardUnlinked,

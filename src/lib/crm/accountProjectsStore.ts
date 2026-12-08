@@ -20,6 +20,14 @@ interface Store {
   checking: Set<string>
   /** 確認の取得（fetchQuery）が通信中の userId */
   running: Set<string>
+  /** 確認の取得が失敗して止まっている userId（確認は残っている。やり直す操作を出す） */
+  failed: Set<string>
+  /** userId ごとの確認の回（beginCandidateCheck のたびに増える）。確認の開始後に始まった取得かを見分ける */
+  checkEpoch: Map<string, number>
+  /** 候補の取得（query hash）が始まったときの確認の回。確認中に始まったものだけ入る */
+  fetchStartEpoch: Map<string, number>
+  /** 候補の取得の監視を始めたか */
+  watching: boolean
   /** userId ごとの確認の世代（確認を始めるたびに増える）。古い世代の取得の終わりでは解除しない */
   generation: Map<string, number>
   /** 進行中の作成（userId × 営業 space × 取引先）。応答を処理し終えるまで残る */
@@ -53,6 +61,10 @@ function storeOf(queryClient: QueryClient): Store {
       pending: new Map(),
       checking: new Set(),
       running: new Set(),
+      failed: new Set(),
+      checkEpoch: new Map(),
+      fetchStartEpoch: new Map(),
+      watching: false,
       generation: new Map(),
       creating: new Map(),
       unlinked: new Map(),
@@ -116,15 +128,58 @@ function nextGeneration(store: Store, userId: string): number {
   return gen
 }
 
+/** 確認の取得が失敗して止まっているか（確認は残っている。やり直す操作を出す） */
+export function isCandidatesCheckFailed(queryClient: QueryClient, userId: string | null | undefined): boolean {
+  return !!userId && storeOf(queryClient).failed.has(userId)
+}
+
+/**
+ * 候補の取得（['userSpaces', userId, true]）を見て、確認の開始後に始まった取得が成功したら確認を解除する
+ * （確認の取得が失敗したあとも、同じキーの別の取得が成功すれば、開き直さずに解ける）。
+ * 手で書き込んだ値（setQueryData・manual な success）・取り消し・確認の開始より前に始まった取得は数えない
+ */
+function watchCandidateFetches(queryClient: QueryClient, store: Store): void {
+  if (store.watching) return
+  store.watching = true
+  queryClient.getQueryCache().subscribe((event) => {
+    if (event.type !== 'updated') return
+    const key = event.query.queryKey
+    if (key[0] !== 'userSpaces' || key[2] !== true || typeof key[1] !== 'string') return
+    const userId = key[1]
+    const hash = event.query.queryHash
+    const action = event.action
+    // 取得が実際に動き出した時点で、そのときの確認の回を控える（オフラインで止まっている間は、再開したとき）
+    if ((action.type === 'fetch' && event.query.state.fetchStatus === 'fetching') || action.type === 'continue') {
+      if (store.checking.has(userId)) store.fetchStartEpoch.set(hash, store.checkEpoch.get(userId) ?? 0)
+      else store.fetchStartEpoch.delete(hash)
+      return
+    }
+    if (action.type === 'fetch') {
+      store.fetchStartEpoch.delete(hash)
+      return
+    }
+    if (action.type !== 'success' || action.manual) return
+    const started = store.fetchStartEpoch.get(hash)
+    store.fetchStartEpoch.delete(hash)
+    if (started === undefined || started !== store.checkEpoch.get(userId) || !store.checking.has(userId)) return
+    store.checking.delete(userId)
+    store.failed.delete(userId)
+    emit(store)
+  })
+}
+
 /** 確認を始める（確認の取得が通信中の扱いにもする）。戻り値は、この確認の世代 */
 export function beginCandidateCheck(queryClient: QueryClient, userId: string): number {
   const store = storeOf(queryClient)
+  watchCandidateFetches(queryClient, store)
   store.running.add(userId)
+  store.checkEpoch.set(userId, (store.checkEpoch.get(userId) ?? 0) + 1)
   const gen = nextGeneration(store, userId)
+  const wasFailed = store.failed.delete(userId)
   if (!store.checking.has(userId)) {
     store.checking.add(userId)
     emit(store)
-  }
+  } else if (wasFailed) emit(store)
   return gen
 }
 
@@ -132,19 +187,30 @@ export function beginCandidateCheck(queryClient: QueryClient, userId: string): n
 export function claimCandidateFetch(queryClient: QueryClient, userId: string): number | null {
   const store = storeOf(queryClient)
   if (store.running.has(userId)) return null
+  watchCandidateFetches(queryClient, store)
   store.running.add(userId)
+  if (store.failed.delete(userId)) emit(store)
   return nextGeneration(store, userId)
 }
 
 /**
- * 確認の取得が終わった（成功なら確認も済み。失敗なら確認は残る）。
+ * 確認の取得が終わった（成功なら確認も済み。失敗なら確認は残り、やり直す操作を出す）。
  * 自分の世代が最新でないなら、あとから始まった確認が引き継いでいるので何もしない（取り消された取得の終わりで解除しない）
  */
 export function endCandidateFetch(queryClient: QueryClient, userId: string, generation: number, succeeded: boolean): void {
   const store = storeOf(queryClient)
   if (store.generation.get(userId) !== generation) return
   store.running.delete(userId)
-  if (succeeded && store.checking.delete(userId)) emit(store)
+  if (succeeded) {
+    const cleared = store.checking.delete(userId)
+    const wasFailed = store.failed.delete(userId)
+    if (cleared || wasFailed) emit(store)
+    return
+  }
+  if (store.checking.has(userId) && !store.failed.has(userId)) {
+    store.failed.add(userId)
+    emit(store)
+  }
 }
 
 const creatingKey = (userId: string, spaceId: string, accountId: string) => `${userId}:${spaceId}:${accountId}`

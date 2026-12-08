@@ -133,6 +133,8 @@ function projectsResult(over: Record<string, unknown> = {}) {
     pendingIds: h.EMPTY_SET,
     isPending: false,
     isCheckingCandidates: false,
+    isCandidatesCheckFailed: false,
+    recheckCandidates: vi.fn(),
     linkProject: vi.fn(),
     unlinkProject: vi.fn(),
     createProjectAndLink: vi.fn(),
@@ -297,6 +299,23 @@ describe('useCrmInspector — 結んだプロジェクトの行・作って結�
       renderHarness({ kind: 'opportunity', id: 'o1' })
       await screen.findByTestId('opportunity-inspector')
       expect(createOf().disabledReason).toContain('候補を確認しています')
+    })
+
+    it('確認の取得に失敗したときは、失敗の理由と「もう一度確認する」の操作を渡す。押すと recheckCandidates を呼ぶ', async () => {
+      const recheckCandidates = vi.fn()
+      h.projects.mockReturnValue(projectsResult({ isCheckingCandidates: true, isCandidatesCheckFailed: true, recheckCandidates }))
+      renderHarness({ kind: 'opportunity', id: 'o1' })
+      await screen.findByTestId('opportunity-inspector')
+      expect(createOf().disabledReason).toContain('確認できませんでした')
+      createOf().onRecheck?.()
+      expect(recheckCandidates).toHaveBeenCalledTimes(1)
+    })
+
+    it('確認の最中（失敗していない）は、やり直しの操作を渡さない', async () => {
+      h.projects.mockReturnValue(projectsResult({ isCheckingCandidates: true }))
+      renderHarness({ kind: 'opportunity', id: 'o1' })
+      await screen.findByTestId('opportunity-inspector')
+      expect(createOf().onRecheck).toBeUndefined()
     })
 
     it('候補を確認していなければ、作れない理由は無い', async () => {

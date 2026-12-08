@@ -45,6 +45,8 @@ export interface AccountProjectsSectionData {
     initialName: string
     /** 空でなければ押せない。その理由を出す（取引先が空のとき） */
     disabledReason: string | null
+    /** 候補の確認が失敗して止まっているときに渡す。「もう一度確認する」を出し、押すと確認をやり直す */
+    onRecheck?: () => void
     /**
      * 作れたが結べていないプロジェクト（画面を開き直しても残っている分。無ければ null）。
      * ある間は「プロジェクトを作る」を出さず、このプロジェクトへ結び直す操作だけにする
@@ -138,6 +140,17 @@ export function AccountProjectsSection({
     create?.onDiscard?.()
     closeCreate()
   }
+
+  // 候補の確認が失敗して止まっているとき（onRecheck があるとき）だけ出す
+  const recheckButton = create?.onRecheck ? (
+    <button
+      type="button"
+      onClick={create.onRecheck}
+      className="text-xs text-gray-500 underline underline-offset-2 hover:text-gray-900"
+    >
+      もう一度確認する
+    </button>
+  ) : null
 
   const submitCreate = async () => {
     const trimmed = name.trim()
@@ -273,7 +286,12 @@ export function AccountProjectsSection({
                   )}
                 </>
               ) : (
-                create.disabledReason != null && <p className="text-xs text-gray-500">{create.disabledReason}</p>
+                create.disabledReason != null && (
+                  <>
+                    <p className="text-xs text-gray-500">{create.disabledReason}</p>
+                    {recheckButton}
+                  </>
+                )
               )}
             </>
           )}
@@ -327,7 +345,12 @@ export function AccountProjectsSection({
                   </button>
                 )}
               </div>
-              {!activeResume && create.disabledReason != null && <p className="text-xs text-gray-500">{create.disabledReason}</p>}
+              {!activeResume && create.disabledReason != null && (
+                <>
+                  <p className="text-xs text-gray-500">{create.disabledReason}</p>
+                  {recheckButton}
+                </>
+              )}
               {error && (
                 <p role="alert" className="text-xs text-red-600">
                   {error}

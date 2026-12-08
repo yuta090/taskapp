@@ -339,6 +339,34 @@ describe('AccountProjectsSection — 取引先が変わったときの「プロ�
   })
 })
 
+describe('AccountProjectsSection — 候補の確認に失敗したとき', () => {
+  type OnCreate = NonNullable<AccountProjectsSectionData['create']>['onCreate']
+
+  it('onRecheck があるときは「もう一度確認する」を出し、押すと onRecheck を呼ぶ', () => {
+    const onRecheck = vi.fn()
+    render(
+      <AccountProjectsSection
+        items={[]}
+        canEdit
+        create={{ accountId: 'acc-1', initialName: '商談', disabledReason: '候補を確認できませんでした', onRecheck, onCreate: vi.fn<OnCreate>(async () => null) }}
+      />
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'もう一度確認する' }))
+    expect(onRecheck).toHaveBeenCalledTimes(1)
+  })
+
+  it('onRecheck が無いときは出さない', () => {
+    render(
+      <AccountProjectsSection
+        items={[]}
+        canEdit
+        create={{ accountId: 'acc-1', initialName: '商談', disabledReason: '候補を確認しています', onCreate: vi.fn<OnCreate>(async () => null) }}
+      />
+    )
+    expect(screen.queryByRole('button', { name: 'もう一度確認する' })).toBeNull()
+  })
+})
+
 describe('AccountProjectsSection — 作成済みで結べなかったプロジェクトの復元（画面を開き直したあと）', () => {
   type CreateResult = Awaited<ReturnType<NonNullable<AccountProjectsSectionData['create']>['onCreate']>>
   type OnCreate = (name: string, resume?: { id: string; name: string }) => Promise<CreateResult>

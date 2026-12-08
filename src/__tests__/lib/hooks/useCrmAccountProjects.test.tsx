@@ -1020,7 +1020,7 @@ describe('useCrmAccountProjects — 作れたか分からないとき、候補�
     await waitFor(() => expect(result.current.isCheckingCandidates).toBe(false))
   })
 
-  it('取り直しが失敗している間は止めたまま。別の経路の成功・setQueryData では解けない', async () => {
+  it('取り直しが失敗している間は止めたまま。setQueryData では解けない。確認の開始後に始まった同じキーの取得が成功したら、開き直さずに解ける', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network') }))
     setup([])
     const qc = newClient()
@@ -1037,10 +1037,72 @@ describe('useCrmAccountProjects — 作れたか分からないとき、候補�
     // 候補の正確なキーへ手で書き込んでも、解けない
     await act(async () => { qc.setQueryData(SPACES_KEY, [{ id: 'proj-new' }]); await Promise.resolve() })
     expect(result.current.isCheckingCandidates).toBe(true)
-    // 通常の取り直し（refetchQueries）が成功しても、確認の取得ではないので解けない
+    // 確認のあとに始まった通常の取り直し（refetchQueries）が成功したら、解ける
     await act(async () => { void qc.refetchQueries({ queryKey: SPACES_KEY }) })
     await waitFor(() => expect(fetches).toHaveLength(3))
     await act(async () => { fetches[2].resolve([]); await Promise.resolve() })
+    await waitFor(() => expect(result.current.isCheckingCandidates).toBe(false))
+  })
+
+  it('確認の開始より前に始まった取得の成功では解けない（取り消されないまま終わった古い取得）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network') }))
+    setup([])
+    const qc = newClient()
+    const { result, fetches } = renderWithSpaces(qc)
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    await waitFor(() => expect(fetches).toHaveLength(1))
+    // 確認の開始より前に始まった取得が、取り消されずに残っている想定。開始前の成功は確認に数えない
+    await act(async () => { fetches[0].resolve([]); await Promise.resolve() })
+    expect(result.current.isCheckingCandidates).toBe(false)
+
+    await act(async () => { await result.current.createProjectAndLink('開発') })
+    await waitFor(() => expect(fetches).toHaveLength(2))
+    expect(result.current.isCheckingCandidates).toBe(true)
+  })
+
+  it('確認の取得が失敗したら isCandidatesCheckFailed が立つ。recheckCandidates で確認をやり直し、成功したら解ける', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network') }))
+    setup([])
+    const qc = newClient()
+    const { result, fetches } = renderWithSpaces(qc)
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    await waitFor(() => expect(fetches).toHaveLength(1))
+    await act(async () => { await result.current.createProjectAndLink('開発') })
+    await waitFor(() => expect(fetches).toHaveLength(2))
+    // 取得の最中は、失敗ではない
+    expect(result.current.isCandidatesCheckFailed).toBe(false)
+
+    await act(async () => { fetches[1].reject(new Error('down')); await Promise.resolve() })
+    await waitFor(() => expect(result.current.isCandidatesCheckFailed).toBe(true))
+    expect(result.current.isCheckingCandidates).toBe(true)
+
+    // 「もう一度確認する」: 取得をやり直す。やり直している間は失敗の表示を消す
+    await act(async () => { await result.current.recheckCandidates() })
+    await waitFor(() => expect(fetches).toHaveLength(3))
+    expect(result.current.isCandidatesCheckFailed).toBe(false)
+    expect(result.current.isCheckingCandidates).toBe(true)
+
+    await act(async () => { fetches[2].resolve([{ id: 'proj-new' }]); await Promise.resolve() })
+    await waitFor(() => expect(result.current.isCheckingCandidates).toBe(false))
+    expect(result.current.isCandidatesCheckFailed).toBe(false)
+  })
+
+  it('やり直しも失敗したら、また isCandidatesCheckFailed が立つ', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network') }))
+    setup([])
+    const qc = newClient()
+    const { result, fetches } = renderWithSpaces(qc)
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    await waitFor(() => expect(fetches).toHaveLength(1))
+    await act(async () => { await result.current.createProjectAndLink('開発') })
+    await waitFor(() => expect(fetches).toHaveLength(2))
+    await act(async () => { fetches[1].reject(new Error('down')); await Promise.resolve() })
+    await waitFor(() => expect(result.current.isCandidatesCheckFailed).toBe(true))
+
+    await act(async () => { await result.current.recheckCandidates() })
+    await waitFor(() => expect(fetches).toHaveLength(3))
+    await act(async () => { fetches[2].reject(new Error('down')); await Promise.resolve() })
+    await waitFor(() => expect(result.current.isCandidatesCheckFailed).toBe(true))
     expect(result.current.isCheckingCandidates).toBe(true)
   })
 

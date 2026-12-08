@@ -1,7 +1,7 @@
 import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { act, render, renderHook, screen, waitFor } from '@testing-library/react'
-import { IsRestoringProvider, QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { IsRestoringProvider, onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { LeftNav } from '@/components/layout/LeftNav'
 import { ActiveOrgContext, type ActiveOrgContextValue } from '@/lib/org/ActiveOrgProvider'
 import { useCrmSpaceAccess } from '@/lib/hooks/useCrmAccess'
@@ -131,6 +131,7 @@ const release = async (index: number) => {
 }
 
 beforeEach(() => {
+  onlineManager.setOnline(true)
   gates = []
   autoRelease = false
   failAccess = false
@@ -173,6 +174,30 @@ describe('LeftNav — 取引先の行は、きっかけ以降の権限確認が�
 
     await release(before)
     await waitFor(() => expect(queryRows()).toBeInTheDocument())
+  })
+
+  it('focus を変えずに offline→online しても権限を取り直す。権限なしの応答のあとは行が出ない', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    autoRelease = true
+    renderNav(qc)
+    await waitFor(() => expect(queryRows()).toBeInTheDocument())
+    const before = gates.length
+    // 通信が切れている間に、営業の閲覧権限が取り消される
+    accessInDb = [{ space_id: 'space1', can_write: false }]
+    autoRelease = false
+
+    act(() => { onlineManager.setOnline(false) })
+    await settle()
+    act(() => { onlineManager.setOnline(true) })
+    await settle()
+    // 再接続で取り直しが始まり、返るまでは伏せる
+    expect(gates.length).toBe(before + 1)
+    expect(queryRows()).toBeNull()
+
+    // 権限なしの応答が返っても出ない
+    await release(before)
+    await settle()
+    expect(queryRows()).toBeNull()
   })
 
   it('きっかけより前に始まった古い取得が、後から成功しても表示しない。取り直しの結果（権限なし）に従う', async () => {
