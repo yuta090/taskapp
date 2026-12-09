@@ -22,6 +22,7 @@ import {
   Calculator,
   Receipt,
   Cardholder,
+  Cloud,
 } from '@phosphor-icons/react/dist/ssr'
 import type { IntegrationId } from '@/lib/integrations/registry'
 
@@ -56,4 +57,5 @@ export const INTEGRATION_ICONS: Record<IntegrationId, typeof GoogleLogo> = {
   freee: Calculator,
   money_forward: Receipt,
   misoca: Cardholder,
+  salesforce: Cloud,
 }

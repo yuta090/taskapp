@@ -5,6 +5,7 @@ import { toast } from 'sonner'
 import { AccountsClient } from '@/app/(internal)/[orgId]/project/[spaceId]/crm/accounts/AccountsClient'
 import type { CrmAccount } from '@/types/database'
 import { parseCsv } from '@/lib/crm/csv'
+import { notifyUrlSearchChanged } from '@/components/crm/urlSearchStore'
 
 /**
  * 取引先タブ（一覧 + Inspector）。
@@ -37,6 +38,8 @@ vi.mock('@/lib/hooks/useCrmAccess', () => ({
 }))
 vi.mock('@/lib/hooks/useCrmAccounts', () => ({
   useCrmAccounts: (...a: unknown[]) => mockAccounts(...a),
+  // 一覧の外の取引先を 1 件だけ読むフック（この画面のテストでは、一覧にある取引先だけ開くので、見つからない結果で足りる）
+  useCrmAccountById: () => ({ account: null, isPending: false }),
   CRM_ACCOUNTS_MAX_ROWS: 5000,
 }))
 // 上限を超えた space のサーバー検索（通信はしない。呼ばれ方と、返す結果をテストが決める）
@@ -109,6 +112,20 @@ vi.mock('@/lib/hooks/useCrmOpportunityContactRoles', () => ({
     removeRole: vi.fn(),
   }),
 }))
+// 取引先とプロジェクトの結びつき・space の一覧（取引先・商談の Inspector の「プロジェクト」の節だけが使う。この画面の対象ではないので空で足りる）
+vi.mock('@/lib/hooks/useCrmAccountProjects', () => ({
+  useCrmAccountProjects: () => ({
+    links: [],
+    pendingIds: new Set<string>(),
+    isPending: false,
+    isLoadingError: false,
+    error: null,
+    linkProject: vi.fn(),
+    unlinkProject: vi.fn(),
+    createProjectAndLink: vi.fn(),
+  }),
+}))
+vi.mock('@/lib/hooks/useUserSpaces', () => ({ useUserSpaces: () => ({ spaces: [] }) }))
 vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({
   useCrmOpportunityStages: () => ({ stages: [], activeStages: [], isPending: false, isLoadingError: false, error: null }),
 }))
@@ -149,7 +166,8 @@ const mockSavedViews = vi.hoisted(() => ({ views: [] as unknown[] }))
 vi.mock('@/lib/hooks/useCrmSavedViews', () => ({
   useCrmSavedViews: () => ({ views: mockSavedViews.views, createView: vi.fn(), updateViewFilters: vi.fn(), deleteView: vi.fn() }),
 }))
-vi.mock('next/navigation', () => ({ useSearchParams: () => new URLSearchParams() }))
+const mockParams = vi.hoisted(() => ({ value: '' }))
+vi.mock('next/navigation', () => ({ useSearchParams: () => new URLSearchParams(mockParams.value) }))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 // jsdom には高さが無く、仮想化すると 1 行も描かれない。ここでは全行を描く
 vi.mock('@tanstack/react-virtual', () => ({
@@ -255,8 +273,19 @@ function lastInspector(): React.ReactNode {
   return calls[calls.length - 1]?.[0] ?? null
 }
 
+/** ブラウザの URL のクエリを書き換えて、購読している画面に知らせる（LeftNav のリンクで来た・ブラウザの戻る、と同じ経路） */
+async function setBrowserSearch(search: string) {
+  await act(async () => {
+    window.history.pushState(null, '', `/${search}`)
+    notifyUrlSearchChanged()
+    await Promise.resolve()
+  })
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
+  mockParams.value = ''
+  window.history.replaceState(null, '', '/')
   searchCalls.length = 0
   searchState.data = undefined
   searchState.hasMore = false
@@ -435,6 +464,52 @@ describe('AccountsClient — 見るだけの人', () => {
 })
 
 describe('AccountsClient — Inspector', () => {
+  it('一覧を開いたまま URL の ?account= だけが変わったら（LeftNav のリンク）、その取引先の Inspector に切り替わる', async () => {
+    setup()
+    expect(lastInspector()).toBeNull()
+    await setBrowserSearch('?account=a2')
+    const first = render(<>{lastInspector()}</>)
+    expect(screen.getByLabelText('取引先名')).toHaveValue('ベータ商事')
+    first.unmount()
+
+    // 別の取引先へのリンク
+    await setBrowserSearch('?account=a1')
+    render(<>{lastInspector()}</>)
+    expect(screen.getByLabelText('取引先名')).toHaveValue('株式会社アルファ')
+  })
+
+  it('ブラウザの戻る（?account= が消える）で Inspector が閉じる', async () => {
+    mockParams.value = 'account=a2'
+    window.history.replaceState(null, '', '/?account=a2')
+    setup()
+    const first = render(<>{lastInspector()}</>)
+    expect(screen.getByLabelText('取引先名')).toHaveValue('ベータ商事')
+    first.unmount()
+    await setBrowserSearch('')
+    expect(lastInspector()).toBeNull()
+  })
+
+  it('Inspector を閉じた直後に、同じ取引先の LeftNav のリンクを押すと、もう一度開く（閉じる処理は Next.js の URL を変えないので、ブラウザの URL を見て追う）', async () => {
+    mockParams.value = 'account=a2'
+    window.history.replaceState(null, '', '/?account=a2')
+    setup()
+    const first = render(<>{lastInspector()}</>)
+    expect(screen.getByLabelText('取引先名')).toHaveValue('ベータ商事')
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '閉じる' }))
+      await Promise.resolve()
+    })
+    first.unmount()
+    expect(lastInspector()).toBeNull()
+    expect(window.location.search).toBe('')
+
+    // Next.js の useSearchParams は ?account=a2 のまま（閉じる処理が知らせていない）。そこへ同じリンクで入り直す
+    await setBrowserSearch('?account=a2')
+    render(<>{lastInspector()}</>)
+    expect(screen.getByLabelText('取引先名')).toHaveValue('ベータ商事')
+  })
+
   it('行を押すと、右の Inspector にその取引先が出る（編集できる人は入力欄つき）', () => {
     setup()
     expect(lastInspector()).toBeNull()

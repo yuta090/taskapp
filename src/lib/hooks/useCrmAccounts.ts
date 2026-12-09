@@ -1,11 +1,12 @@
 'use client'
 
 import { useCallback, useRef } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { markTruncated, shareTruncatedMark } from '@/lib/crm/fetchTruncated'
 import { syncActivitiesAfterAccountDelete } from '@/lib/crm/activityCache'
 import { localTimestamp } from '@/lib/crm/time'
 import type { CrmAccount, CrmAccountInsert, CrmAccountUpdate, CrmContact } from '@/types/database'
@@ -26,6 +27,16 @@ const EMPTY_ACCOUNTS: CrmAccount[] = []
 /** DB が決める列。更新が返ってきたら、これだけを手元の行へ取り込む（通信中に直した別の項目を消さないため） */
 const SERVER_OWNED_KEYS = ['updated_at', 'updated_by', 'created_by', 'created_at', 'phone_digits'] as const
 
+/**
+ * LeftNav の「取引先: 〇〇」の一覧（取引先名を埋め込んで持つ）を、取引先の改名・削除が確定したあとに取り直す。
+ * 確定前に始まった取得は止めてから古くする（結果をまだ持たない初回の取得は、invalidate だけだと先行のリクエストを使い回し、
+ * 旧名・消えた取引先へのリンクが届いてしまう）
+ */
+async function refreshLeftNavLinks(queryClient: QueryClient, orgId: string): Promise<void> {
+  await queryClient.cancelQueries({ queryKey: crmQueryKeys.accountProjectsByOrg(orgId) })
+  await queryClient.invalidateQueries({ queryKey: crmQueryKeys.accountProjectsByOrg(orgId) })
+}
+
 function pickServerOwned(row: Partial<CrmAccount> | null | undefined): Partial<CrmAccount> {
   const out: Record<string, unknown> = {}
   if (!row) return out as Partial<CrmAccount>
@@ -35,7 +46,11 @@ function pickServerOwned(row: Partial<CrmAccount> | null | undefined): Partial<C
   return out as Partial<CrmAccount>
 }
 
-async function fetchAccounts(supabase: SupabaseClient, spaceId: string): Promise<CrmAccount[]> {
+/**
+ * 返す配列には、上限（5,000 件）に達したかの印を付ける（ページ間の重複を除く前の取得件数で決める。
+ * 配列の長さで決めると、境界の重複 1 件で上限未満に見えるため。isListTruncated で読む）
+ */
+export async function fetchAccounts(supabase: SupabaseClient, spaceId: string): Promise<CrmAccount[]> {
   const fetchPage = (from: number, to: number) =>
     // 上限を超える分は取りに行かない（空で返して読み切り扱いにする）
     from >= CRM_ACCOUNTS_MAX_ROWS
@@ -49,14 +64,55 @@ async function fetchAccounts(supabase: SupabaseClient, spaceId: string): Promise
           .range(from, to)
           .then((res) => ({ data: (res.data ?? null) as CrmAccount[] | null, error: res.error }))
 
-  const first = await fetchPage(0, PAGE_SIZE - 1)
+  let fetchedCount = 0
+  const countingFetch = async (from: number, to: number) => {
+    const res = await fetchPage(from, to)
+    fetchedCount += res.data?.length ?? 0
+    return res
+  }
+  const first = await countingFetch(0, PAGE_SIZE - 1)
   if (first.error) throw first.error
-  const rows = await collectRemainingPages<CrmAccount>(first.data ?? [], fetchPage, PAGE_SIZE)
-  return rows.slice(0, CRM_ACCOUNTS_MAX_ROWS)
+  const rows = await collectRemainingPages<CrmAccount>(first.data ?? [], countingFetch, PAGE_SIZE)
+  return markTruncated(rows.slice(0, CRM_ACCOUNTS_MAX_ROWS), fetchedCount >= CRM_ACCOUNTS_MAX_ROWS)
 }
 
 export interface CreateAccountInput extends Partial<Omit<CrmAccountInsert, 'id' | 'space_id' | 'org_id' | 'name'>> {
   name: string
+}
+
+export interface UseCrmAccountByIdResult {
+  /** 読めた 1 行。読み込み中・見つからない（権限が無い・消えた）ときは null */
+  account: CrmAccount | null
+  isPending: boolean
+}
+
+/**
+ * 全件の一覧（上限 5,000 件）に入りきらない取引先を、営業の space と取引先の id で 1 件だけ読む
+ * （LeftNav の「取引先: 〇〇」から開いたとき、一覧に無い取引先を出すため）。accountId が空の間は読まない。
+ * 先頭が 'search' のキーに置くので、一覧のキャッシュには入らず、永続もしない。読むだけで、編集・削除は呼び出し側が出さない。
+ */
+export function useCrmAccountById(spaceId: string, accountId: string): UseCrmAccountByIdResult {
+  const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null)
+  if (supabaseRef.current == null) supabaseRef.current = createClient()
+  const supabase = supabaseRef.current as unknown as SupabaseClient
+
+  const active = !!spaceId && !!accountId
+  const { data, isPending } = useQuery<CrmAccount | null>({
+    queryKey: crmQueryKeys.search('account-by-id', spaceId, accountId),
+    queryFn: async () => {
+      const { data: row, error } = await supabase
+        .from('crm_accounts')
+        .select('*')
+        .eq('space_id', spaceId)
+        .eq('id', accountId)
+        .maybeSingle()
+      if (error) throw error
+      return (row ?? null) as CrmAccount | null
+    },
+    enabled: active,
+  })
+
+  return { account: data ?? null, isPending: active && isPending }
 }
 
 export interface UseCrmAccountsOptions {
@@ -98,6 +154,7 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
   const { data, isPending, isLoadingError, error } = useQuery<CrmAccount[]>({
     queryKey,
     queryFn: () => fetchAccounts(supabase, spaceId),
+    structuralSharing: shareTruncatedMark,
     enabled: !!spaceId,
     // staleTime は既定（2 分）。タブを切り替えても取り直さない
   })
@@ -262,9 +319,15 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
       const serverOwned = pickServerOwned(updated as CrmAccount)
       patchList((rows) => rows.map((r) => (r.id === id ? { ...r, ...confirmed, ...serverOwned } : r)))
       void markListStale(neverLoaded)
+      // LeftNav の「取引先: 〇〇」は取引先の名前を結びつきの一覧に埋め込んで持つ。名前が変わったら、旧名を出し続けないよう古くする
+      if (keys.includes('name')) {
+        void refreshLeftNavLinks(queryClient, orgId)
+        // 一覧に無い取引先を 1 件だけ読んだ結果（useCrmAccountById）にも旧名が残るため、同じく古くする
+        void queryClient.invalidateQueries({ queryKey: crmQueryKeys.search('account-by-id', spaceId, id) })
+      }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [queryClient, spaceId, supabase, patchList, cancelInFlightList, markListStale]
+    [queryClient, spaceId, orgId, supabase, patchList, cancelInFlightList, markListStale]
   )
 
   const archiveAccount = useCallback(
@@ -311,9 +374,17 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
         cachedContacts ? cachedContacts.filter((c) => c.account_id === id).map((c) => c.id) : undefined
       )
       void markListStale(neverLoaded)
+      // DB は取引先を消すと、その取引先の結びつきも一緒に消す（on delete cascade）。消えた取引先の結びつきは捨て、
+      // LeftNav 用の一覧（取引先名を埋め込んで持つ）は、消えた取引先へのリンクを出し続けないよう古くする
+      queryClient.removeQueries({ queryKey: crmQueryKeys.accountProjects(spaceId, id) })
+      // 個別取得（useCrmAccountById）も同じ。削除の確定前に始まった取得が、消える前の行を持ったまま残らないよう、止めてから捨てる
+      const byIdKey = crmQueryKeys.search('account-by-id', spaceId, id)
+      void queryClient.cancelQueries({ queryKey: byIdKey })
+      queryClient.removeQueries({ queryKey: byIdKey })
+      void refreshLeftNavLinks(queryClient, orgId)
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [queryClient, spaceId, supabase, patchList, cancelInFlightList, markListStale]
+    [queryClient, spaceId, orgId, supabase, patchList, cancelInFlightList, markListStale]
   )
 
   return {

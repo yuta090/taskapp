@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { NextRequest } from 'next/server'
 import { createHmac } from 'crypto'
+import { createPkcePair, signSfState } from '@/lib/crm/sf/oauthState'
 
 /**
  * GET /api/integrations/callback/notion?code=...&state=...
@@ -149,5 +150,25 @@ describe('GET /api/integrations/callback/notion', () => {
     expect(exchangeNotionCodeMock).not.toHaveBeenCalled()
     const location = response.headers.get('location') ?? ''
     expect(location).toContain('error=invalid_state')
+  })
+
+  it('rejects a Salesforce (crm_sf) state: nothing is exchanged or saved', async () => {
+    const state = signSfState(
+      {
+        k: 'crm_sf',
+        v: 1,
+        spaceId: '33333333-3333-4333-8333-333333333333',
+        orgId: ORG_ID,
+        userId: USER_ID,
+        loginHost: 'login.salesforce.com',
+        cc: createPkcePair().challenge,
+        ts: Date.now(),
+      },
+      STATE_SECRET,
+    )
+    const response = await callGet('notion', { code: 'auth-code-1', state })
+    expect(exchangeNotionCodeMock).not.toHaveBeenCalled()
+    expect(saveMock).not.toHaveBeenCalled()
+    expect(response.headers.get('location') ?? '').toContain('error=invalid_state')
   })
 })

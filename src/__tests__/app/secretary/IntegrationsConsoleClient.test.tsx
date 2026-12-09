@@ -29,7 +29,7 @@ vi.mock('@/components/secretary/integrations/ToolRail', () => ({
   }) => (
     <div data-testid="tool-rail">
       <span data-testid="tool-rail-selected">{selectedId}</span>
-      {(['google_tasks', 'notion', 'backlog', 'wrike', 'csv_export', 'generic_inbound', 'webhook', 'kintone'] as IntegrationId[]).map((id) => (
+      {(['google_tasks', 'notion', 'backlog', 'wrike', 'csv_export', 'generic_inbound', 'webhook', 'kintone', 'salesforce'] as IntegrationId[]).map((id) => (
         <button key={id} onClick={() => onSelect(id)}>
           select-{id}
         </button>
@@ -160,6 +160,15 @@ describe('IntegrationsConsoleClient', () => {
     render(<IntegrationsConsoleClient orgId="org-1" />)
     fireEvent.click(screen.getByText('select-csv_export'))
     expect(screen.getByTestId('tool-connect-overview')).toHaveTextContent('csv_export')
+  })
+
+  it('project_settings(salesforce)を選択するとToolConnectOverviewだけが出る(接続の実体はカタログ側に持たない)', () => {
+    render(<IntegrationsConsoleClient orgId="org-1" />)
+    fireEvent.click(screen.getByText('select-salesforce'))
+    expect(screen.getByTestId('tool-connect-overview')).toHaveTextContent('salesforce')
+    expect(screen.queryByTestId('connector-sync-pane')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('task-sync-connect-panel')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('sink-provider-panel')).not.toBeInTheDocument()
   })
 
   it('connectorだがgeneric_inboundを選択するとGenericInboundPanelが出る(ConnectorSyncPaneやTaskSyncConnectPanelではない)', () => {

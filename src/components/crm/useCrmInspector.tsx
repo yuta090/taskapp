@@ -11,21 +11,25 @@ import { ActivityInspector, type ActivityRelated } from '@/components/crm/Activi
 import type { ActivitySectionData } from '@/components/crm/ActivitySection'
 import { offerNextTodo } from '@/components/crm/offerNextTodo'
 import type { CustomFieldsSectionData } from '@/components/crm/CustomFieldsSection'
+import type { AccountProjectsSectionData } from '@/components/crm/AccountProjectsSection'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
-import { useCrmAccounts } from '@/lib/hooks/useCrmAccounts'
+import { useCrmAccounts, useCrmAccountById } from '@/lib/hooks/useCrmAccounts'
 import { useCrmActivities } from '@/lib/hooks/useCrmActivities'
 import { useCrmTaskStatuses } from '@/lib/hooks/useCrmTaskStatuses'
 import { useCrmContacts } from '@/lib/hooks/useCrmContacts'
 import { useCrmCustomFieldDefs } from '@/lib/hooks/useCrmCustomFieldDefs'
 import { useCrmCustomFieldValue } from '@/lib/hooks/useCrmCustomFieldValue'
 import { useCrmOpportunityContactRoles } from '@/lib/hooks/useCrmOpportunityContactRoles'
+import { useCrmAccountProjects } from '@/lib/hooks/useCrmAccountProjects'
+import { useUserSpaces } from '@/lib/hooks/useUserSpaces'
 import { useCrmLeads } from '@/lib/hooks/useCrmLeads'
 import { useCrmLeadStatuses } from '@/lib/hooks/useCrmLeadStatuses'
 import { defaultEventRange } from '@/lib/crm/activityFields'
 import { NEXT_TODO_SUBJECT } from '@/lib/crm/nextTodo'
 import { convertErrorMessage } from '@/lib/crm/leadFields'
 import { sortCustomFieldDefs, type CustomFieldSobject } from '@/lib/crm/customFields'
+import { linkableProjects, linkRejectedMessage, projectNameOf } from '@/lib/crm/accountProjects'
 import { useCrmOpportunities } from '@/lib/hooks/useCrmOpportunities'
 import { useCrmOpportunityStages } from '@/lib/hooks/useCrmOpportunityStages'
 import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
@@ -110,7 +114,12 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
   const needContacts =
     shownKinds.has('account') || shownKinds.has('contact') || shownKinds.has('activity') || shownKinds.has('opportunity')
   const needOpportunities = shownKinds.has('account') || shownKinds.has('opportunity') || shownKinds.has('activity')
-  const { accounts, updateAccount, archiveAccount, deleteAccount } = useCrmAccounts({ spaceId, orgId, meId })
+  const { accounts, isPending: accountsPending, updateAccount, archiveAccount, deleteAccount } = useCrmAccounts({ spaceId, orgId, meId })
+  // LeftNav の「取引先: 〇〇」から開く取引先は、全件の一覧（上限 5,000 件）に入りきらないことがある。
+  // 一覧が読めたあとも無い取引先だけ、営業の space と id で 1 件読む（読み取り専用で出す）
+  const missingAccountId =
+    current?.kind === 'account' && !accountsPending && !accounts.some((a) => a.id === current.id) ? current.id : ''
+  const { account: outsideListAccount } = useCrmAccountById(spaceId, missingAccountId)
   const { contacts, createContact, updateContact, deleteContact } = useCrmContacts({ spaceId, orgId, meId, enabled: needContacts })
   // 商談の責任者は、今開いている商談 1 件の分だけ読む（商談を開くまで・ほかのパネルの間は読まない）
   const openOpportunityId = current?.kind === 'opportunity' ? current.id : ''
@@ -128,6 +137,29 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     meId,
     enabled: needOpportunities,
   })
+  // 取引先に結んだプロジェクトは、今開いている取引先（商談なら、その商談の取引先）の分だけ読む。何も開いていない間は読まない
+  const openOpportunityAccountId =
+    current?.kind === 'opportunity' ? (opportunities.find((o) => o.id === current.id)?.account_id ?? '') : ''
+  const projectsAccountId = current?.kind === 'account' ? current.id : openOpportunityAccountId
+  const {
+    links: projectLinks,
+    pendingIds: projectPendingIds,
+    isPending: projectLinksPending,
+    isLoadingError: projectLinksLoadingError,
+    refetch: refetchProjectLinks,
+    isCheckingCandidates: projectCandidatesChecking,
+    isCandidatesCheckFailed: projectCandidatesCheckFailed,
+    recheckCandidates,
+    unlinkedProject,
+    isRelinking: projectRelinking,
+    readUnlinkedProject,
+    discardUnlinked,
+    linkProject,
+    unlinkProject,
+    createProjectAndLink,
+  } = useCrmAccountProjects({ spaceId, orgId, accountId: projectsAccountId, meId, enabled: projectsAccountId !== '' })
+  // プロジェクトの名前と、結べるプロジェクトは、LeftNav が読んでいる space の一覧（同じキャッシュ）から引く。新しく読まない
+  const { spaces: userSpaces } = useUserSpaces({ includeArchived: true })
   // 商談の更新（フェーズを変えたときの確度）は、フェーズ一覧を手元のキャッシュから読む。先に読み込んでおく
   const { stages } = useCrmOpportunityStages({ spaceId, enabled: needOpportunities })
   // リードのパネルを出すときだけ、リードとリード状況を読む（一覧が読んでいれば同じキャッシュで、取り直さない）
@@ -256,23 +288,64 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
             },
           }
 
+    // 「プロジェクト」の節: 結んだプロジェクトを、手元の space の一覧から名前にして出す（自分の一覧に無いものは名前を伏せる）
+    const projectsSectionFor = (extra: Pick<AccountProjectsSectionData, 'onLink' | 'onUnlink' | 'create'>): AccountProjectsSectionData => ({
+      items: projectLinks.map((l) => {
+        const known = userSpaces.some((s) => s.id === l.project_space_id)
+        return {
+          id: l.id,
+          name: projectNameOf(userSpaces, l.project_space_id),
+          href: known ? `/${orgId}/project/${l.project_space_id}` : null,
+          pending: projectPendingIds.has(l.id),
+        }
+      }),
+      isPending: projectLinksPending,
+      isLoadingError: projectLinksLoadingError,
+      onReload: () => void refetchProjectLinks(),
+      candidates: linkableProjects(userSpaces, {
+        orgId,
+        salesSpaceId: spaceId,
+        linkedSpaceIds: projectLinks.map((l) => l.project_space_id),
+      }).map((s) => ({ id: s.id, name: s.name })),
+      ...extra,
+    })
+
     if (current.kind === 'account') {
-      const account = accounts.find((a) => a.id === current.id)
+      const listed = accounts.find((a) => a.id === current.id)
+      const account = listed ?? outsideListAccount
       if (!account) {
         setInspector(null)
         return
       }
+      // 一覧の外から 1 件だけ読んだ取引先は、手元の一覧に無いので編集・削除は出さない
+      const readOnly = !listed
       const id = account.id
       setInspector(
         <AccountInspector
           key={`account:${id}`}
           account={account}
           owners={owners}
-          canEdit={canWrite}
-          canDelete={canWrite && canManage}
+          canEdit={canWrite && !readOnly}
+          canDelete={canWrite && canManage && !readOnly}
           contacts={contacts.filter((c) => c.account_id === id)}
           onOpenContact={(contactId) => go({ kind: 'contact', id: contactId })}
           opportunities={opportunities.filter((o) => o.account_id === id)}
+          projectsSection={projectsSectionFor({
+            onLink: async (projectSpaceId) => {
+              try {
+                await linkProject(projectSpaceId)
+              } catch (err) {
+                toast.error(errorText(err, 'プロジェクトを結べませんでした'))
+              }
+            },
+            onUnlink: async (linkId) => {
+              try {
+                await unlinkProject(linkId)
+              } catch (err) {
+                toast.error(errorText(err, '外せませんでした'))
+              }
+            },
+          })}
           activitySection={activitySectionFor((a) => a.account_id === id, { what_account_id: id })}
           customFieldsSection={customFieldsSectionFor('Account', id, account.custom_fields)}
           stageLabels={stageLabels}
@@ -378,6 +451,31 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
             },
             onOpenContact: (contactId) => go({ kind: 'contact', id: contactId }),
           }}
+          projectsSection={projectsSectionFor({
+            create: {
+              accountId: opportunity.account_id,
+              initialName: opportunity.name,
+              disabledReason: !opportunity.account_id
+                ? '取引先を決めると、プロジェクトを作れます'
+                : projectCandidatesChecking
+                  ? projectCandidatesCheckFailed
+                    ? 'プロジェクトの候補を確認できませんでした。確認できると、もう一度作れます'
+                    : 'プロジェクトの候補を確認しています。確認できると、もう一度作れます'
+                  : null,
+              onRecheck: projectCandidatesChecking && projectCandidatesCheckFailed ? () => void recheckCandidates() : undefined,
+              relink: unlinkedProject,
+              getRelink: readUnlinkedProject,
+              relinkPending: projectRelinking,
+              onCreate: async (name, resume) => {
+                const result = await createProjectAndLink(name, resume)
+                if (result.ok) return null
+                if (!result.createdProject) return result.message
+                // 結び直しが DB に断られたときは、その理由（取りやめれば作り直せる）を出す
+                return { message: result.linkRejected ? linkRejectedMessage(result.createdProject.name, result.linkRejectedCode) : result.message, created: result.createdProject }
+              },
+              onDiscard: discardUnlinked,
+            },
+          })}
           activitySection={activitySectionFor((a) => a.what_opportunity_id === id, { what_opportunity_id: id })}
           customFieldsSection={customFieldsSectionFor('Opportunity', id, opportunity.custom_fields)}
           back={backProp}
@@ -559,7 +657,23 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     currentKey,
     backTarget,
     accounts,
+    outsideListAccount,
     contacts,
+    projectLinks,
+    projectPendingIds,
+    projectLinksPending,
+    projectLinksLoadingError,
+    refetchProjectLinks,
+    projectCandidatesChecking,
+    projectCandidatesCheckFailed,
+    recheckCandidates,
+    unlinkedProject,
+    projectRelinking,
+    discardUnlinked,
+    userSpaces,
+    linkProject,
+    unlinkProject,
+    createProjectAndLink,
     contactRoles,
     addRole,
     setRole,

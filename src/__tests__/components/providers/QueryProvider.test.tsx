@@ -291,6 +291,28 @@ describe('QueryProvider', () => {
       expect(keys.some((k) => k[0] === 'crm' && k[1] === 'search')).toBe(false)
     })
 
+    // 取引先とプロジェクトの結びつき（取引先ごと・LeftNav 用）は、権限を外された人に古い名前・営業 space の id 入りの
+    // リンクを出さないよう、IDB に載せない（今のセッションで RLS を通った取得結果だけを出す）
+    it('取引先とプロジェクトの結びつきは IDB に載せず、全件の一覧は載せる', async () => {
+      mockGetSession.mockResolvedValue({ data: { session: sessionFor('user-A') } })
+
+      renderProvider()
+      await flushMicrotasks()
+      expect(capturedClient).not.toBeNull()
+
+      act(() => {
+        capturedClient!.setQueryData(['crm', 'accounts', 'space-1'], [{ id: 'a1' }])
+        capturedClient!.setQueryData(['crm', 'account-projects', 'space-1', 'acc-1', 'v1'], [{ id: 'l1' }])
+        capturedClient!.setQueryData(['crm', 'account-projects-by-org', 'org-1', 'proj-1', 'v1'], [{ id: 'l1' }])
+      })
+      await advance(1000)
+
+      const persisted = (idbSet.mock.calls as Array<[string, PersistedClient]>).at(-1)![1]
+      const keys = persisted.clientState.queries.map((q) => q.queryKey)
+      expect(keys).toContainEqual(['crm', 'accounts', 'space-1'])
+      expect(keys.some((k) => k[0] === 'crm' && (k[1] === 'account-projects' || k[1] === 'account-projects-by-org'))).toBe(false)
+    })
+
     // 選択肢の設定画面の一覧(['crm','picklist-settings',…])は楽観更新の途中の並びを持つ。
     // 永続すると次に開いたとき DB と違う並びから並べ替えを始め、誤って競合になるので載せない
     it('選択肢の設定画面の一覧は IDB に載せない', async () => {
@@ -310,6 +332,27 @@ describe('QueryProvider', () => {
       const keys = persisted.clientState.queries.map((q) => q.queryKey)
       expect(keys).toContainEqual(['crm', 'accounts', 'space-1'])
       expect(keys.some((k) => k[0] === 'crm' && k[1] === 'picklist-settings')).toBe(false)
+    })
+
+    // Salesforce の接続(['crm','sf-connection',…])は組織 ID・接続先を持つ。端末に残さず、
+    // 接続から戻ったときに古い「未接続」が先に出ないよう毎回読み直す
+    it('Salesforce の接続は IDB に載せない', async () => {
+      mockGetSession.mockResolvedValue({ data: { session: sessionFor('user-A') } })
+
+      renderProvider()
+      await flushMicrotasks()
+      await advance(0)
+
+      act(() => {
+        capturedClient!.setQueryData(['crm', 'accounts', 'space-1'], [{ id: 'a1' }])
+        capturedClient!.setQueryData(['crm', 'sf-connection', 'space-1', 'v1'], { sf_org_id: '00D' })
+      })
+      await advance(1000)
+
+      const persisted = (idbSet.mock.calls as Array<[string, PersistedClient]>).at(-1)![1]
+      const keys = persisted.clientState.queries.map((q) => q.queryKey)
+      expect(keys).toContainEqual(['crm', 'accounts', 'space-1'])
+      expect(keys.some((k) => k[0] === 'crm' && k[1] === 'sf-connection')).toBe(false)
     })
 
     // 一覧の見方(['crm','saved-views',…])も楽観更新の途中の条件を持つ。残すと、DB に届かなかった
@@ -1508,6 +1551,29 @@ describe('QueryProvider — 復元したキャッシュは表示したあと取�
     await new Promise((r) => setTimeout(r, 50))
     expect(queryFn).not.toHaveBeenCalled()
     expect(getByTestId('rows').textContent).toBe('["old"]')
+  })
+
+  // 営業の閲覧権限を外されたあとの再読み込みで、保存済みの取引先名・営業 space の id が先に出ない（取り直しが失敗しても残らない）
+  it('取引先とプロジェクトの結びつきは、保存があっても復元せず、取得した結果だけを出す', async () => {
+    const accountProjectsKey = ['crm', 'account-projects', 'space-1', 'acc-1', 'v1']
+    const byProjectKey = ['crm', 'account-projects-by-org', 'org-1', 'proj-1', 'v1']
+    restoreFrom([
+      { queryKey: ['crm', 'accounts', 'space-1'], data: ['old-accounts'] },
+      { queryKey: accountProjectsKey, data: ['old-links'] },
+      { queryKey: byProjectKey, data: ['old-links'] },
+    ])
+    // 取り直しは返さない（失敗・通信中でも、保存の内容が出ないことを確かめる）
+    const neverResolves = () => new Promise<string[]>(() => {})
+
+    const accounts = renderReader({ queryKey: ['crm', 'accounts', 'space-1'], queryFn: neverResolves })
+    await waitFor(() => expect(accounts.getByTestId('rows').textContent).toBe('["old-accounts"]'))
+    accounts.unmount()
+
+    const byAccount = renderReader({ queryKey: accountProjectsKey, queryFn: neverResolves })
+    const byProject = renderReader({ queryKey: byProjectKey, queryFn: neverResolves })
+    await new Promise((r) => setTimeout(r, 50))
+    expect(byAccount.getAllByTestId('rows')[0].textContent).toBe('none')
+    expect(byProject.getAllByTestId('rows').at(-1)!.textContent).toBe('none')
   })
 
   it('currentUser は取り直さない', async () => {

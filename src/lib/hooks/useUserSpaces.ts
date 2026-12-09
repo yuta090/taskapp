@@ -3,6 +3,8 @@
 import { useCallback, useMemo, useRef } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { createClient } from '@/lib/supabase/client'
+import { TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
+import { readAllByCursor } from '@/lib/supabase/cursorPages'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { useCurrentUser } from './useCurrentUser'
 
@@ -11,11 +13,14 @@ export interface UserSpace {
   name: string
   orgId: string
   orgName: string
-  role: 'admin' | 'editor' | 'viewer' | 'client'
+  role: 'admin' | 'editor' | 'viewer' | 'client' | 'vendor'
   archivedAt: string | null
   groupId: string | null
   sortOrder: number
 }
+
+// 取得中・失敗中に毎レンダー新しい [] を返すと、呼び出し側の useMemo / useEffect の依存が毎回変わるため共有定数にする
+const EMPTY_SPACES: UserSpace[] = []
 
 interface UseUserSpacesOptions {
   includeArchived?: boolean
@@ -43,30 +48,39 @@ export function useUserSpaces(options?: UseUserSpacesOptions) {
     queryFn: async (): Promise<UserSpace[]> => {
       if (!user) return []
 
-      // ユーザーのスペースメンバーシップを取得
-      const { data: memberships, error: memberError } = await (supabase as SupabaseClient)
-        .from('space_memberships')
-        .select(`
-          role,
-          space_id,
-          spaces (
-            id,
-            name,
-            org_id,
-            archived_at,
-            group_id,
-            sort_order,
-            organizations (
+      // ユーザーのスペースメンバーシップを取得（PostgREST の上限 1,000 件で切れないよう全ページ読む）。
+      // オフセットだと、ページ間で先頭側の所属が消えたとき後ろの行を取りこぼすため、
+      // 前ページ末尾の space_id を起点（カーソル）に読む。どこかのページが失敗したら、途中までの結果は返さず全体を失敗にする
+      const fetchPage = async (after: string | null) => {
+        let query = (supabase as SupabaseClient)
+          .from('space_memberships')
+          .select(`
+            role,
+            space_id,
+            spaces (
               id,
-              name
+              name,
+              org_id,
+              archived_at,
+              group_id,
+              sort_order,
+              organizations (
+                id,
+                name
+              )
             )
-          )
-        `)
-        .eq('user_id', user.id)
+          `)
+          .eq('user_id', user.id)
+          .order('space_id', { ascending: true })
+          .limit(TASKS_PAGE_SIZE)
+        if (after !== null) query = query.gt('space_id', after)
+        const res = await query
+        if (res.error) throw res.error
+        return (res.data ?? []) as Array<Record<string, unknown>>
+      }
+      const memberships = await readAllByCursor(fetchPage, (m) => String(m.space_id))
 
-      if (memberError) throw memberError
-
-      const mapped = (memberships || []).map((m: Record<string, unknown>) => {
+      const mapped = memberships.map((m: Record<string, unknown>) => {
         const space = m.spaces as {
           id: string
           name: string
@@ -104,7 +118,7 @@ export function useUserSpaces(options?: UseUserSpacesOptions) {
   }, [queryClient])
 
   return {
-    spaces: data ?? [],
+    spaces: data ?? EMPTY_SPACES,
     loading: userLoading || isLoading,
     // 「まだ取れていない」「失敗した」を区別したい呼び出し側(useCanEditSpace(s))向け。
     // 既存の loading の意味（画面のスケルトン表示用）はそのまま変えない。

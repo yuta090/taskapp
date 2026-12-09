@@ -6,6 +6,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { markTruncated, shareTruncatedMark } from '@/lib/crm/fetchTruncated'
 import { syncActivitiesAfterAccountMove, syncActivitiesAfterOpportunityDelete } from '@/lib/crm/activityCache'
 import { localTimestamp } from '@/lib/crm/time'
 import { nullIfBlank } from '@/lib/crm/contactFields'
@@ -102,7 +103,8 @@ function withDerived(row: CrmOpportunity, patch: CrmOpportunityUpdate, stages: r
   return next
 }
 
-async function fetchOpportunities(supabase: SupabaseClient, spaceId: string): Promise<CrmOpportunity[]> {
+/** 返す配列には fetchAccounts と同じく、上限（10,000 件）に達したかの印を付ける（重複を除く前の取得件数で決める） */
+export async function fetchOpportunities(supabase: SupabaseClient, spaceId: string): Promise<CrmOpportunity[]> {
   const fetchPage = (from: number, to: number) =>
     // 上限を超える分は取りに行かない（空で返して読み切り扱いにする）
     from >= CRM_OPPORTUNITIES_MAX_ROWS
@@ -116,10 +118,16 @@ async function fetchOpportunities(supabase: SupabaseClient, spaceId: string): Pr
           .range(from, to)
           .then((res) => ({ data: (res.data ?? null) as CrmOpportunity[] | null, error: res.error }))
 
-  const first = await fetchPage(0, PAGE_SIZE - 1)
+  let fetchedCount = 0
+  const countingFetch = async (from: number, to: number) => {
+    const res = await fetchPage(from, to)
+    fetchedCount += res.data?.length ?? 0
+    return res
+  }
+  const first = await countingFetch(0, PAGE_SIZE - 1)
   if (first.error) throw first.error
-  const rows = await collectRemainingPages<CrmOpportunity>(first.data ?? [], fetchPage, PAGE_SIZE)
-  return rows.slice(0, CRM_OPPORTUNITIES_MAX_ROWS)
+  const rows = await collectRemainingPages<CrmOpportunity>(first.data ?? [], countingFetch, PAGE_SIZE)
+  return markTruncated(rows.slice(0, CRM_OPPORTUNITIES_MAX_ROWS), fetchedCount >= CRM_OPPORTUNITIES_MAX_ROWS)
 }
 
 export interface CreateOpportunityInput extends Partial<Omit<CrmOpportunityInsert, 'id' | 'space_id' | 'org_id' | 'name'>> {
@@ -168,6 +176,7 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
   const { data, isPending, isLoadingError, error } = useQuery<CrmOpportunity[]>({
     queryKey,
     queryFn: () => fetchOpportunities(supabase, spaceId),
+    structuralSharing: shareTruncatedMark,
     enabled: enabled && !!spaceId,
     // staleTime は既定（2 分）。タブを切り替えても取り直さない
   })

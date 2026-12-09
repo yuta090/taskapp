@@ -16,6 +16,17 @@ export interface MockResult {
 
 export type MockHandler = (call: RecordedCall) => MockResult | Promise<MockResult>
 
+/**
+ * maybeSingle() で呼ばれたのに handler が行の配列を返したときは、eq で指定された列が一致する先頭の 1 行（無ければ null）に直す。
+ * 一覧用の handler を、1 行だけ取る呼び出しにもそのまま使えるようにする
+ */
+function adaptSingle(call: RecordedCall, result: MockResult): MockResult {
+  if (!call.ops.some((o) => o.op === 'maybeSingle') || !Array.isArray(result.data)) return result
+  const eqs = call.ops.filter((o) => o.op === 'eq').map((o) => o.args as [string, unknown])
+  const row = (result.data as Array<Record<string, unknown>>).find((r) => eqs.every(([col, val]) => r[col] === val))
+  return { ...result, data: row ?? null }
+}
+
 export function makeSupabaseMock(handler: MockHandler) {
   const calls: RecordedCall[] = []
   const rpcCalls: Array<{ name: string; args: unknown }> = []
@@ -28,7 +39,7 @@ export function makeSupabaseMock(handler: MockHandler) {
         get(_t, prop) {
           if (prop === 'then') {
             return (resolve: (v: MockResult) => unknown, reject: (e: unknown) => unknown) =>
-              Promise.resolve(handler(call)).then(resolve, reject)
+              Promise.resolve(handler(call)).then((r) => adaptSingle(call, r)).then(resolve, reject)
           }
           return (...args: unknown[]) => {
             call.ops.push({ op: String(prop), args })

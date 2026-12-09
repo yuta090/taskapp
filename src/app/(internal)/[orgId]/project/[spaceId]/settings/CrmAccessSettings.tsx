@@ -4,6 +4,7 @@ import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { CustomFieldDefsSettings } from '@/components/crm/CustomFieldDefsSettings'
 import { PicklistSettings } from '@/components/crm/PicklistSettings'
+import { SalesforceConnectionSettings } from '@/components/crm/SalesforceConnectionSettings'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useSpaceMembers } from '@/lib/hooks/useSpaceMembers'
 import { useOrgMembers } from '@/lib/hooks/useOrgMembers'
@@ -268,6 +269,7 @@ function CrmAccessPanel({ orgId, spaceId, meId }: { orgId: string; spaceId: stri
 
           <CustomFieldDefsSettings spaceId={spaceId} canRead={meId != null && (levelByUser.get(meId) ?? 'none') !== 'none'} />
           <PicklistSettings spaceId={spaceId} canRead={meId != null && (levelByUser.get(meId) ?? 'none') !== 'none'} />
+          <SalesforceConnectionSettings spaceId={spaceId} canWrite={meId != null && levelByUser.get(meId) === 'write'} />
         </>
       )}
     </div>

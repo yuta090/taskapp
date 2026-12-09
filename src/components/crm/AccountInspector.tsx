@@ -2,6 +2,7 @@
 
 import { useState } from 'react'
 import { Plus, X as XIcon } from '@phosphor-icons/react'
+import { AccountProjectsSection, type AccountProjectsSectionData } from '@/components/crm/AccountProjectsSection'
 import { ActivitySection, type ActivitySectionData } from '@/components/crm/ActivitySection'
 import { CustomFieldsSection, type CustomFieldsSectionData } from '@/components/crm/CustomFieldsSection'
 import { Field, INPUT_CLASS, LABEL_CLASS } from '@/components/crm/InspectorField'
@@ -39,6 +40,8 @@ interface AccountInspectorProps {
   onOpenOpportunity?: (opportunityId: string) => void
   /** 「＋」で商談名を入れて作る。作る商談は、この取引先の商談になる */
   onCreateOpportunity?: (name: string) => Promise<void> | void
+  /** プロジェクト（この取引先に結んだ、同じ組織の別の space）の節。渡さなければ出さない */
+  projectsSection?: AccountProjectsSectionData
   /** 活動（ToDo）の節。渡さなければ出さない */
   activitySection?: ActivitySectionData
   /** その他の項目（カスタム項目）の節。渡さなければ出さない */
@@ -88,6 +91,7 @@ export function AccountInspector({
   stageLabels = NO_STAGE_LABELS,
   onOpenOpportunity,
   onCreateOpportunity,
+  projectsSection,
   activitySection,
   customFieldsSection,
   back,
@@ -337,6 +341,8 @@ export function AccountInspector({
             </ul>
           )}
         </section>
+
+        {projectsSection && <AccountProjectsSection {...projectsSection} canEdit={canEdit} />}
 
         {customFieldsSection && <CustomFieldsSection {...customFieldsSection} canEdit={canEdit} />}
 

@@ -36,7 +36,11 @@ vi.mock('@/lib/hooks/useCrmAccess', () => ({
     return { canRead: !!r, canWrite: !!r?.can_write }
   },
 }))
-vi.mock('@/lib/hooks/useCrmAccounts', () => ({ useCrmAccounts: (...a: unknown[]) => mockAccounts(...a) }))
+vi.mock('@/lib/hooks/useCrmAccounts', () => ({
+  useCrmAccounts: (...a: unknown[]) => mockAccounts(...a),
+  // 一覧の外の取引先を 1 件だけ読むフック（この画面のテストでは使わない）
+  useCrmAccountById: () => ({ account: null, isPending: false }),
+}))
 vi.mock('@/lib/hooks/useCrmLeads', () => ({
   useCrmLeads: (...a: unknown[]) => mockLeads(...a),
   CRM_LEADS_MAX_ROWS: 5000,
@@ -94,6 +98,20 @@ vi.mock('@/lib/hooks/useCrmOpportunityContactRoles', () => ({
     removeRole: vi.fn(),
   }),
 }))
+// 取引先とプロジェクトの結びつき・space の一覧（取引先・商談の Inspector の「プロジェクト」の節だけが使う。この画面の対象ではないので空で足りる）
+vi.mock('@/lib/hooks/useCrmAccountProjects', () => ({
+  useCrmAccountProjects: () => ({
+    links: [],
+    pendingIds: new Set<string>(),
+    isPending: false,
+    isLoadingError: false,
+    error: null,
+    linkProject: vi.fn(),
+    unlinkProject: vi.fn(),
+    createProjectAndLink: vi.fn(),
+  }),
+}))
+vi.mock('@/lib/hooks/useUserSpaces', () => ({ useUserSpaces: () => ({ spaces: [] }) }))
 vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({
   useCrmOpportunityStages: () => ({ stages: [], activeStages: [], isPending: false, isLoadingError: false, error: null }),
 }))

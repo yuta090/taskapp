@@ -34,6 +34,8 @@ import { WARNING } from '@/lib/design/tokens'
 interface SettingsLayoutProps {
   orgId: string
   spaceId: string
+  /** 最初に開く項目。外から戻すとき（Salesforce の接続の戻り先など）に URL の ?section= から渡す */
+  initialSection?: SettingSectionId
 }
 
 /* ─── Status dot component ─── */
@@ -152,8 +154,8 @@ function SettingsSection({
 
 /* ─── Component ─── */
 
-export function SettingsLayout({ orgId, spaceId }: SettingsLayoutProps) {
-  const [activeSection, setActiveSection] = useState<SettingSectionId>('general')
+export function SettingsLayout({ orgId, spaceId, initialSection = 'general' }: SettingsLayoutProps) {
+  const [activeSection, setActiveSection] = useState<SettingSectionId>(initialSection)
   const [searchQuery, setSearchQuery] = useState('')
   const searchInputRef = useRef<HTMLInputElement>(null)
 

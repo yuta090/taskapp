@@ -157,6 +157,21 @@ export const INTEGRATION_SETUP_GUIDES: Partial<Record<SetupGuideKey, Integration
     sources: ['src/components/secretary/integrations/ToolConnectOverview.tsx'],
     verifiedOn: SELF,
   },
+  salesforce: {
+    summary: '取引先・担当者・商談を Salesforce と同期します。接続はプロジェクトごとに行います。',
+    steps: [
+      '対象のプロジェクトを開き、「設定」→「営業」を開きます',
+      '「Salesforce」の欄で、ログイン先（本番・Sandbox・私のドメイン）を選び、「Salesforce につなぐ」を押します',
+      'Salesforce の画面でログインし、許可します',
+      '設定画面に戻り、「Salesforce につなぎました。」と出れば接続できています',
+    ],
+    notes: [
+      '接続はプロジェクトごとです（複数プロジェクトを横断するツール連携の画面からは接続できません）。',
+      '「営業」は、営業機能を使える組織で、設定にチェックを付けられる人にだけ表示されます。',
+    ],
+    sources: ['src/components/secretary/integrations/ToolConnectOverview.tsx'],
+    verifiedOn: '2026-12-09',
+  },
   google_tasks: {
     summary: '会社の Google ToDo リスト（Google Tasks）と双方向でつなぎます。どちらで作っても両方に現れ、どちらでチェックを付けても両方が完了になります。',
     steps: [

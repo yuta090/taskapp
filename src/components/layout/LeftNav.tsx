@@ -1,8 +1,9 @@
 'use client'
 
-import { useState, useEffect, useCallback, useContext, useMemo, memo, useRef } from 'react'
+import { useState, useEffect, useCallback, useContext, useMemo, memo, useRef, useSyncExternalStore } from 'react'
 import { useParams, usePathname, useRouter, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
+import { onlineManager, useIsRestoring, useQueryClient } from '@tanstack/react-query'
 import {
   Tray,
   Target,
@@ -40,6 +41,7 @@ import {
   Robot,
   Plug,
   Handshake,
+  Buildings,
 } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useUnreadNotificationCount } from '@/lib/hooks/useUnreadNotificationCount'
@@ -55,7 +57,14 @@ import { ActiveOrgContext } from '@/lib/org/ActiveOrgProvider'
 import { resetInternalOnboarding } from '@/components/onboarding/InternalOnboardingWalkthrough'
 import { resetSetupChecklist } from '@/components/onboarding/SetupChecklist'
 import { useHydrated } from '@/lib/hooks/useHydrated'
-import { useCrmAccessMine, selectMyAccess } from '@/lib/hooks/useCrmAccess'
+import { useCrmAccessMine, selectMyAccess, type CrmMyAccessRow } from '@/lib/hooks/useCrmAccess'
+import { useCrmAccountProjectsByProject } from '@/lib/hooks/useCrmAccountProjects'
+import { useFetchEpoch, useSettledFetch } from '@/lib/hooks/useFetchEpoch'
+import { refetchAfter } from '@/lib/crm/fetchTracker'
+import { getSelfAccessHolds, isSelfAccessHeld, subscribeAccountProjectsStore, type SelfAccessHold } from '@/lib/crm/accountProjectsStore'
+import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { accountPagePath } from '@/lib/crm/accountProjects'
+import { useCrmCrossSpaces } from '@/lib/hooks/useCrmCrossSpaces'
 import { isCrmEnabledForOrg } from '@/lib/crm/access'
 
 const STORAGE_KEY = 'taskapp:sidebar:internal:collapsed'
@@ -66,6 +75,8 @@ const LAST_SPACE_KEY = 'taskapp:sidebar:last-space'
 // 新しい配列を作ると依存配列で無駄な再計算を招くため、固定の参照を使い回す。
 const EMPTY_SPACES: UserSpace[] = []
 const EMPTY_GROUPS: SpaceGroupItem[] = []
+const NO_ACCESS_ROWS: readonly CrmMyAccessRow[] = []
+const NO_HOLDS: ReadonlyMap<string, SelfAccessHold> = new Map()
 
 /** localStorage からグループ折畳状態を復元 */
 function getCollapsedGroups(): Set<string> {
@@ -205,6 +216,152 @@ function CrmSubNavItem({
       icon={<Handshake />}
       label="営業"
       active={isActive(`${basePath}/crm`, pathname.includes(`/project/${spaceId}/crm`))}
+      collapsed={collapsed}
+      onNavigate={onNavigate}
+    />
+  )
+}
+
+/**
+ * プロジェクトの下に出す「取引先: 〇〇」（営業で、このプロジェクトに結んだ取引先）。行を押すと、営業の取引先の一覧でその取引先の Inspector が開く。
+ * 結びつきは、展開しているプロジェクト（この部品が出ているもの）の分だけ読む。営業のチェックが 1 つも無い人は取りに行かない。
+ * 営業のチェックで読めない space の行・読み込み中・結びつきが無いときは何も出さない。許可リストの組織でだけ使う。
+ */
+function CrmAccountLinkNavItems({
+  orgId,
+  projectSpaceId,
+  collapsed,
+  isActive,
+  onNavigate,
+}: {
+  orgId: string
+  projectSpaceId: string
+  collapsed: boolean
+  isActive: (href: string, defaultActive: boolean) => boolean
+  onNavigate?: (href: string) => void
+}) {
+  // 開いたとき・タブに戻ったときにチェックを取り直す（外された営業の行を、次に開くまで出し続けない）。
+  // 取り直しは自分で行う（fetchOnMountByCaller）。「きっかけ（epoch）より後に始まった取得」だけを確認として使うため、
+  // きっかけより前に始まった古い取得（権限を取り消す前に始まったもの）が後から成功しても、取引先名・URL は出さない
+  const queryClient = useQueryClient()
+  const {
+    rows: access,
+    isError: accessError,
+    refetch: refetchAccess,
+  } = useCrmAccessMine(orgId, { refreshOnOpen: true, fetchOnMountByCaller: true })
+  // 永続キャッシュの復元が終わるまで確認を始めない（復元の最中は取得が走らず、終わると値が差し替わるため。PR18 の顧客（横断）と同じ）
+  const isRestoring = useIsRestoring()
+  const { epoch, advance } = useFetchEpoch(queryClient, isRestoring ? null : orgId)
+  useEffect(() => {
+    if (isRestoring) return
+    void refetchAfter(queryClient, crmQueryKeys.accessMine(orgId), epoch, (options) => refetchAccess(options))
+  }, [queryClient, orgId, epoch, refetchAccess, isRestoring])
+  // タブ・ウィンドウに戻ったとき。visibilitychange を伴わない focus だけの復帰でも、権限を取り直す
+  useEffect(() => {
+    const onReturn = () => {
+      if (document.visibilityState === 'hidden') return
+      advance()
+    }
+    window.addEventListener('focus', onReturn)
+    document.addEventListener('visibilitychange', onReturn)
+    return () => {
+      window.removeEventListener('focus', onReturn)
+      document.removeEventListener('visibilitychange', onReturn)
+    }
+  }, [advance])
+  // 再接続（offline→online）でも権限を取り直す。この購読の自動の再取得は止めてあり、権限のキャッシュが新しいと他の購読も再取得しない
+  useEffect(() => {
+    return onlineManager.subscribe((online) => {
+      if (online) advance()
+    })
+  }, [advance])
+  // きっかけ以降に始まった取得が成功するまでは、前回のキャッシュの権限を信じない
+  // （確認中・オフラインで取得が止まっている間に、外された営業の取引先名・URL を出し続けないため。取引先の行だけが少し遅れて出る）
+  const accessSettled = useSettledFetch(queryClient, crmQueryKeys.accessMine(orgId))
+  const accessConfirmed = !isRestoring && !!accessSettled && accessSettled.ok && accessSettled.start > epoch
+  // 表示に使う space は、確認できた取得の結果そのものだけにする（楽観更新・遅れて復元された値で差し替わった access では広げない）
+  const confirmedAccess = useMemo(
+    () => (accessConfirmed ? ((accessSettled?.data as CrmMyAccessRow[] | undefined) ?? NO_ACCESS_ROWS) : NO_ACCESS_ROWS),
+    [accessConfirmed, accessSettled]
+  )
+  // 自分の権限を変えている space（設定の「営業」の節）は、応答待ちの間と、変えたあとの確認し直しが成功するまで伏せる
+  const subscribeHolds = useCallback((listener: () => void) => subscribeAccountProjectsStore(queryClient, listener), [queryClient])
+  const selfAccessHolds = useSyncExternalStore(
+    subscribeHolds,
+    () => getSelfAccessHolds(queryClient),
+    () => NO_HOLDS
+  )
+  // 対応表（crm_account_projects）は RLS（app_can_read_crm）で読める行だけが返る。チェックの行は管理者なら役割が client/vendor に変わっても読めるため、
+  // 出すのは、きっかけ（epoch）より後に始まって成功した対応表の取得の結果だけにする（キャッシュの行・取得中・失敗中は出さない）。きっかけごとに取り直す
+  const { rows } = useCrmAccountProjectsByProject(orgId, projectSpaceId, { enabled: access.length > 0, confirmAfter: isRestoring ? null : epoch })
+  // 出すのは、今のチェックで読める営業の space の行だけ。対応表はメモリのキャッシュを返し続けるため（取り直しが失敗しても残る）、
+  // 同じセッションでチェックを外された営業の取引先名・リンクが残らないよう、最新のチェックで絞る。
+  // チェックの取り直しが失敗している間は、前回の rows が残っていても信じず何も出さない（次に取れたら出る）
+  const mine = useMemo(
+    () =>
+      accessError || !accessConfirmed
+        ? []
+        : rows.filter(
+            (r) =>
+              r.projectSpaceId === projectSpaceId &&
+              selectMyAccess(confirmedAccess, r.spaceId).canRead &&
+              !isSelfAccessHeld(selfAccessHolds.get(r.spaceId), accessSettled)
+          ),
+    [rows, confirmedAccess, accessError, accessConfirmed, projectSpaceId, selfAccessHolds, accessSettled]
+  )
+  if (mine.length === 0) return null
+  return (
+    <>
+      {mine.map((r) => {
+        const href = accountPagePath(orgId, r.spaceId, r.accountId)
+        return (
+          <SubNavItem
+            key={r.id}
+            href={href}
+            icon={<Buildings />}
+            label={`取引先: ${r.accountName || '（名前なし）'}`}
+            active={isActive(href, false)}
+            collapsed={collapsed}
+            onNavigate={onNavigate}
+          />
+        )
+      })}
+    </>
+  )
+}
+
+/**
+ * 「顧客（横断）」の入口（事務所の節）。許可リストの組織で、チェックのある space（この組織・アーカイブしていない）が
+ * 2 つ以上ある人にだけ出す。画面（顧客（横断））の対象と同じ数え方。
+ * 1 つだけなら、その space の「営業」で足りるため出さない。読み込み中は出さない。
+ */
+function CrmCrossNavItem({
+  orgId,
+  pathname,
+  collapsed,
+  isActive,
+  onNavigate,
+}: {
+  orgId: string
+  pathname: string
+  collapsed: boolean
+  isActive: (href: string, defaultActive: boolean) => boolean
+  onNavigate?: (href: string) => void
+}) {
+  const { rows, isPending } = useCrmAccessMine(orgId)
+  const spaceIds = useMemo(() => rows.map((r) => r.space_id), [rows])
+  // 2 つ未満なら数えるまでもない（space の名前も取りに行かない）
+  const { info } = useCrmCrossSpaces(orgId, spaceIds, !isPending && rows.length >= 2)
+  if (isPending || !info) return null
+  if (spaceIds.filter((id) => info.get(id)?.ok).length < 2) return null
+  const href = `/${orgId}/crm/accounts`
+  return (
+    <NavItem
+      href={href}
+      icon={<Buildings />}
+      label="顧客（横断）"
+      tooltip="チェックのあるプロジェクトの顧客を、会社ごとにまとめて見る"
+      active={isActive(href, pathname === href)}
       collapsed={collapsed}
       onNavigate={onNavigate}
     />
@@ -851,6 +1008,15 @@ function SpaceNavItem({
               onNavigate={onNavigate}
             />
           )}
+          {isCrmEnabledForOrg(orgId) && (
+            <CrmAccountLinkNavItems
+              orgId={orgId}
+              projectSpaceId={space.id}
+              collapsed={collapsed}
+              isActive={isActive}
+              onNavigate={onNavigate}
+            />
+          )}
           <SubNavItem
             href={`${basePath}/files`}
             icon={<FolderOpen />}
@@ -1254,6 +1420,15 @@ export const LeftNav = memo(function LeftNav() {
                 collapsed={collapsed}
                 onNavigate={setPendingHref}
               />
+              {isCrmEnabledForOrg(orgId) && (
+                <CrmCrossNavItem
+                  orgId={orgId}
+                  pathname={pathname}
+                  collapsed={collapsed}
+                  isActive={isActive}
+                  onNavigate={setPendingHref}
+                />
+              )}
             </div>
           </div>
         )}
