@@ -334,6 +334,27 @@ describe('QueryProvider', () => {
       expect(keys.some((k) => k[0] === 'crm' && k[1] === 'picklist-settings')).toBe(false)
     })
 
+    // Salesforce の接続(['crm','sf-connection',…])は組織 ID・接続先を持つ。端末に残さず、
+    // 接続から戻ったときに古い「未接続」が先に出ないよう毎回読み直す
+    it('Salesforce の接続は IDB に載せない', async () => {
+      mockGetSession.mockResolvedValue({ data: { session: sessionFor('user-A') } })
+
+      renderProvider()
+      await flushMicrotasks()
+      await advance(0)
+
+      act(() => {
+        capturedClient!.setQueryData(['crm', 'accounts', 'space-1'], [{ id: 'a1' }])
+        capturedClient!.setQueryData(['crm', 'sf-connection', 'space-1', 'v1'], { sf_org_id: '00D' })
+      })
+      await advance(1000)
+
+      const persisted = (idbSet.mock.calls as Array<[string, PersistedClient]>).at(-1)![1]
+      const keys = persisted.clientState.queries.map((q) => q.queryKey)
+      expect(keys).toContainEqual(['crm', 'accounts', 'space-1'])
+      expect(keys.some((k) => k[0] === 'crm' && k[1] === 'sf-connection')).toBe(false)
+    })
+
     // 一覧の見方(['crm','saved-views',…])も楽観更新の途中の条件を持つ。残すと、DB に届かなかった
     // 上書きが再読み込みのあとに出て、そのまま当てられる
     it('一覧の見方は IDB に載せない', async () => {

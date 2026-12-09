@@ -43,6 +43,8 @@ export type IntegrationId =
   | 'freee'
   | 'money_forward'
   | 'misoca'
+  // 営業（CRM）
+  | 'salesforce'
 
 /** 表示順を保った全ツールID（レール／カタログでの並び順）。 */
 export const ALL_INTEGRATION_IDS: readonly IntegrationId[] = [
@@ -74,16 +76,19 @@ export const ALL_INTEGRATION_IDS: readonly IntegrationId[] = [
   'freee',
   'money_forward',
   'misoca',
+  // crm
+  'salesforce',
 ] as const
 
 /** カテゴリ（レールの見出し）。 */
-export type IntegrationCategory = 'task_sync' | 'data_export' | 'accounting'
+export type IntegrationCategory = 'task_sync' | 'data_export' | 'accounting' | 'crm'
 
 /** カテゴリの表示順と表示名。 */
 export const CATEGORY_ORDER: readonly IntegrationCategory[] = [
   'task_sync',
   'data_export',
   'accounting',
+  'crm',
 ] as const
 
 export const CATEGORY_LABEL: Record<IntegrationCategory, string> = {
@@ -93,6 +98,7 @@ export const CATEGORY_LABEL: Record<IntegrationCategory, string> = {
   //   実際に繋がるのは「タスクの金額から見積書・請求書を作る」ことだけなので、カテゴリ名の
   //   時点で範囲を言い切る（各エントリの notes だけに頼ると、一覧では見出ししか読まれない）。
   accounting: '見積書・請求書の作成',
+  crm: '営業（CRM）',
 }
 
 /** 連携の方向。UI表示と役割の説明に使う。 */
@@ -121,8 +127,10 @@ export type IntegrationImplStatus = 'ga' | 'beta' | 'planned'
  *  - sink:      通知連携（送りっぱなし）。SinkProviderPanel/SinkDetailPanel（sinkProvider で特定）。
  *  - export:    その場でのデータ書き出し（CSV等）。
  *  - catalog:   未実装（planned）。ToolConnectOverview の「近日」詳細のみ。
+ *  - project_settings: 接続の実体はカタログ側に持たず、プロジェクト設定の該当の節へ案内するだけ
+ *                (Salesforce＝プロジェクト設定 → 営業)。接続が space（プロジェクト）単位のため。
  */
-export type IntegrationSurface = 'connector' | 'sink' | 'export' | 'catalog'
+export type IntegrationSurface = 'connector' | 'sink' | 'export' | 'catalog' | 'project_settings'
 
 /**
  * AI秘書 Stage5 期限リマインド用の capabilities(docs/spec/AI_SECRETARY_STAGE5_DUE_REMINDERS.md
@@ -690,6 +698,22 @@ export const INTEGRATIONS: Record<IntegrationId, IntegrationDefinition> = {
     proOnly: true,
     notes:
       'Misocaの見積書・請求書を作成します。API連携は開発中（現在はCSVエクスポートで取り込み可）。',
+  },
+  // ---- 営業（CRM） -------------------------------------------------------
+  //
+  // 接続は space（プロジェクト）単位で、プロジェクト設定 → 営業 から行う。カタログは案内だけ
+  // （surface='project_settings'）。タスク同期エンジンには載らないので connectorKind・
+  // sinkProvider・capabilities は持たない。proOnly も付けない（課金は entitlements.ts が正本）。
+  salesforce: {
+    id: 'salesforce',
+    label: 'Salesforce',
+    category: 'crm',
+    direction: 'two_way',
+    status: 'beta',
+    surface: 'project_settings',
+    setupComplexity: 'oauth',
+    featured: true,
+    notes: '取引先・担当者・商談を Salesforce と同期する。接続はプロジェクトごとに、プロジェクト設定の「営業」から行う。',
   },
 }
 
