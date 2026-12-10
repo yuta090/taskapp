@@ -42,6 +42,8 @@ function hook(over: Partial<UseSfSyncResult> = {}): UseSfSyncResult {
     lastRun: null,
     running: false,
     stale: false,
+    saving: false,
+    saveError: null,
     saveSettings: vi.fn(async () => {}),
     startDryRun: vi.fn(async () => {}),
     ...over,
@@ -181,6 +183,20 @@ describe('予行', () => {
     mocks.hook = hook({ lastRun: { ...doneRun(), state: 'stopped', stop_reason: 'field_missing', counts: { missingFields: { Account: ['Gone__c'] } } } })
     render(<SalesforceSyncSettings spaceId="s" sfOrgId="00D000000000062EAA" />)
     expect(screen.getByTestId('crm-sf-dry-stopped')).toHaveTextContent('Gone__c')
+  })
+
+  it('設定の保存中は予行を押せない（保存が終わってから）', () => {
+    mocks.hook = hook({ saving: true })
+    render(<SalesforceSyncSettings spaceId="s" sfOrgId="00D000000000062EAA" />)
+    expect(screen.getByRole('button', { name: '予行を実行' })).toBeDisabled()
+    expect(screen.getByTestId('crm-sf-save-blocked')).toHaveTextContent('保存')
+  })
+
+  it('直前の保存に失敗しているときは予行を押せず、理由を出す', () => {
+    mocks.hook = hook({ saveError: 'forbidden' })
+    render(<SalesforceSyncSettings spaceId="s" sfOrgId="00D000000000062EAA" />)
+    expect(screen.getByRole('button', { name: '予行を実行' })).toBeDisabled()
+    expect(screen.getByTestId('crm-sf-save-blocked')).toHaveTextContent('保存できていない')
   })
 
   it('壊れた counts は結果を出さずに案内する', () => {

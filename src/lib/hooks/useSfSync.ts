@@ -62,6 +62,10 @@ export interface UseSfSyncResult {
   running: boolean
   /** 最後の予行が、心拍が 10 分以上止まったまま残っている（時間切れ）。押し直せる */
   stale: boolean
+  /** 設定を保存している最中（押した順に送っている間）。この間は予行を始めない */
+  saving: boolean
+  /** 直前の保存が失敗したときの理由（ルートの列挙）。次の保存が成功するまで残り、その間は予行を始めない */
+  saveError: string | null
   /** すぐ画面に反映し、サーバーへ送る。失敗は理由（ルートの列挙）を例外で返し、読み直す */
   saveSettings: (next: SyncSettingsView) => Promise<void>
   /** 予行を始める。設定が未保存なら先に保存する。失敗は理由を例外で返す */
@@ -158,21 +162,39 @@ export function useSfSync({ spaceId, sfOrgId, enabled = true }: UseSfSyncOptions
 
   // 保存は押した順に 1 本ずつ（後に押したものが先に届いて、古い値で上書きされないように）
   const chain = useRef<Promise<unknown>>(Promise.resolve())
+  // 保存の結果。最後の保存が成功したときだけ予行を始められる（失敗を握りつぶして、古い設定のまま予行を動かさない）
+  const [pendingSaves, setPendingSaves] = useState(0)
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const saveErrorRef = useRef<string | null>(null)
+  const recordSave = (error: string | null) => {
+    saveErrorRef.current = error
+    setSaveError(error)
+  }
 
   const saveSettings = useCallback(
     (next: SyncSettingsView): Promise<void> => {
       queryClient.setQueryData(settingsKey, next)
+      setPendingSaves((n) => n + 1)
       const run = async () => {
-        const { status, data } = await postJson('/api/crm/salesforce/sync-settings', {
-          spaceId,
-          direction: next.direction,
-          objects: next.objects,
-          fieldMap: next.fieldMap,
-          conflictWinner: next.conflictWinner,
-        })
-        if (status !== 200) {
-          void queryClient.invalidateQueries({ queryKey: settingsKey })
-          throw new Error(errorCodeOf(data))
+        try {
+          const { status, data } = await postJson('/api/crm/salesforce/sync-settings', {
+            spaceId,
+            direction: next.direction,
+            objects: next.objects,
+            fieldMap: next.fieldMap,
+            conflictWinner: next.conflictWinner,
+          })
+          if (status !== 200) {
+            void queryClient.invalidateQueries({ queryKey: settingsKey })
+            throw new Error(errorCodeOf(data))
+          }
+          recordSave(null)
+        } catch (err) {
+          // 通信の失敗も含めて、失敗は残す（予行を止める）
+          recordSave(err instanceof Error && err.message ? err.message : 'unknown')
+          throw err
+        } finally {
+          setPendingSaves((n) => Math.max(0, n - 1))
         }
       }
       const result = chain.current.then(run, run)
@@ -185,6 +207,8 @@ export function useSfSync({ spaceId, sfOrgId, enabled = true }: UseSfSyncOptions
   const startDryRun = useCallback(async (): Promise<void> => {
     if (settings === null) await saveSettings(effective)
     else await chain.current
+    // 待っていた保存のどれかが失敗していたら、画面の設定と保存された設定が違うかもしれない。始めない
+    if (saveErrorRef.current !== null) throw new Error(saveErrorRef.current)
     const { status, data } = await postJson('/api/crm/salesforce/dry-run', { spaceId })
     if (status === 202 && typeof data.runId === 'string') {
       // 押した瞬間に「待っている」を出す（あとは 3 秒ごとに読み直す）
@@ -232,6 +256,8 @@ export function useSfSync({ spaceId, sfOrgId, enabled = true }: UseSfSyncOptions
     lastRun,
     running: active && !stale,
     stale,
+    saving: pendingSaves > 0,
+    saveError,
     saveSettings,
     startDryRun,
   }

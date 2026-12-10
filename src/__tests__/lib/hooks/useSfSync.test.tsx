@@ -146,6 +146,65 @@ describe('useSfSync の保存（保存ボタンなし・すぐ反映）', () => 
   })
 })
 
+describe('useSfSync の保存の結果と予行の開始条件', () => {
+  const failSave = (p: string) => (p.endsWith('/sync-settings') ? { status: 403, json: { error: 'forbidden' } } : okFetch(p))
+  const saved = { direction: 'import', objects: ['Account'], field_map: { Account: ['Name'] }, conflict_winner: 'salesforce', state: 'unconfirmed' }
+
+  it('保存に失敗したら、そのあとの予行は始めない（古い設定のまま動かさない）。理由は saveError に残る', async () => {
+    const { result, calls } = setup({ settings: saved, run: null }, failSave)
+    await waitFor(() => expect(result.current.settings).not.toBeNull())
+    await act(async () => {
+      await result.current.saveSettings({ ...result.current.effective, objects: ['Contact'], fieldMap: { Contact: ['LastName'] } }).catch(() => {})
+    })
+    expect(result.current.saveError).toBe('forbidden')
+    await expect(act(async () => result.current.startDryRun())).rejects.toThrow('forbidden')
+    expect(calls.some((c) => c.path.endsWith('/dry-run'))).toBe(false)
+  })
+
+  it('保存の最中は saving。終われば false', async () => {
+    let release: () => void = () => {}
+    const gate = new Promise<void>((r) => (release = r))
+    const { result } = setup({ settings: saved, run: null }, okFetch)
+    await waitFor(() => expect(result.current.settings).not.toBeNull())
+    const orig = globalThis.fetch
+    vi.stubGlobal('fetch', async (path: string, init: unknown) => {
+      if (path.endsWith('/sync-settings')) await gate
+      return (orig as unknown as (p: string, i: unknown) => Promise<Response>)(path, init)
+    })
+    let p: Promise<void> = Promise.resolve()
+    await act(async () => {
+      p = result.current.saveSettings({ ...result.current.effective, objects: ['Contact'], fieldMap: { Contact: ['LastName'] } })
+    })
+    expect(result.current.saving).toBe(true)
+    release()
+    await act(async () => {
+      await p
+    })
+    expect(result.current.saving).toBe(false)
+    expect(result.current.saveError).toBeNull()
+  })
+
+  it('失敗のあとで保存し直して成功すれば、予行を始められる', async () => {
+    let fail = true
+    const { result, calls } = setup({ settings: saved, run: null }, (p) => (p.endsWith('/sync-settings') && fail ? { status: 500, json: { error: 'save_failed' } } : okFetch(p)))
+    await waitFor(() => expect(result.current.settings).not.toBeNull())
+    const next = { ...result.current.effective, objects: ['Contact' as const], fieldMap: { Contact: ['LastName'] } }
+    await act(async () => {
+      await result.current.saveSettings(next).catch(() => {})
+    })
+    expect(result.current.saveError).toBe('save_failed')
+    fail = false
+    await act(async () => {
+      await result.current.saveSettings(next)
+    })
+    expect(result.current.saveError).toBeNull()
+    await act(async () => {
+      await result.current.startDryRun()
+    })
+    expect(calls.some((c) => c.path.endsWith('/dry-run'))).toBe(true)
+  })
+})
+
 describe('useSfSync の接続の取り違え防止', () => {
   it('最後の予行は、いまの接続の組織（sf_org_id）で絞って読む（旧組織の結果を出さない）', async () => {
     const { mock, result } = setup({ settings: null, run: null }, okFetch)

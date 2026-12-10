@@ -89,7 +89,7 @@ export function SalesforceSyncSettings({ spaceId, sfOrgId }: Props) {
   }
 
   const runDry = async () => {
-    if (starting || sync.running) return
+    if (starting || sync.running || sync.saving || sync.saveError) return
     setStarting(true)
     setNotice(null)
     try {
@@ -202,11 +202,18 @@ export function SalesforceSyncSettings({ spaceId, sfOrgId }: Props) {
 
           <div className="mt-4 border-t border-gray-100 pt-3">
             <div className="flex items-center gap-3">
-              <button type="button" disabled={starting || sync.running} onClick={runDry} className={PRIMARY_BUTTON_CLASS}>
+              <button type="button" disabled={starting || sync.running || sync.saving || sync.saveError !== null} onClick={runDry} className={PRIMARY_BUTTON_CLASS}>
                 予行を実行
               </button>
               <p className="text-xs text-gray-500">予行では、データは何も変わりません。件数だけを調べます。</p>
             </div>
+            {(sync.saving || sync.saveError !== null) && (
+              <p data-testid="crm-sf-save-blocked" className="mt-2 text-xs text-gray-600">
+                {sync.saving
+                  ? '設定を保存しています。保存が終わってから予行を実行できます。'
+                  : '設定を保存できていないため、予行は実行できません。項目を選び直して保存し直すか、画面を読み込み直してください。'}
+              </p>
+            )}
             <DryRunStatus run={sync.lastRun} stale={sync.stale} />
           </div>
         </>
