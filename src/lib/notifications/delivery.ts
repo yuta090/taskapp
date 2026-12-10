@@ -53,6 +53,8 @@ const POLICY: Readonly<Record<string, DeliveryPolicy>> = {
   // CRM の ToDo のアラーム・期日（pg_cron の app_crm_notify_todos が作る）。期限リマインドと同じ扱い
   crm_todo_reminder: PUSH_ONLY,
   crm_todo_due: PUSH_ONLY,
+  // CRM の Salesforce 接続が切れた（再接続するまで取り込みが止まる）。気づくのが遅れるほど止まる時間が延びるので、プッシュはその場。メールのまとめには入れない
+  crm_sf_needs_reauth: { push: 'immediate', email: 'none' },
   meeting_reminder: PUSH_ONLY,
   mention: PUSH_ONLY,
   comment_added: PUSH_ONLY,
