@@ -166,8 +166,21 @@ const STOP_TEXT: Record<string, string> = {
   sf_bad_response: 'Salesforce から想定外の応答があり、止まりました。',
   too_many_local_rows: 'TaskApp 側の件数が 10 万件を超えているため、予行できません。',
   connection_changed: '予行の途中で Salesforce の接続が変わった（切断・つなぎ直し）ため、結果を残さず止めました。もう一度実行してください。',
+  field_missing: '保存した項目のうち、Salesforce または TaskApp で見つからないものがあるため、予行を止めました。項目を選び直してから、もう一度実行してください。',
   heartbeat_lost: '途中で止まったため、打ち切りました。もう一度実行してください。',
   internal_error: '予行の途中で問題が起き、止まりました。もう一度実行してください。',
+}
+
+/** field_missing で止まった実行の counts から、見つからなかった項目名を取り出す（API 名の形のものだけ・最大 50） */
+export function parseMissingFields(counts: unknown): string[] {
+  if (!isRecord(counts) || !isRecord(counts.missingFields)) return []
+  const out: string[] = []
+  for (const o of SYNC_OBJECTS) {
+    const list = (counts.missingFields as Record<string, unknown>)[o]
+    if (!Array.isArray(list)) continue
+    for (const n of list) if (typeof n === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,79}$/.test(n) && out.length < 50) out.push(n)
+  }
+  return out
 }
 
 /** 止まった理由（stop_reason）を文言にする。知らない理由は一般の文言 */

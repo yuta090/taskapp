@@ -3,6 +3,7 @@ import {
   defaultSettings,
   parseDryCounts,
   stopReasonText,
+  parseMissingFields,
   isRunStale,
   RUN_STALE_MS,
   toggleField,
@@ -165,5 +166,14 @@ describe('isRunStale（心拍が止まったままの実行は、画面からや
     expect(isRunStale({ state: 'done', heartbeat_at: beat(RUN_STALE_MS * 10) }, NOW)).toBe(false)
     expect(isRunStale({ state: 'queued', heartbeat_at: null }, NOW)).toBe(false)
     expect(isRunStale({ state: 'running', heartbeat_at: 'x' }, NOW)).toBe(false)
+  })
+})
+
+describe('field_missing', () => {
+  it('止まった理由の文言と、項目名の取り出し（API 名の形だけ）', () => {
+    expect(stopReasonText('field_missing')).toContain('項目')
+    expect(parseMissingFields({ missingFields: { Account: ['Gone__c', 'bad name', 5], Contact: ['LastName'], Other: ['X'] } })).toEqual(['Gone__c', 'LastName'])
+    expect(parseMissingFields({})).toEqual([])
+    expect(parseMissingFields(null)).toEqual([])
   })
 })

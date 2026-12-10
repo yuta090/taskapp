@@ -177,6 +177,12 @@ describe('予行', () => {
     expect(screen.queryByTestId('crm-sf-dry-result')).toBeNull()
   })
 
+  it('field_missing で止まった予行は、見つからない項目の名前を出す', () => {
+    mocks.hook = hook({ lastRun: { ...doneRun(), state: 'stopped', stop_reason: 'field_missing', counts: { missingFields: { Account: ['Gone__c'] } } } })
+    render(<SalesforceSyncSettings spaceId="s" sfOrgId="00D000000000062EAA" />)
+    expect(screen.getByTestId('crm-sf-dry-stopped')).toHaveTextContent('Gone__c')
+  })
+
   it('壊れた counts は結果を出さずに案内する', () => {
     mocks.hook = hook({ lastRun: { ...doneRun(), counts: { create: 'x' } } })
     render(<SalesforceSyncSettings spaceId="s" sfOrgId="00D000000000062EAA" />)

@@ -18,7 +18,7 @@ import { diffObject, sumDiffs, MAX_ROWS, type LocalRow, type ObjectDiff } from '
 import { computeFingerprint } from './fingerprint'
 import { planFields, type FieldPlan } from './fields'
 import { normalizeObjectSfId, SYNC_OBJECTS, type SyncObject } from './ids'
-import { countRecords, queryActiveUsers, queryRecords, SfRestError, type SfRestDeps } from './rest'
+import { countRecords, describeSobject, queryActiveUsers, queryRecords, SfRestError, type SfRestDeps } from './rest'
 import { autoMapUsers, type MemberEmail } from './userMap'
 
 export type SettingsRow = {
@@ -65,7 +65,11 @@ export type DryRunDeps = {
 class Lost extends Error {}
 
 class Stop extends Error {
-  constructor(readonly reason: string) {
+  constructor(
+    readonly reason: string,
+    /** 止まった理由に添える、値を含まない情報（項目名など） */
+    readonly counts?: Record<string, unknown>,
+  ) {
     super(reason)
   }
 }
@@ -104,7 +108,7 @@ export async function runDryRun(deps: DryRunDeps, args: { runId: string; spaceId
     } catch (e) {
       if (e instanceof Lost) return
       if (e instanceof Stop) {
-        await repo.finish(runId, { state: 'stopped', stopReason: e.reason })
+        await repo.finish(runId, e.counts ? { state: 'stopped', stopReason: e.reason, counts: e.counts } : { state: 'stopped', stopReason: e.reason })
       } else if (e instanceof SfRestError) {
         await repo.finish(runId, { state: 'stopped', stopReason: REST_STOP[e.code] ?? 'sf_unavailable' })
       } else {
@@ -161,6 +165,19 @@ async function execute(
     plansByObject[o] = planFields(o, settings.fieldMap[o] ?? [], defs)
   }
 
+  // 保存した項目が解決できるか。TaskApp 側（標準の対応・カスタム項目の定義）と Salesforce の describe の両方で確かめ、
+  // 1 つでも解決できなければ、黙って外して続けずに止める（外すと、比べる範囲と指紋が実際の設定とずれる）
+  const missing: Record<string, string[]> = {}
+  for (const o of objects) {
+    const planned = new Set((plansByObject[o] ?? []).map((p) => p.sf.toLowerCase()))
+    const saved = settings.fieldMap[o] ?? []
+    const described = new Set((await describeSobject(rest, conn, o)).map((f) => f.name.toLowerCase()))
+    const gone = saved.filter((n) => !planned.has(n.toLowerCase()) || !described.has(n.toLowerCase()))
+    if (gone.length > 0) missing[o] = [...new Set(gone)]
+  }
+  if (Object.keys(missing).length > 0) throw new Stop('field_missing', { missingFields: missing })
+  await verifyConnection()
+
   // 担当者の自動対応（メールはメモリだけ）
   const [sfUsers, members] = await Promise.all([queryActiveUsers(rest, conn), repo.loadMemberEmails(spaceId)])
   const users = autoMapUsers(sfUsers, members)
@@ -216,11 +233,14 @@ async function execute(
   }
 
   const summary = sumDiffs(diffs)
+  // 指紋は、解決できた対応から作る（保存した綴りでなく、実際に比べた項目。カスタム項目は定義の綴り）
+  const resolvedFieldMap: Partial<Record<SyncObject, string[]>> = {}
+  for (const o of objects) resolvedFieldMap[o] = (plansByObject[o] ?? []).map((p) => (p.kind === 'custom' ? (p.customKey ?? p.sf) : p.sf))
   const fingerprint = computeFingerprint({
     sfOrgId,
     direction: settings.direction,
     objects,
-    fieldMap: settings.fieldMap,
+    fieldMap: resolvedFieldMap,
     conflictWinner: settings.conflictWinner,
   })
   // 完了の直前にもう一度。ここで違えば、旧組織の結果を新しい組織のものとして残さない

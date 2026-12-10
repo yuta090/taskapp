@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { runDryRun, supabaseDryRunRepo, type DryRunRepo, type FinishPatch, type SettingsRow } from '@/lib/crm/sf-sync/dryRun'
+import { computeFingerprint } from '@/lib/crm/sf-sync/fingerprint'
 import { normalizeSfId } from '@/lib/crm/sf/loginHost'
 
 const SPACE = '11111111-1111-4111-8111-111111111111'
@@ -47,7 +48,11 @@ function sfFetch(routes: Record<string, unknown>): typeof fetch {
   }) as typeof fetch
 }
 
+const describeBody = (names: string[]) => ({ fields: names.map((name) => ({ name, label: name, type: 'string' })) })
+
 const okRoutes = {
+  'sobjects/Account/describe': describeBody(['Id', 'Name', 'Industry', 'OwnerId', 'ParentId']),
+  'sobjects/Contact/describe': describeBody(['Id', 'LastName', 'Email', 'AccountId']),
   'SELECT COUNT() FROM Account': { totalSize: 5000, done: true, records: [] },
   'SELECT COUNT() FROM Contact': { totalSize: 1, done: true, records: [] },
   'FROM Account WHERE IsDeleted = false ORDER BY': {
@@ -171,6 +176,45 @@ describe('runDryRun', () => {
     const fetchSpy = vi.fn(sfFetch(okRoutes))
     await runDryRun({ ...deps(repo), rest: { fetch: fetchSpy as unknown as typeof fetch } }, { runId: RUN, spaceId: SPACE })
     expect(fetchSpy.mock.calls.some((c) => decodeURIComponent(String(c[0])).includes('FROM Contact'))).toBe(false)
+  })
+})
+
+describe('保存した項目が解決できないときは止まる（field_missing）', () => {
+  it('TaskApp 側にカスタム項目の定義が無い（消された）項目があれば、SF を読まずに止まり、項目名を残す', async () => {
+    const { repo, finished } = fakeRepo({
+      loadSettings: vi.fn(async () => settings({ fieldMap: { Account: ['Name', 'Gone__c'], Contact: ['LastName'] } })),
+    })
+    const fetchSpy = vi.fn(sfFetch({ ...okRoutes, 'sobjects/Account/describe': describeBody(['Name', 'Gone__c']) }))
+    await runDryRun({ ...deps(repo), rest: { fetch: fetchSpy as unknown as typeof fetch } }, { runId: RUN, spaceId: SPACE })
+    expect(finished).toHaveLength(1)
+    expect(finished[0]).toMatchObject({ state: 'stopped', stopReason: 'field_missing', counts: { missingFields: { Account: ['Gone__c'] } } })
+    expect(finished[0].fingerprint).toBeUndefined()
+    expect(fetchSpy.mock.calls.some((c) => decodeURIComponent(String(c[0])).includes('ORDER BY'))).toBe(false)
+  })
+
+  it('Salesforce の describe に無い項目（SF 側で消された）も止まる', async () => {
+    const { repo, finished } = fakeRepo()
+    const routes = { ...okRoutes, 'sobjects/Account/describe': describeBody(['Id', 'Name', 'OwnerId']) }
+    await runDryRun(deps(repo, routes), { runId: RUN, spaceId: SPACE })
+    expect(finished[0]).toMatchObject({ state: 'stopped', stopReason: 'field_missing', counts: { missingFields: { Account: ['Industry'] } } })
+  })
+
+  it('指紋は、解決できた対応（カスタム項目は定義の綴り）から作る。綴りの大文字小文字が違っても同じ', async () => {
+    const def = { api_name: 'My__c', label: '私', data_type: 'text', picklist_values: null, sort_order: 0 }
+    const run = async (name: string) => {
+      const { repo, finished } = fakeRepo({
+        loadSettings: vi.fn(async () => settings({ objects: ['Account'], fieldMap: { Account: ['Name', name] } })),
+        loadCustomDefs: vi.fn(async () => [def as never]),
+      })
+      const routes = { ...okRoutes, 'sobjects/Account/describe': describeBody(['Id', 'Name', 'My__c']) }
+      await runDryRun(deps(repo, routes), { runId: RUN, spaceId: SPACE })
+      return finished[0]
+    }
+    const a = await run('My__c')
+    const b = await run('my__c')
+    expect(a.state).toBe('done')
+    expect(a.fingerprint).toBe(b.fingerprint)
+    expect(a.fingerprint).toBe(computeFingerprint({ sfOrgId: SF_ORG, direction: 'import', objects: ['Account'], fieldMap: { Account: ['Name', 'My__c'] }, conflictWinner: 'salesforce' }))
   })
 })
 

@@ -5,6 +5,7 @@ import { useSfSync } from '@/lib/hooks/useSfSync'
 import type { SyncObject } from '@/lib/crm/sf-sync/ids'
 import {
   parseDryCounts,
+  parseMissingFields,
   stopReasonText,
   toggleField,
   toggleObject,
@@ -233,9 +234,11 @@ function DryRunStatus({ run, stale }: { run: ReturnType<typeof useSfSync>['lastR
       run.state === 'done'
         ? '前回の予行の結果を読み取れませんでした。もう一度実行してください。'
         : stopReasonText(run.state === 'queued' || run.state === 'running' ? 'heartbeat_lost' : run.stop_reason)
+    const missing = run.state === 'stopped' && run.stop_reason === 'field_missing' ? parseMissingFields(run.counts) : []
     return (
       <p data-testid="crm-sf-dry-stopped" className="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-gray-700">
         {text}
+        {missing.length > 0 && <span className="mt-1 block font-mono">{missing.join('・')}</span>}
       </p>
     )
   }
