@@ -7,7 +7,7 @@
  * - トークンはヘッダーにだけ入れ、URL・エラー文・ログに出さない。
  */
 import { parseInstanceUrl } from '@/lib/crm/sf/loginHost'
-import type { DescribeField } from './fields'
+import type { DescribeField, PicklistValue } from './fields'
 
 export const SF_API_VERSION = 'v62.0'
 const TIMEOUT_MS = 20_000
@@ -80,6 +80,17 @@ async function getJson(deps: SfRestDeps, conn: SfRestConn, base: string, pathAnd
   throw new SfRestError('bad_response', s)
 }
 
+/** 選択肢。active（真偽）・value・label（文字列）が揃ったものだけ。形の違うものは捨てる */
+function readPicklist(raw: unknown[]): PicklistValue[] {
+  const out: PicklistValue[] = []
+  for (const p of raw) {
+    if (!p || typeof p !== 'object') continue
+    const { active, value, label } = p as Record<string, unknown>
+    if (typeof active === 'boolean' && typeof value === 'string' && typeof label === 'string') out.push({ active, value, label })
+  }
+  return out
+}
+
 export async function describeSobject(deps: SfRestDeps, conn: SfRestConn, sobject: string): Promise<DescribeField[]> {
   assertApiName(sobject)
   const body = await getJson(deps, conn, baseOf(conn), `/services/data/${SF_API_VERSION}/sobjects/${sobject}/describe`)
@@ -87,9 +98,11 @@ export async function describeSobject(deps: SfRestDeps, conn: SfRestConn, sobjec
   const out: DescribeField[] = []
   for (const f of fields) {
     if (!f || typeof f !== 'object') continue
-    const { name, label, type } = f as Record<string, unknown>
+    const { name, label, type, picklistValues } = f as Record<string, unknown>
     if (typeof name === 'string' && typeof label === 'string' && typeof type === 'string' && API_NAME_RE.test(name)) {
-      out.push({ name, label, type })
+      const field: DescribeField = { name, label, type }
+      if (Array.isArray(picklistValues)) field.picklistValues = readPicklist(picklistValues)
+      out.push(field)
     }
   }
   return out

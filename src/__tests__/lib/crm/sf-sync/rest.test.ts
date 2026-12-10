@@ -37,11 +37,44 @@ describe('buildSelectSoql', () => {
 })
 
 describe('describeSobject', () => {
-  it('項目名・ラベル・種類だけを返す', async () => {
-    const d = deps(() => res(200, { name: 'Account', fields: [{ name: 'Name', label: '取引先名', type: 'string', length: 255, picklistValues: [{ value: 'x' }] }, { name: 'Bad', label: 1 }] }))
+  it('項目名・ラベル・種類を返す（長さなど、ほかの値は持たない）', async () => {
+    const d = deps(() => res(200, { name: 'Account', fields: [{ name: 'Name', label: '取引先名', type: 'string', length: 255 }, { name: 'Bad', label: 1 }] }))
     const out = await describeSobject(d, conn, 'Account')
     expect(out).toEqual([{ name: 'Name', label: '取引先名', type: 'string' }])
     expect(d.calls[0].url).toBe('https://example.my.salesforce.com/services/data/v62.0/sobjects/Account/describe')
+  })
+})
+
+describe('describeSobject の選択肢（picklistValues）', () => {
+  it('active・value・label を型を確かめて読む。形の違うものは捨てる', async () => {
+    const d = deps(() =>
+      res(200, {
+        fields: [
+          {
+            name: 'Industry',
+            label: '業種',
+            type: 'picklist',
+            picklistValues: [
+              { active: true, value: 'IT', label: 'IT業' },
+              { active: false, value: 'Old', label: '旧' },
+              { active: true, value: 'NoLabel' },
+              { value: 'NoActive', label: 'x' },
+              { active: 'true', value: 'Str', label: 'x' },
+              null,
+            ],
+          },
+          { name: 'Name', label: '名', type: 'string', picklistValues: [] },
+          { name: 'Plain', label: '素', type: 'string' },
+        ],
+      }),
+    )
+    const out = await describeSobject(d, conn, 'Account')
+    expect(out[0].picklistValues).toEqual([
+      { active: true, value: 'IT', label: 'IT業' },
+      { active: false, value: 'Old', label: '旧' },
+    ])
+    expect(out[1].picklistValues).toEqual([])
+    expect('picklistValues' in out[2]).toBe(false)
   })
 })
 

@@ -77,7 +77,10 @@ export function planFields(sobject: SyncObject, selected: readonly string[], def
   return out
 }
 
-export type DescribeField = { name: string; label: string; type: string }
+/** describe の選択肢 1 件。active が false のものは、いま選べない値 */
+export type PicklistValue = { active: boolean; value: string; label: string }
+
+export type DescribeField = { name: string; label: string; type: string; picklistValues?: PicklistValue[] }
 
 export type CatalogField = {
   name: string
