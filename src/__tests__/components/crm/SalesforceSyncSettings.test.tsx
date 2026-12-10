@@ -1,0 +1,186 @@
+import React from 'react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import type { UseSfSyncResult } from '@/lib/hooks/useSfSync'
+import { defaultSettings } from '@/lib/crm/sf-sync/view'
+import type { CatalogField } from '@/lib/crm/sf-sync/fields'
+
+const mocks = vi.hoisted(() => ({ hook: null as unknown as UseSfSyncResult }))
+vi.mock('@/lib/hooks/useSfSync', () => ({ useSfSync: () => mocks.hook }))
+
+import { SalesforceSyncSettings } from '@/components/crm/SalesforceSyncSettings'
+
+const f = (name: string, label: string, over: Partial<CatalogField> = {}): CatalogField => ({
+  name, label, type: 'string', selectable: true, required: false, mapping: 'standard', defaultSelected: true, ...over,
+})
+const catalogs = {
+  Account: [f('Name', '取引先名', { required: true }), f('Phone', '電話'), f('Weird__c', '謎の項目', { selectable: false, mapping: null, defaultSelected: false })],
+  Contact: [f('LastName', '姓', { required: true }), f('Email', 'メール')],
+}
+
+const obj = { sfTotal: 10, checked: 10, truncated: false, create: 3, rewrite: 4, csvRewrite: 1, same: 2, deleted: 0, unmappable: 1, ownerUnmapped: 0, unresolvedRefs: 0 }
+const doneRun = (over: Record<string, unknown> = {}) => ({
+  id: 'r1', mode: 'dry' as const, state: 'done' as const, started_at: null, finished_at: '2026-12-10T10:00:00+09:00', stop_reason: null, created_at: 'x',
+  counts: {
+    mode: 'dry', ...obj, byObject: { Account: obj },
+    samples: [{ object: 'Account', sfId: '001000000000001AAA', kind: 'unmappable', reason: 'required_empty' }],
+    users: { matched: 2, unmatchedSf: 1, unmatchedMembers: 0, ambiguous: 0 },
+    ...over,
+  },
+})
+
+function hook(over: Partial<UseSfSyncResult> = {}): UseSfSyncResult {
+  return {
+    settings: null,
+    effective: defaultSettings(catalogs),
+    catalogs,
+    fieldsPending: false,
+    fieldsError: null,
+    reloadFields: vi.fn(),
+    isPending: false,
+    isError: false,
+    lastRun: null,
+    running: false,
+    saveSettings: vi.fn(async () => {}),
+    startDryRun: vi.fn(async () => {}),
+    ...over,
+  }
+}
+
+beforeEach(() => {
+  mocks.hook = hook()
+})
+
+describe('向き', () => {
+  it('「取り込みだけ」だけ選べる。書き出し・双方向は選べない', () => {
+    render(<SalesforceSyncSettings spaceId="s" />)
+    expect(screen.getByLabelText(/取り込みだけ/)).toBeChecked()
+    expect(screen.getByLabelText(/書き出しだけ/)).toBeDisabled()
+    expect(screen.getByLabelText(/双方向/)).toBeDisabled()
+  })
+})
+
+describe('対象と項目', () => {
+  it('取引先・責任者を選べる。外すとすぐ保存の関数を呼ぶ（保存ボタンは無い）', () => {
+    render(<SalesforceSyncSettings spaceId="s" />)
+    fireEvent.click(screen.getByLabelText('責任者'))
+    const saved = (mocks.hook.saveSettings as ReturnType<typeof vi.fn>).mock.calls[0][0]
+    expect(saved.objects).toEqual(['Account'])
+    expect(screen.queryByRole('button', { name: /^保存/ })).toBeNull()
+  })
+
+  it('項目のチェックを外すとすぐ保存する。必須と選べない項目は触れない', () => {
+    render(<SalesforceSyncSettings spaceId="s" />)
+    const account = screen.getByTestId('crm-sf-fields-Account')
+    expect(within(account).getByLabelText('取引先名')).toBeDisabled()
+    expect(within(account).getByLabelText('取引先名')).toBeChecked()
+    expect(within(account).getByLabelText(/謎の項目/)).toBeDisabled()
+    expect(within(account).getByLabelText(/謎の項目/)).not.toBeChecked()
+    fireEvent.click(within(account).getByLabelText('電話'))
+    const saved = (mocks.hook.saveSettings as ReturnType<typeof vi.fn>).mock.calls[0][0]
+    expect(saved.fieldMap.Account).toEqual(['Name'])
+  })
+
+  it('選んでいない対象の項目は出さない', () => {
+    mocks.hook = hook({ effective: { ...defaultSettings(catalogs), objects: ['Account'], fieldMap: { Account: ['Name'] } } })
+    render(<SalesforceSyncSettings spaceId="s" />)
+    expect(screen.queryByTestId('crm-sf-fields-Contact')).toBeNull()
+  })
+
+  it('保存が失敗したら理由を出す', async () => {
+    mocks.hook = hook({ saveSettings: vi.fn(async () => { throw new Error('forbidden') }) })
+    render(<SalesforceSyncSettings spaceId="s" />)
+    fireEvent.click(screen.getByLabelText('責任者'))
+    expect(await screen.findByRole('alert')).toHaveTextContent('権限')
+  })
+
+  it('項目の一覧が取れないときは理由と読み直しを出す', () => {
+    const reloadFields = vi.fn()
+    mocks.hook = hook({ catalogs: null, fieldsError: 'needs_reauth', reloadFields })
+    render(<SalesforceSyncSettings spaceId="s" />)
+    expect(screen.getByTestId('crm-sf-fields-error')).toHaveTextContent('つなぎ直')
+    fireEvent.click(screen.getByRole('button', { name: '読み込み直す' }))
+    expect(reloadFields).toHaveBeenCalled()
+  })
+
+  it('一覧を読み込んでいる間は仮の表示', () => {
+    mocks.hook = hook({ catalogs: null, fieldsPending: true })
+    render(<SalesforceSyncSettings spaceId="s" />)
+    expect(screen.getByTestId('crm-sf-fields-loading')).toBeInTheDocument()
+  })
+})
+
+describe('予行', () => {
+  it('押すと始める。何も書き換えない旨を添える', async () => {
+    render(<SalesforceSyncSettings spaceId="s" />)
+    expect(screen.getByText(/予行では、データは何も変わりません/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '予行を実行' }))
+    await waitFor(() => expect(mocks.hook.startDryRun).toHaveBeenCalled())
+  })
+
+  it('動いている間は押せず、「調べています」を出す', () => {
+    mocks.hook = hook({ running: true, lastRun: { ...doneRun(), state: 'running', counts: {} } })
+    render(<SalesforceSyncSettings spaceId="s" />)
+    expect(screen.getByRole('button', { name: /予行を実行/ })).toBeDisabled()
+    expect(screen.getByTestId('crm-sf-dry-running')).toBeInTheDocument()
+  })
+
+  it('すでに実行中（already_running）の失敗は、実行中と伝える', async () => {
+    mocks.hook = hook({ startDryRun: vi.fn(async () => { throw new Error('already_running') }) })
+    render(<SalesforceSyncSettings spaceId="s" />)
+    fireEvent.click(screen.getByRole('button', { name: '予行を実行' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('実行中')
+  })
+
+  it('結果: 作る N・書き換える M（うち CSV）・写せない K・SF の総数', () => {
+    mocks.hook = hook({ lastRun: doneRun() })
+    render(<SalesforceSyncSettings spaceId="s" />)
+    const r = screen.getByTestId('crm-sf-dry-result')
+    expect(r).toHaveTextContent('作る 3 件')
+    expect(r).toHaveTextContent('書き換える 4 件')
+    expect(r).toHaveTextContent('うち CSV で取り込んだ行 1 件')
+    expect(r).toHaveTextContent('写せない 1 件')
+    expect(r).toHaveTextContent('Salesforce の総数 10 件')
+  })
+
+  it('2,000 行を超えたら「調べた 2,000 行の結果」と総数を出す', () => {
+    const big = { ...obj, sfTotal: 5000, checked: 2000, truncated: true }
+    mocks.hook = hook({ lastRun: doneRun({ ...big, byObject: { Account: big } }) })
+    render(<SalesforceSyncSettings spaceId="s" />)
+    const r = screen.getByTestId('crm-sf-dry-result')
+    expect(r).toHaveTextContent('調べた 2,000 行の結果')
+    expect(r).toHaveTextContent('Salesforce の総数 5,000 件')
+  })
+
+  it('担当者の自動対応の件数を出す（メールアドレスは出さない）', () => {
+    mocks.hook = hook({ lastRun: doneRun({ users: { matched: 2, unmatchedSf: 1, unmatchedMembers: 3, ambiguous: 1, email: 'a@example.com' } }) })
+    const { container } = render(<SalesforceSyncSettings spaceId="s" />)
+    const r = screen.getByTestId('crm-sf-dry-result')
+    expect(r).toHaveTextContent('一致 2 人')
+    expect(r).toHaveTextContent('Salesforce だけにいる人 1 人')
+    expect(container.textContent).not.toContain('@')
+  })
+
+  it('止まった予行は理由を文言で出す。件数は出さない', () => {
+    mocks.hook = hook({ lastRun: { ...doneRun(), state: 'stopped', stop_reason: 'needs_reauth', counts: {} } })
+    render(<SalesforceSyncSettings spaceId="s" />)
+    expect(screen.getByTestId('crm-sf-dry-stopped')).toHaveTextContent('つなぎ直')
+    expect(screen.queryByTestId('crm-sf-dry-result')).toBeNull()
+  })
+
+  it('壊れた counts は結果を出さずに案内する', () => {
+    mocks.hook = hook({ lastRun: { ...doneRun(), counts: { create: 'x' } } })
+    render(<SalesforceSyncSettings spaceId="s" />)
+    expect(screen.queryByTestId('crm-sf-dry-result')).toBeNull()
+    expect(screen.getByTestId('crm-sf-dry-stopped')).toBeInTheDocument()
+  })
+
+  it('読み込み中・読み込み失敗の表示', () => {
+    mocks.hook = hook({ isPending: true })
+    const { rerender } = render(<SalesforceSyncSettings spaceId="s" />)
+    expect(screen.getByTestId('crm-sf-sync-loading')).toBeInTheDocument()
+    mocks.hook = hook({ isError: true })
+    rerender(<SalesforceSyncSettings spaceId="s" />)
+    expect(screen.getByTestId('crm-sf-sync-error')).toBeInTheDocument()
+  })
+})

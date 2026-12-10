@@ -19,6 +19,11 @@ vi.mock('next/navigation', () => ({
   usePathname: () => '/org-1/project/space-1/settings',
 }))
 
+// 同期の設定の欄は自分のテストで見る。ここでは QueryClient なしで描けるよう差し替える
+vi.mock('@/components/crm/SalesforceSyncSettings', () => ({
+  SalesforceSyncSettings: ({ spaceId }: { spaceId: string }) => <div data-testid="sync-settings-stub">{spaceId}</div>,
+}))
+
 import { SalesforceConnectionSettings } from '@/components/crm/SalesforceConnectionSettings'
 
 const SPACE = 'space-1'
@@ -97,6 +102,18 @@ describe('つないでいるとき', () => {
     expect(screen.getByText('00D000000000001AAA')).toBeInTheDocument()
     expect(screen.getByText('https://acme.my.salesforce.com')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Salesforce につなぐ' })).toBeNull()
+  })
+
+  it('つながっていて有効なときだけ、取り込みの設定の欄を出す（つないでいない・つなぎ直しが要るときは出さない）', () => {
+    mocks.hook = hook({ connection: active })
+    const { rerender } = render(<SalesforceConnectionSettings spaceId={SPACE} canWrite navigate={vi.fn()} />)
+    expect(screen.getByTestId('sync-settings-stub')).toHaveTextContent(SPACE)
+    mocks.hook = hook({ connection: { ...active, status: 'needs_reauth', last_error_code: 'invalid_grant' } })
+    rerender(<SalesforceConnectionSettings spaceId={SPACE} canWrite navigate={vi.fn()} />)
+    expect(screen.queryByTestId('sync-settings-stub')).toBeNull()
+    mocks.hook = hook({ connection: null })
+    rerender(<SalesforceConnectionSettings spaceId={SPACE} canWrite navigate={vi.fn()} />)
+    expect(screen.queryByTestId('sync-settings-stub')).toBeNull()
   })
 
   it('切断はその場で確かめてから送る。やめると送らない', async () => {

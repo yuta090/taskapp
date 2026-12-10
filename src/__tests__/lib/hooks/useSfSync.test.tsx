@@ -149,11 +149,11 @@ describe('useSfSync の予行', () => {
   it('設定が未保存なら先に既定を保存してから始め、押した瞬間に「待っている」を出す', async () => {
     // 本物ではサーバーが記録を作ってから 202 を返す。読み直しで消えないよう、記録のある状態を真似る
     const db: Db = { settings: null, run: null }
-    const { result, calls, qc } = setup(db, (path, body) => {
+    const { result, calls, qc } = setup(db, (path) => {
       if (path.endsWith('/dry-run')) {
         db.run = { id: 'run-1', mode: 'dry', state: 'queued', counts: {}, stop_reason: null, created_at: 'x', started_at: null, finished_at: null }
       }
-      return okFetch(path, body)
+      return okFetch(path)
     })
     await waitFor(() => expect(result.current.catalogs).not.toBeNull())
     await act(async () => {
