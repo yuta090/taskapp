@@ -17,6 +17,7 @@
 --
 -- 権限（2 表とも）:
 --   crm_attach を通す（RLS・標準の 4 ポリシー・mfa・crm_touch・change_log）。読めるのは CRM を読める人（app_can_read_crm）。
+--   ただし runs の change_log は、心拍（heartbeat_at だけの更新）を控えない（節 2）。
 --   authenticated には select だけを列指定で grant する（insert / update / delete は grant しないので書けない）。
 --   書くのは、設定は rpc_crm_sf_save_settings（definer・authenticated が呼ぶ）、runs は service role のルートだけ。
 --   Realtime の publication には入れない。
@@ -26,7 +27,7 @@
 -- 不可逆な点: なし。
 -- ロールバック:
 --   drop function if exists public.rpc_crm_sf_save_settings(uuid, text, jsonb, jsonb, text);
---   drop table if exists public.crm_sf_sync_runs;
+--   drop table if exists public.crm_sf_sync_runs;   （change_log_capture_update のトリガーも表と一緒に消える）
 --   drop table if exists public.crm_sf_sync_settings;
 -- =============================================================================
 
@@ -141,6 +142,22 @@ create index if not exists crm_sf_sync_runs_space_created_idx
   on public.crm_sf_sync_runs (space_id, created_at desc);
 
 select public.crm_attach('public.crm_sf_sync_runs'::regclass, 'manage');
+
+-- change_log: 心拍（heartbeat_at だけの更新）は控えない。
+--   予行は SF を呼ぶたびに心拍を打つので、そのまま控えると 1 回の予行で change_log が数十行増える。
+--   始まり（insert）・状態や結果が変わった更新・削除は、これまでどおり控える（誰が予行を押したかの記録になる）。
+--   crm_attach が付けた change_log_capture（insert / update / delete）を、insert / delete だけに絞り直し、
+--   update は heartbeat_at と updated_at 以外が変わったときだけ動く別のトリガーにする。
+--   どちらも change_log_capture 関数を呼ぶので、crm_assert_catalog の「change_log_capture のトリガーがある」を満たす。
+--   データの行（crm_accounts など）の change_log とは別の表で、予行はそちらへ何も書かない。
+create or replace trigger change_log_capture
+  after insert or delete on public.crm_sf_sync_runs
+  for each row execute function public.change_log_capture('id');
+create or replace trigger change_log_capture_update
+  after update on public.crm_sf_sync_runs
+  for each row
+  when ((to_jsonb(old) - 'heartbeat_at' - 'updated_at') is distinct from (to_jsonb(new) - 'heartbeat_at' - 'updated_at'))
+  execute function public.change_log_capture('id');
 
 grant select (id, space_id, org_id, mode, state, heartbeat_at, started_at, finished_at, fingerprint,
               sf_org_id, conn_id, counts, stop_reason, requested_by, created_at, updated_at, updated_by)

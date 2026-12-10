@@ -2,7 +2,8 @@
  * 予行（dry run）。SF を読み、ローカルと比べて件数だけを crm_sf_sync_runs に残す。
  *
  * 守ること（裁定: .claude/handoffs/crm/pr21-sf-import-decision.md の 21a）
- * - 書くのは crm_sf_sync_runs の update だけ。crm_ のデータの行・change_log は一切書かない
+ * - 書くのは crm_sf_sync_runs の update だけ。crm_ のデータの行（取引先・責任者など）と、そのデータ行の change_log は一切書かない
+ *   （runs 自身の change_log は、状態・結果の変化だけが残り、心拍は残らない。DB のトリガーで絞っている）
  *   （`DryRunRepo` に書き込み口を run の更新しか持たせていない。supabase 版は spy のテストで固定）。
  * - mode が dry 以外・向きが取り込み以外は動かさない（21a は取り込みの予行だけ）。
  * - 結果にメール・名前などの値を入れない（件数・項目名・理由コードだけ）。

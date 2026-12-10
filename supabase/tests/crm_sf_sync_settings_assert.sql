@@ -338,6 +338,21 @@ select test.check('run_finish', test.as('service_role', null, format('update pub
 select test.check('run_after_done_ok', test.as('service_role', null, test.q_run(:'S1')), 'rows:1');
 select test.check('run_abandoned_frees', test.as('service_role', null, format('update public.crm_sf_sync_runs set state = ''abandoned'' where space_id = %L and state = ''queued''', :'S1')), 'rows:1');
 select test.check('run_after_abandoned_ok', test.pg('select test.rolled_back(' || quote_literal(test.q_run(:'S1')) || ')'), 'ok');
+-- change_log: 予行が書くのは runs だけ。データの行（crm_accounts など）の change_log は増えない。
+--   runs 自身の「始まった・状態が変わった・結果が入った」は控えるが、心拍（heartbeat_at だけの更新）は控えない
+select count(*) as cl_runs0 from public.change_log where table_name = 'crm_sf_sync_runs' \gset
+select count(*) as cl_data0 from public.change_log where table_name in ('crm_accounts', 'crm_contacts') \gset
+select test.check('cl_run_insert', test.as('service_role', null, test.q_run(:'S1')), 'rows:1');
+select test.check('cl_run_insert_logged', (select (count(*) - :cl_runs0)::text from public.change_log where table_name = 'crm_sf_sync_runs'), '1');
+select test.check('cl_run_heartbeat', test.as('service_role', null, format('update public.crm_sf_sync_runs set heartbeat_at = now() + interval ''1 minute'' where space_id = %L and state = ''queued''', :'S1')), 'rows:1');
+select test.check('cl_run_heartbeat_not_logged', (select (count(*) - :cl_runs0)::text from public.change_log where table_name = 'crm_sf_sync_runs'), '1');
+select test.check('cl_run_state', test.as('service_role', null, format('update public.crm_sf_sync_runs set state = ''running'', heartbeat_at = now() + interval ''2 minute'' where space_id = %L and state = ''queued''', :'S1')), 'rows:1');
+select test.check('cl_run_state_logged', (select (count(*) - :cl_runs0)::text from public.change_log where table_name = 'crm_sf_sync_runs'), '2');
+select test.check('cl_run_finish', test.as('service_role', null, format('update public.crm_sf_sync_runs set state = ''done'', finished_at = now(), counts = ''{"create":1}'' where space_id = %L and state = ''running''', :'S1')), 'rows:1');
+select test.check('cl_run_finish_logged', (select (count(*) - :cl_runs0)::text from public.change_log where table_name = 'crm_sf_sync_runs'), '3');
+select test.check('cl_data_rows_untouched', (select (count(*) - :cl_data0)::text from public.change_log where table_name in ('crm_accounts', 'crm_contacts')), '0');
+select test.check('cl_runs_has_capture_trigger', (select count(*)::text from pg_trigger g join pg_proc f on f.oid = g.tgfoid
+  where g.tgrelid = 'public.crm_sf_sync_runs'::regclass and not g.tgisinternal and f.proname = 'change_log_capture'), '2');
 -- 制約
 select test.check('run_ck_mode',  test.as('service_role', null, test.q_run(:'S2', 'x', 'done')), 'error:23514');
 select test.check('run_ck_state', test.as('service_role', null, test.q_run(:'S2', 'dry', 'x')), 'error:23514');
