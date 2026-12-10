@@ -381,14 +381,22 @@ async function toNeedsReauth(
     await release()
     return { ok: false, code: 'temporary' }
   }
-  // 知らせの世代は「needs_reauth になった時刻」。更新後の行を読み直して渡す（読み直せなければ、次の呼び出しで知らせる）
+  await notifyAfterTransition(repo, row, deps, code)
+  return { ok: false, code: 'needs_reauth' }
+}
+
+/**
+ * needs_reauth へ遷移させたあとの知らせ。知らせの世代は「needs_reauth になった時刻」で、どの経路でも
+ * 遷移後の行を読み直して渡す（遷移前の行を渡すと世代が経路ごとに変わり、同じ認証切れの知らせが重複する）。
+ * 読み直せなければ、次の呼び出しで（行は needs_reauth なので）知らせる
+ */
+async function notifyAfterTransition(repo: SfConnRepo, row: SfConnRow, deps: SfDeps, code: string): Promise<void> {
   try {
     const fresh = await repo.read(row.spaceId)
     if (fresh && fresh.connId === row.connId && fresh.status === 'needs_reauth') await notifyNeedsReauth(deps, fresh, fresh.lastErrorCode ?? code)
   } catch {
     // 読み直しの失敗で結果を変えない
   }
-  return { ok: false, code: 'needs_reauth' }
 }
 
 async function notifyNeedsReauth(deps: SfDeps, row: SfConnRow, code: string): Promise<void> {
@@ -535,11 +543,7 @@ export async function getSfAccessToken(repo: SfConnRepo, spaceId: string, deps: 
   {
     const saved = await replaceRotatedToken(repo, row, owner, rotated, deps)
     if (saved === 'reauth') {
-      try {
-        await deps.onNeedsReauth?.(row, 'rotation_save_failed')
-      } catch {
-        // 知らせの失敗で結果を変えない
-      }
+      await notifyAfterTransition(repo, row, deps, 'rotation_save_failed')
       return { ok: false, code: 'needs_reauth' }
     }
     if (saved !== 'saved') return { ok: false, code: 'temporary' }

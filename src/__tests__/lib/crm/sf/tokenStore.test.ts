@@ -926,6 +926,19 @@ describe('getSfAccessToken', () => {
       expect(onNeedsReauth).toHaveBeenCalledWith(expect.anything(), 'rotation_save_failed')
     })
 
+    it('rotation_save_failed の知らせにも、更新後の行（needs_reauth の時刻つき）を渡す。次の呼び出しで渡す行と同じ世代になる', async () => {
+      const repo = memRepo(row())
+      repo.replaceError = 'error'
+      const onNeedsReauth = vi.fn()
+      await getSfAccessToken(repo, SPACE, deps(rotatedFetch() as unknown as typeof fetch, { onNeedsReauth }))
+      await getSfAccessToken(repo, SPACE, deps(vi.fn() as unknown as typeof fetch, { onNeedsReauth }))
+      expect(onNeedsReauth).toHaveBeenCalledTimes(2)
+      const [first, second] = onNeedsReauth.mock.calls.map((c) => c[0] as SfConnRow)
+      expect(first).toMatchObject({ status: 'needs_reauth', needsReauthAt: NEEDS_AT })
+      expect(first.needsReauthAt).toBe(second.needsReauthAt)
+      expect(first.tokenVersion).toBe(second.tokenVersion)
+    })
+
     it('保存が 0 件でも同じ（行は同じ世代のまま）', async () => {
       const repo = memRepo(row())
       repo.replaceToken = async () => ({ count: 0, error: null })
@@ -988,7 +1001,8 @@ describe('getSfAccessToken', () => {
       expect(repo.rows.get(SPACE)?.refreshTokenEncrypted).toBe('enc:old-rt')
       expect(repo.rows.get(SPACE)?.lastErrorCode).toBe('rotation_save_failed')
       expect(revokedTokens(f)).toEqual(['rt2'])
-      expect(reads).toBe(1) // 行を読むのは最初の 1 回だけ。保存の失敗後に読み直さない
+      // 最初の 1 回のほかは、締めたあとに知らせの世代（needs_reauth の時刻）を得る読み直しだけ。締める前には読み直さない
+      expect(reads).toBe(2)
     })
 
     it('差し替えが先にコミットされていた（応答だけ失われた）ときは、needs_reauth を当てても 0 件で、読み直して保存済みと分かり revoke しない', async () => {

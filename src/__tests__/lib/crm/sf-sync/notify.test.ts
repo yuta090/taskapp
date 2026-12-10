@@ -119,6 +119,15 @@ describe('onNeedsReauth', () => {
     expect(keys[0]).toBe(`crm_sf_needs_reauth:${SPACE}:${CONN}:t${Date.parse('2026-12-10T01:00:00.000Z')}`)
   })
 
+  it('同じ認証切れなら、どの経路から渡された行でも dedupe_key は 1 つだけ（時刻が同じ行）', async () => {
+    const a = fakeAdmin(tables())
+    const n = createSfNotifier(a.client)
+    const at = '2026-12-10T01:00:00.000Z'
+    await n.onNeedsReauth(row({ needsReauthAt: at, lastErrorCode: 'rotation_save_failed' }), 'rotation_save_failed')
+    await n.onNeedsReauth(row({ needsReauthAt: at, lastErrorCode: 'rotation_save_failed', tokenVersion: 9 }), 'rotation_save_failed')
+    expect(new Set(a.upserts.flatMap((u) => u.rows.map((r) => r.dedupe_key))).size).toBe(1)
+  })
+
   it('保存に失敗したら、次の呼び出しでもう一度入れる。入ったあとは同じプロセスでは DB を触らない', async () => {
     const ctl = { upsertError: true }
     const a = fakeAdmin(tables(), ctl)
