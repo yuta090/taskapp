@@ -1,0 +1,133 @@
+import { describe, expect, it } from 'vitest'
+import {
+  defaultSettings,
+  parseDryCounts,
+  stopReasonText,
+  toggleField,
+  toggleObject,
+  type SyncSettingsView,
+} from '@/lib/crm/sf-sync/view'
+import type { CatalogField } from '@/lib/crm/sf-sync/fields'
+
+const f = (name: string, over: Partial<CatalogField> = {}): CatalogField => ({
+  name,
+  label: name,
+  type: 'string',
+  selectable: true,
+  required: false,
+  mapping: 'standard',
+  defaultSelected: true,
+  ...over,
+})
+
+const catalog = {
+  Account: [f('Name', { required: true }), f('Phone'), f('Weird__c', { selectable: false, mapping: null, defaultSelected: false })],
+  Contact: [f('LastName', { required: true }), f('Email')],
+}
+
+describe('defaultSettings', () => {
+  it('取り込みだけ・取引先と責任者・既定で選ぶ項目（選べない項目は外す）', () => {
+    expect(defaultSettings(catalog)).toEqual({
+      direction: 'import',
+      objects: ['Account', 'Contact'],
+      fieldMap: { Account: ['Name', 'Phone'], Contact: ['LastName', 'Email'] },
+      conflictWinner: 'salesforce',
+    })
+  })
+
+  it('項目の一覧がまだ無ければ、必須の項目だけ', () => {
+    expect(defaultSettings(null).fieldMap).toEqual({ Account: ['Name'], Contact: ['LastName'] })
+  })
+})
+
+describe('toggleObject', () => {
+  const base: SyncSettingsView = defaultSettings(catalog)
+
+  it('外すと対象と項目の対応から消える', () => {
+    const next = toggleObject(base, 'Contact', catalog)
+    expect(next.objects).toEqual(['Account'])
+    expect(next.fieldMap.Contact).toBeUndefined()
+  })
+
+  it('最後の 1 つは外せない（変えない）', () => {
+    const one = toggleObject(base, 'Contact', catalog)
+    expect(toggleObject(one, 'Account', catalog)).toBe(one)
+  })
+
+  it('足すと、既定の項目つきで戻る。並びは取引先→責任者', () => {
+    const one = toggleObject(base, 'Account', catalog)
+    const back = toggleObject(one, 'Account', catalog)
+    expect(back.objects).toEqual(['Account', 'Contact'])
+    expect(back.fieldMap.Account).toEqual(['Name', 'Phone'])
+  })
+})
+
+describe('toggleField', () => {
+  const base = defaultSettings(catalog)
+
+  it('選んでいる項目を外す・外した項目を足す', () => {
+    const off = toggleField(base, 'Account', 'Phone', catalog)
+    expect(off.fieldMap.Account).toEqual(['Name'])
+    expect(toggleField(off, 'Account', 'Phone', catalog).fieldMap.Account).toEqual(['Name', 'Phone'])
+  })
+
+  it('必須の項目と、選べない項目は変えない', () => {
+    expect(toggleField(base, 'Account', 'Name', catalog)).toBe(base)
+    expect(toggleField(base, 'Account', 'Weird__c', catalog)).toBe(base)
+    expect(toggleField(base, 'Account', 'Unknown', catalog)).toBe(base)
+  })
+
+  it('選んでいない対象の項目は変えない', () => {
+    const one = toggleObject(base, 'Contact', catalog)
+    expect(toggleField(one, 'Contact', 'Email', catalog)).toBe(one)
+  })
+})
+
+describe('parseDryCounts', () => {
+  const obj = { sfTotal: 10, checked: 10, truncated: false, create: 3, rewrite: 4, csvRewrite: 1, same: 2, deleted: 0, unmappable: 1, ownerUnmapped: 0, unresolvedRefs: 0 }
+  const counts = {
+    mode: 'dry',
+    ...obj,
+    byObject: { Account: obj },
+    samples: [{ object: 'Account', sfId: '001000000000001AAA', kind: 'unmappable', reason: 'required_empty' }],
+    users: { matched: 2, unmatchedSf: 1, unmatchedMembers: 0, ambiguous: 0 },
+  }
+
+  it('件数・オブジェクト別・担当者の対応・見本を取り出す', () => {
+    const r = parseDryCounts(counts)
+    expect(r?.total).toEqual(obj)
+    expect(r?.byObject.Account).toEqual(obj)
+    expect(r?.users).toEqual({ matched: 2, unmatchedSf: 1, unmatchedMembers: 0, ambiguous: 0 })
+    expect(r?.samples).toHaveLength(1)
+  })
+
+  it('形が違う・空なら null（壊れた値を画面に出さない）', () => {
+    expect(parseDryCounts(null)).toBeNull()
+    expect(parseDryCounts({})).toBeNull()
+    expect(parseDryCounts({ ...counts, create: 'x' })).toBeNull()
+  })
+
+  it('メールアドレスのような余計な値は拾わない', () => {
+    const r = parseDryCounts({ ...counts, users: { ...counts.users, email: 'a@example.com' }, extra: 'a@example.com' })
+    expect(JSON.stringify(r)).not.toContain('a@example.com')
+  })
+
+  it('users や見本が無くても読める', () => {
+    const { users: _u, samples: _s, ...rest } = counts
+    void _u
+    void _s
+    const r = parseDryCounts(rest)
+    expect(r?.users).toBeNull()
+    expect(r?.samples).toEqual([])
+  })
+})
+
+describe('stopReasonText', () => {
+  it('分かっている理由は文言にし、知らない理由は一般の文言', () => {
+    expect(stopReasonText('needs_reauth')).toContain('つなぎ直')
+    expect(stopReasonText('sf_rate_limited')).toContain('Salesforce')
+    expect(stopReasonText('too_many_local_rows')).toContain('10 万')
+    expect(stopReasonText('something_new')).toContain('止まりました')
+    expect(stopReasonText(null)).toContain('止まりました')
+  })
+})
