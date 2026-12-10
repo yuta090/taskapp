@@ -61,20 +61,35 @@ function customPlan(name: string, defs: readonly CustomFieldDefShape[]): FieldPl
   return { sf: name, kind: 'custom', column: def.api_name, label: def.label, type: 'text', customKey: def.api_name, def }
 }
 
-/** 選ばれた SF の項目名を、同期の計画にする。計画にできない名前は外す。並びは選んだ順（重複は先の 1 つ） */
+/**
+ * 選ばれた SF の項目名を、同期の計画にする。計画にできない名前は外す。並びは選んだ順（重複は先の 1 つ）。
+ * 名前の大文字小文字は区別しない（保存時の綴りの揺れを吸収する）。実際に SOQL へ書く名前は、
+ * describe が返した正規の API 名にそろえる（canonicalizePlans）
+ */
 export function planFields(sobject: SyncObject, selected: readonly string[], defs: readonly CustomFieldDefShape[]): FieldPlan[] {
-  const standard = standardIndex(sobject)
+  const standard = new Map<string, FieldPlan>()
+  for (const [name, plan] of standardIndex(sobject)) standard.set(name.toLowerCase(), plan)
   const seen = new Set<string>()
   const out: FieldPlan[] = []
   for (const name of selected) {
     const key = name.toLowerCase()
     if (seen.has(key)) continue
-    const plan = standard.get(name) ?? (name.endsWith('__c') ? customPlan(name, defs) : null)
+    const plan = standard.get(key) ?? (key.endsWith('__c') ? customPlan(name, defs) : null)
     if (!plan) continue
     seen.add(key)
-    out.push(plan.kind === 'custom' ? plan : { ...plan, sf: name })
+    out.push(plan)
   }
   return out
+}
+
+/**
+ * 計画の sf を、describe が返した正規の API 名にそろえる。SOQL の SELECT・値の取り出し（SF は JSON のキーを正規名で返す）・
+ * 指紋が、保存時の綴りに左右されないようにする。describe に無い名前はそのまま残す（解決できるかは呼び出し側が別に確かめる）
+ */
+export function canonicalizePlans(plans: readonly FieldPlan[], describedNames: readonly string[]): FieldPlan[] {
+  const canonical = new Map<string, string>()
+  for (const n of describedNames) canonical.set(n.toLowerCase(), n)
+  return plans.map((p) => ({ ...p, sf: canonical.get(p.sf.toLowerCase()) ?? p.sf }))
 }
 
 /** describe の選択肢 1 件。active が false のものは、いま選べない値 */

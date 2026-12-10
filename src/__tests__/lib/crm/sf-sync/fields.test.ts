@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { CustomFieldDefShape } from '@/lib/crm/customFields'
-import { buildFieldCatalog, planFields, REQUIRED_FIELDS } from '@/lib/crm/sf-sync/fields'
+import { buildFieldCatalog, canonicalizePlans, planFields, REQUIRED_FIELDS } from '@/lib/crm/sf-sync/fields'
 
 const def = (api_name: string, data_type: CustomFieldDefShape['data_type'] = 'text'): CustomFieldDefShape => ({
   api_name,
@@ -61,5 +61,21 @@ describe('buildFieldCatalog', () => {
   it('日本語のラベルは SF のラベルを使い、種類（type）を返す', () => {
     const catalog = buildFieldCatalog('Contact', [{ name: 'LastName', label: '姓', type: 'string' }], [])
     expect(catalog[0]).toMatchObject({ name: 'LastName', label: '姓', type: 'string' })
+  })
+})
+
+describe('canonicalizePlans（describe が返した正規の API 名にそろえる）', () => {
+  it('保存の綴りが違っても、describe の名前を sf にする。順序・種類はそのまま', () => {
+    const plans = planFields('Account', ['name', 'my__c'], [def('My__c')])
+    const out = canonicalizePlans(plans, ['Id', 'Name', 'My__c'])
+    expect(out.map((p) => [p.sf, p.kind])).toEqual([
+      ['Name', 'column'],
+      ['My__c', 'custom'],
+    ])
+  })
+
+  it('describe に無い名前はそのまま残す（解決の可否は呼び出し側で別に確かめる）', () => {
+    const plans = planFields('Account', ['Name'], [])
+    expect(canonicalizePlans(plans, ['Id'])[0].sf).toBe('Name')
   })
 })

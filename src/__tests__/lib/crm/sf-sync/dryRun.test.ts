@@ -199,7 +199,7 @@ describe('保存した項目が解決できないときは止まる（field_miss
     expect(finished[0]).toMatchObject({ state: 'stopped', stopReason: 'field_missing', counts: { missingFields: { Account: ['Industry'] } } })
   })
 
-  it('指紋は、解決できた対応（カスタム項目は定義の綴り）から作る。綴りの大文字小文字が違っても同じ', async () => {
+  it('指紋は、解決できた対応（describe の正規名）から作る。綴りの大文字小文字が違っても同じ', async () => {
     const def = { api_name: 'My__c', label: '私', data_type: 'text', picklist_values: null, sort_order: 0 }
     const run = async (name: string) => {
       const { repo, finished } = fakeRepo({
@@ -215,6 +215,75 @@ describe('保存した項目が解決できないときは止まる（field_miss
     expect(a.state).toBe('done')
     expect(a.fingerprint).toBe(b.fingerprint)
     expect(a.fingerprint).toBe(computeFingerprint({ sfOrgId: SF_ORG, direction: 'import', objects: ['Account'], fieldMap: { Account: ['Name', 'My__c'] }, conflictWinner: 'salesforce' }))
+  })
+})
+
+describe('項目名は describe が返した正規の API 名で揃える（保存時の綴りで JSON キーを引かない）', () => {
+  const def = { api_name: 'My__c', label: '私', data_type: 'text', picklist_values: null, sort_order: 0 }
+  const routes = {
+    ...okRoutes,
+    'sobjects/Account/describe': describeBody(['Id', 'Name', 'My__c']),
+    'FROM Account WHERE IsDeleted = false ORDER BY': {
+      totalSize: 1,
+      done: true,
+      // SF は JSON のキーを正規の API 名で返す
+      records: [{ Id: acct(1), IsDeleted: false, Name: '新名', My__c: '東京' }],
+    },
+  }
+  const setup = () =>
+    fakeRepo({
+      loadSettings: vi.fn(async () => settings({ objects: ['Account'], fieldMap: { Account: ['Name', 'my__c'] } })),
+      loadCustomDefs: vi.fn(async () => [def as never]),
+      loadLocalRows: vi.fn(async () => [{ id: 'la1', sf_id: acct(1), name: '新名', custom_fields: { My__c: '大阪' } }]),
+    })
+
+  it('保存が小文字 my__c でも、SOQL は正規名 My__c で選び、返った値を空と扱わず差分にする', async () => {
+    const { repo, finished } = setup()
+    const fetchSpy = vi.fn(sfFetch(routes))
+    await runDryRun({ ...deps(repo, routes), rest: { fetch: fetchSpy as unknown as typeof fetch } }, { runId: RUN, spaceId: SPACE })
+    const soql = fetchSpy.mock.calls.map((c) => decodeURIComponent(String(c[0]))).find((u) => /FROM Account WHERE IsDeleted = false ORDER BY/.test(u)) ?? ''
+    expect(soql).toContain('My__c')
+    expect(soql).not.toContain('my__c')
+    expect(finished[0].state).toBe('done')
+    expect(JSON.stringify(finished[0].counts)).toContain('"rewrite":1')
+  })
+
+  it('保存が小文字でも大文字でも、差分の結果と指紋は同じ', async () => {
+    const run = async (name: string) => {
+      const { repo, finished } = fakeRepo({
+        loadSettings: vi.fn(async () => settings({ objects: ['Account'], fieldMap: { Account: ['Name', name] } })),
+        loadCustomDefs: vi.fn(async () => [def as never]),
+        loadLocalRows: vi.fn(async () => [{ id: 'la1', sf_id: acct(1), name: '新名', custom_fields: { My__c: '大阪' } }]),
+      })
+      await runDryRun(deps(repo, routes), { runId: RUN, spaceId: SPACE })
+      return finished[0]
+    }
+    const a = await run('My__c')
+    const b = await run('my__c')
+    expect(b.counts).toEqual(a.counts)
+    expect(b.fingerprint).toBe(a.fingerprint)
+  })
+
+  it('標準項目も、保存が industry でも describe の Industry で選び、値を取る', async () => {
+    const r = {
+      ...okRoutes,
+      'FROM Account WHERE IsDeleted = false ORDER BY': {
+        totalSize: 1,
+        done: true,
+        records: [{ Id: acct(1), IsDeleted: false, Name: '新名', Industry: 'IT' }],
+      },
+    }
+    const { repo, finished } = fakeRepo({
+      loadSettings: vi.fn(async () => settings({ objects: ['Account'], fieldMap: { Account: ['name', 'industry'] } })),
+      loadLocalRows: vi.fn(async () => [{ id: 'la1', sf_id: acct(1), name: '新名', industry: '旧', custom_fields: {} }]),
+    })
+    const fetchSpy = vi.fn(sfFetch(r))
+    await runDryRun({ ...deps(repo, r), rest: { fetch: fetchSpy as unknown as typeof fetch } }, { runId: RUN, spaceId: SPACE })
+    const soql = fetchSpy.mock.calls.map((c) => decodeURIComponent(String(c[0]))).find((u) => /FROM Account WHERE IsDeleted = false ORDER BY/.test(u)) ?? ''
+    expect(soql).toContain('Industry')
+    expect(soql).not.toContain('industry')
+    expect(finished[0].state).toBe('done')
+    expect(JSON.stringify(finished[0].counts)).toContain('"rewrite":1')
   })
 })
 

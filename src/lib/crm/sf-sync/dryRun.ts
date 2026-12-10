@@ -16,7 +16,7 @@ import type { AccessTokenResult } from '@/lib/crm/sf/tokenStore'
 import { localTimestamp } from '@/lib/crm/time'
 import { diffObject, sumDiffs, MAX_ROWS, type LocalRow, type ObjectDiff } from './diff'
 import { computeFingerprint } from './fingerprint'
-import { planFields, type FieldPlan } from './fields'
+import { canonicalizePlans, planFields, type FieldPlan } from './fields'
 import { normalizeObjectSfId, SYNC_OBJECTS, type SyncObject } from './ids'
 import { countRecords, describeSobject, queryActiveUsers, queryRecords, SfRestError, type SfRestDeps } from './rest'
 import { autoMapUsers, type MemberEmail } from './userMap'
@@ -187,9 +187,12 @@ async function execute(
   for (const o of objects) {
     const planned = new Set((plansByObject[o] ?? []).map((p) => p.sf.toLowerCase()))
     const saved = settings.fieldMap[o] ?? []
-    const described = new Set((await describeSobject(rest, conn, o)).map((f) => f.name.toLowerCase()))
+    const describedNames = (await describeSobject(rest, conn, o)).map((f) => f.name)
+    const described = new Set(describedNames.map((n) => n.toLowerCase()))
     const gone = saved.filter((n) => !planned.has(n.toLowerCase()) || !described.has(n.toLowerCase()))
     if (gone.length > 0) missing[o] = [...new Set(gone)]
+    // 以降（SOQL の SELECT・値の取り出し・指紋）は、describe の正規の API 名で揃える
+    plansByObject[o] = canonicalizePlans(plansByObject[o] ?? [], describedNames)
   }
   if (Object.keys(missing).length > 0) throw new Stop('field_missing', { missingFields: missing })
   await verifyConnection()
@@ -247,9 +250,9 @@ async function execute(
   }
 
   const summary = sumDiffs(diffs)
-  // 指紋は、解決できた対応から作る（保存した綴りでなく、実際に比べた項目。カスタム項目は定義の綴り）
+  // 指紋は、解決できた対応から作る（保存した綴りでなく、実際に比べた項目の、describe の正規の API 名）
   const resolvedFieldMap: Partial<Record<SyncObject, string[]>> = {}
-  for (const o of objects) resolvedFieldMap[o] = (plansByObject[o] ?? []).map((p) => (p.kind === 'custom' ? (p.customKey ?? p.sf) : p.sf))
+  for (const o of objects) resolvedFieldMap[o] = (plansByObject[o] ?? []).map((p) => p.sf)
   const fingerprint = computeFingerprint({
     sfOrgId,
     direction: settings.direction,
