@@ -5,6 +5,7 @@ import {
   stopReasonText,
   parseMissingFields,
   isRunStale,
+  isFieldSelected,
   RUN_STALE_MS,
   toggleField,
   toggleObject,
@@ -83,6 +84,27 @@ describe('toggleField', () => {
   it('選んでいない対象の項目は変えない', () => {
     const one = toggleObject(base, 'Contact', catalog)
     expect(toggleField(one, 'Contact', 'Email', catalog)).toBe(one)
+  })
+})
+
+describe('項目名の大文字小文字（予行と同じ正規化）', () => {
+  const saved: SyncSettingsView = { ...defaultSettings(catalog), fieldMap: { Account: ['name', 'phone'], Contact: ['LastName'] } }
+
+  it('保存が小文字でも、選んでいると判定する', () => {
+    expect(isFieldSelected(saved, 'Account', 'Phone')).toBe(true)
+    expect(isFieldSelected(saved, 'Account', 'Weird__c')).toBe(false)
+  })
+
+  it('別の項目を足しても、表記の違う保存済みの選択は消えず、正規の名前になる', () => {
+    const cat = { ...catalog, Account: [...catalog.Account, f('Industry')] }
+    const next = toggleField(saved, 'Account', 'Industry', cat)
+    expect(next.fieldMap.Account).toEqual(['Name', 'Phone', 'Industry'])
+  })
+
+  it('保存が小文字の項目も、外せる（別の綴りが残らない）', () => {
+    const next = toggleField(saved, 'Account', 'Phone', catalog)
+    expect(next.fieldMap.Account).toEqual(['name'])
+    expect(isFieldSelected(next, 'Account', 'Phone')).toBe(false)
   })
 })
 

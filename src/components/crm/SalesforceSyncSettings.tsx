@@ -7,6 +7,7 @@ import {
   parseDryCounts,
   parseMissingFields,
   stopReasonText,
+  isFieldSelected,
   toggleField,
   toggleObject,
   type DryObjectCounts,
@@ -176,7 +177,7 @@ export function SalesforceSyncSettings({ spaceId, sfOrgId }: Props) {
                   <p className="text-xs font-medium text-gray-900">{OBJECT_LABEL[o]}</p>
                   <ul className="mt-1 grid grid-cols-1 gap-x-4 gap-y-1 sm:grid-cols-2">
                     {(catalogs?.[o] ?? []).map((c) => {
-                      const checked = (effective.fieldMap[o] ?? []).includes(c.name)
+                      const checked = isFieldSelected(effective, o, c.name)
                       return (
                         <li key={c.name} className="flex items-center gap-2 text-xs">
                           <label className={`inline-flex items-center gap-2 ${c.selectable ? 'text-gray-700' : 'text-gray-500'}`}>

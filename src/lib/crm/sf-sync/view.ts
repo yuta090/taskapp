@@ -56,13 +56,21 @@ export function toggleField(
   catalogs: FieldCatalogs | null,
 ): SyncSettingsView {
   if (!s.objects.includes(sobject)) return s
-  const entry = catalogs?.[sobject]?.find((c) => c.name === field)
+  const entry = catalogs?.[sobject]?.find((c) => c.name.toLowerCase() === field.toLowerCase())
   if (!entry || !entry.selectable || entry.required) return s
   const current = s.fieldMap[sobject] ?? [REQUIRED[sobject]]
-  const next = current.includes(field)
-    ? current.filter((n) => n !== field)
-    : (catalogs?.[sobject] ?? []).map((c) => c.name).filter((n) => n === field || current.includes(n))
+  const has = (name: string) => current.some((n) => n.toLowerCase() === name.toLowerCase())
+  // 予行と同じく大文字小文字を区別しない。結果は一覧（describe）の正規の名前で書く
+  const next = has(entry.name)
+    ? current.filter((n) => n.toLowerCase() !== entry.name.toLowerCase())
+    : (catalogs?.[sobject] ?? []).map((c) => c.name).filter((n) => n === entry.name || has(n))
   return { ...s, fieldMap: { ...s.fieldMap, [sobject]: next } }
+}
+
+/** 項目を選んでいるか。予行と同じく大文字小文字を区別しない（保存が industry でも Industry の行はチェック済み） */
+export function isFieldSelected(s: SyncSettingsView, sobject: SyncObject, field: string): boolean {
+  const lower = field.toLowerCase()
+  return (s.fieldMap[sobject] ?? []).some((n) => n.toLowerCase() === lower)
 }
 
 // ---------------------------------------------------------------------------

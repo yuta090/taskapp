@@ -84,6 +84,20 @@ describe('対象と項目', () => {
     expect(saved.fieldMap.Account).toEqual(['Name'])
   })
 
+  it('保存済みが小文字（phone）でも、チェック済みに見え、別の項目を切り替えても消えない', () => {
+    const cat = { ...catalogs, Account: [...catalogs.Account, f('Industry', '業種')] }
+    mocks.hook = hook({
+      catalogs: cat,
+      effective: { ...defaultSettings(cat), fieldMap: { Account: ['Name', 'phone'], Contact: ['LastName'] } },
+    })
+    render(<SalesforceSyncSettings spaceId="s" sfOrgId="00D000000000062EAA" />)
+    const account = screen.getByTestId('crm-sf-fields-Account')
+    expect(within(account).getByLabelText('電話')).toBeChecked()
+    fireEvent.click(within(account).getByLabelText('業種'))
+    const saved = (mocks.hook.saveSettings as ReturnType<typeof vi.fn>).mock.calls[0][0]
+    expect(saved.fieldMap.Account).toEqual(['Name', 'Phone', 'Industry'])
+  })
+
   it('選んでいない対象の項目は出さない', () => {
     mocks.hook = hook({ effective: { ...defaultSettings(catalogs), objects: ['Account'], fieldMap: { Account: ['Name'] } } })
     render(<SalesforceSyncSettings spaceId="s" sfOrgId="00D000000000062EAA" />)
