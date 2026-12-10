@@ -1,0 +1,229 @@
+import { describe, expect, it, vi } from 'vitest'
+import { runDryRun, supabaseDryRunRepo, type DryRunRepo, type FinishPatch, type SettingsRow } from '@/lib/crm/sf-sync/dryRun'
+import { normalizeSfId } from '@/lib/crm/sf/loginHost'
+
+const SPACE = '11111111-1111-4111-8111-111111111111'
+const RUN = '22222222-2222-4222-8222-222222222222'
+const SF_ORG = '00D000000000062EAA'
+const conn = { instanceUrl: 'https://example.my.salesforce.com', accessToken: 'TOKEN-SECRET' }
+
+const acct = (n: number) => `001${String(n).padStart(12, '0')}`
+const settings = (over: Partial<SettingsRow> = {}): SettingsRow => ({
+  direction: 'import',
+  objects: ['Account', 'Contact'],
+  fieldMap: { Account: ['Name', 'Industry', 'OwnerId'], Contact: ['LastName', 'Email', 'AccountId'] },
+  conflictWinner: 'salesforce',
+  ...over,
+})
+
+function fakeRepo(over: Partial<DryRunRepo> = {}) {
+  const finished: FinishPatch[] = []
+  const repo: DryRunRepo = {
+    claimRun: vi.fn(async () => ({ mode: 'dry' as const })),
+    heartbeat: vi.fn(async () => {}),
+    finish: vi.fn(async (_id, patch) => {
+      finished.push(patch)
+    }),
+    loadSettings: vi.fn(async () => settings()),
+    readSfOrgId: vi.fn(async () => SF_ORG),
+    loadCustomDefs: vi.fn(async () => []),
+    loadLocalRows: vi.fn(async (_s, sobject) =>
+      sobject === 'Account' ? [{ id: 'la1', sf_id: acct(1), custom_fields: {}, name: '旧名', industry: null, owner_id: null }] : [],
+    ),
+    loadMemberEmails: vi.fn(async () => [{ userId: 'u1', email: 'taro@example.com' }]),
+    ...over,
+  }
+  return { repo, finished }
+}
+
+function sfFetch(routes: Record<string, unknown>): typeof fetch {
+  return (async (input: RequestInfo | URL) => {
+    const url = decodeURIComponent(String(input))
+    for (const [needle, body] of Object.entries(routes)) {
+      if (url.includes(needle)) return new Response(JSON.stringify(body), { status: 200 })
+    }
+    return new Response('{}', { status: 404 })
+  }) as typeof fetch
+}
+
+const okRoutes = {
+  'SELECT COUNT() FROM Account': { totalSize: 5000, done: true, records: [] },
+  'SELECT COUNT() FROM Contact': { totalSize: 1, done: true, records: [] },
+  'FROM Account ORDER BY': {
+    totalSize: 5000,
+    done: true,
+    records: [
+      { Id: acct(1), IsDeleted: false, Name: '新名', Industry: null, OwnerId: '005000000000001' },
+      { Id: acct(2), IsDeleted: false, Name: '新規', Industry: 'IT', OwnerId: null },
+    ],
+  },
+  'FROM Contact ORDER BY': {
+    totalSize: 1,
+    done: true,
+    records: [{ Id: '003000000000001', IsDeleted: false, LastName: '山田', Email: 'y@example.com', AccountId: acct(2) }],
+  },
+  'FROM User WHERE IsActive': { totalSize: 1, done: true, records: [{ Id: '005000000000001', Email: 'Taro@example.com' }] },
+}
+
+const deps = (repo: DryRunRepo, routes: Record<string, unknown> = okRoutes, getToken = async () => ({ ok: true as const, ...conn })) => ({
+  repo,
+  getToken,
+  rest: { fetch: sfFetch(routes) },
+})
+
+describe('runDryRun', () => {
+  it('読んで比べ、件数を done で記録する（作る・書き換える・総数・2,000 行で切ったか）', async () => {
+    const { repo, finished } = fakeRepo()
+    await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+    expect(finished).toHaveLength(1)
+    const f = finished[0]
+    expect(f.state).toBe('done')
+    expect(f.sfOrgId).toBe(SF_ORG)
+    expect(f.fingerprint).toMatch(/^[0-9a-f]{64}$/)
+    expect(f.counts).toMatchObject({
+      mode: 'dry',
+      sfTotal: 5001,
+      checked: 3,
+      truncated: true,
+      create: 2,
+      rewrite: 1,
+      users: { matched: 1 },
+    })
+  })
+
+  it('担当者の自動対応を使って差を出す（SF の担当と TaskApp の担当が合えば同じ）', async () => {
+    const { repo, finished } = fakeRepo({
+      loadLocalRows: vi.fn(async (_s, sobject) =>
+        sobject === 'Account' ? [{ id: 'la1', sf_id: acct(1), custom_fields: {}, name: '新名', industry: null, owner_id: 'u1' }] : [],
+      ),
+    })
+    await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+    expect(finished[0].counts).toMatchObject({ rewrite: 0, same: 1, ownerUnmapped: 0 })
+  })
+
+  it('結果にメール・名前・トークンを入れない', async () => {
+    const { repo, finished } = fakeRepo()
+    await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+    const text = JSON.stringify(finished)
+    for (const secret of ['taro@example', 'Taro@example', 'y@example', '新名', '新規', '山田', 'TOKEN-SECRET']) expect(text).not.toContain(secret)
+  })
+
+  it('他の人が先に動かしていたら（claim できない）何もしない', async () => {
+    const { repo, finished } = fakeRepo({ claimRun: vi.fn(async () => null) })
+    await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+    expect(finished).toHaveLength(0)
+    expect(repo.loadSettings).not.toHaveBeenCalled()
+  })
+
+  it('mode が dry でなければ実行しない（21a は予行だけ）', async () => {
+    const { repo, finished } = fakeRepo({ claimRun: vi.fn(async () => ({ mode: 'apply' as const })) })
+    await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+    expect(finished[0]).toMatchObject({ state: 'stopped', stopReason: 'mode_unsupported' })
+    expect(repo.loadLocalRows).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['設定が無い', { loadSettings: vi.fn(async () => null) }, 'no_settings'],
+    ['向きが取り込みだけでない', { loadSettings: vi.fn(async () => settings({ direction: 'both' })) }, 'direction_unsupported'],
+  ])('%s と止まる', async (_n, over, reason) => {
+    const { repo, finished } = fakeRepo(over as Partial<DryRunRepo>)
+    await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+    expect(finished[0]).toMatchObject({ state: 'stopped', stopReason: reason })
+  })
+
+  it.each([
+    ['not_connected', 'not_connected'],
+    ['needs_reauth', 'needs_reauth'],
+    ['temporary', 'sf_unavailable'],
+    ['config_error', 'config_error'],
+  ] as const)('トークンが取れない（%s）→ 止まった理由 %s', async (code, reason) => {
+    const { repo, finished } = fakeRepo()
+    await runDryRun(deps(repo, okRoutes, (async () => ({ ok: false, code })) as never), { runId: RUN, spaceId: SPACE })
+    expect(finished[0]).toMatchObject({ state: 'stopped', stopReason: reason })
+    expect(repo.loadLocalRows).not.toHaveBeenCalled()
+  })
+
+  it('SF が 401・403・429・時間切れを返したら、理由を付けて止まる', async () => {
+    for (const [status, reason] of [[401, 'sf_unauthorized'], [403, 'sf_forbidden'], [429, 'sf_rate_limited'], [503, 'sf_unavailable']] as const) {
+      const { repo, finished } = fakeRepo()
+      const d = { ...deps(repo), rest: { fetch: (async () => new Response('x', { status })) as typeof fetch } }
+      await runDryRun(d, { runId: RUN, spaceId: SPACE })
+      expect(finished[0]).toMatchObject({ state: 'stopped', stopReason: reason })
+    }
+  })
+
+  it('想定外のエラーは failed（internal_error）で終え、例外を投げない。メッセージは記録しない', async () => {
+    const { repo, finished } = fakeRepo({ loadLocalRows: vi.fn(async () => { throw new Error('db password=hunter2') }) })
+    await expect(runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })).resolves.toBeUndefined()
+    expect(finished[0]).toMatchObject({ state: 'failed', stopReason: 'internal_error' })
+    expect(JSON.stringify(finished)).not.toContain('hunter2')
+  })
+
+  it('途中で心拍を打つ', async () => {
+    const { repo } = fakeRepo()
+    await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+    expect((repo.heartbeat as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('選んだオブジェクトだけ読む', async () => {
+    const { repo } = fakeRepo({ loadSettings: vi.fn(async () => settings({ objects: ['Account'], fieldMap: { Account: ['Name'] } })) })
+    const fetchSpy = vi.fn(sfFetch(okRoutes))
+    await runDryRun({ ...deps(repo), rest: { fetch: fetchSpy as unknown as typeof fetch } }, { runId: RUN, spaceId: SPACE })
+    expect(fetchSpy.mock.calls.some((c) => decodeURIComponent(String(c[0])).includes('FROM Contact'))).toBe(false)
+  })
+})
+
+describe('担当者 ID の鍵', () => {
+  it('テストの SF ユーザー ID は 18 桁にできる形', () => {
+    expect(normalizeSfId('005000000000001', '005')).not.toBeNull()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// supabase を使う repo: 書くのは crm_sf_sync_runs の update だけ
+// ---------------------------------------------------------------------------
+
+type Op = { table: string; op: string }
+function spyDb(selectData: Record<string, unknown[]> = {}) {
+  const ops: Op[] = []
+  const rpcs: string[] = []
+  const makeBuilder = (table: string) => {
+    const state = { table }
+    const builder: Record<string, unknown> = {}
+    const chain = (op: string) => (..._args: unknown[]) => {
+      ops.push({ table: state.table, op })
+      return builder
+    }
+    for (const op of ['select', 'insert', 'update', 'upsert', 'delete', 'eq', 'in', 'order', 'range', 'limit', 'is', 'maybeSingle', 'single']) builder[op] = chain(op)
+    builder.then = (resolve: (v: unknown) => void) => resolve({ data: selectData[table] ?? [], error: null, count: 1 })
+    return builder
+  }
+  const db = {
+    from: (table: string) => makeBuilder(table),
+    rpc: (name: string) => {
+      rpcs.push(name)
+      return Promise.resolve({ data: null, error: null })
+    },
+    auth: { admin: { getUserById: vi.fn(async () => ({ data: { user: { email: 'a@example.com' } } })) } },
+  }
+  return { db, ops, rpcs }
+}
+
+describe('supabaseDryRunRepo', () => {
+  it('claim・心拍・finish は crm_sf_sync_runs の update だけ。他の表は読むだけで、書かない・rpc も呼ばない', async () => {
+    const { db, ops, rpcs } = spyDb({ crm_sf_sync_settings: [{ direction: 'import', objects: ['Account'], field_map: {}, conflict_winner: 'salesforce' }], crm_space_access: [{ user_id: 'u1' }] })
+    const repo = supabaseDryRunRepo(db as never)
+    await repo.claimRun(RUN)
+    await repo.heartbeat(RUN)
+    await repo.finish(RUN, { state: 'done', counts: { mode: 'dry' } })
+    await repo.loadSettings(SPACE)
+    await repo.readSfOrgId(SPACE)
+    await repo.loadCustomDefs(SPACE, 'Account')
+    await repo.loadLocalRows(SPACE, 'Account', ['name'])
+    await repo.loadMemberEmails(SPACE)
+    const writes = ops.filter((o) => ['insert', 'update', 'upsert', 'delete'].includes(o.op))
+    expect(writes.length).toBeGreaterThan(0)
+    expect(writes.every((w) => w.table === 'crm_sf_sync_runs' && w.op === 'update')).toBe(true)
+    expect(rpcs).toEqual([])
+  })
+})
