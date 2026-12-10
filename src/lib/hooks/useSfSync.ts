@@ -107,6 +107,11 @@ function toView(row: Record<string, unknown>): SyncSettingsView {
 
 const isActive = (run: SfRunView | null | undefined) => run?.state === 'queued' || run?.state === 'running'
 
+/** 動いている実行だけ 3 秒ごとに読み直す。心拍が止まった実行（画面から押し直せる）は読み直さない */
+export function runPollInterval(run: SfRunView | null | undefined, nowMs: number): number | false {
+  return run && isActive(run) && !isRunStale(run, nowMs) ? POLL_MS : false
+}
+
 export function useSfSync({ spaceId, sfOrgId, enabled = true }: UseSfSyncOptions): UseSfSyncResult {
   const supabase = useMemo(() => createClient() as unknown as SupabaseClient, [])
   const queryClient = useQueryClient()
@@ -128,7 +133,7 @@ export function useSfSync({ spaceId, sfOrgId, enabled = true }: UseSfSyncOptions
     queryKey: runKey,
     enabled,
     staleTime: 0,
-    refetchInterval: (query) => (isActive(query.state.data as SfRunView | null | undefined) ? POLL_MS : false),
+    refetchInterval: (query) => runPollInterval(query.state.data as SfRunView | null | undefined, Date.now()),
     queryFn: async (): Promise<SfRunView | null> => {
       const { data, error } = await supabase
         .from('crm_sf_sync_runs')

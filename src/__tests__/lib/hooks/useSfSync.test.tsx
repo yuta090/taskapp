@@ -8,7 +8,7 @@ import { crmQueryKeys } from '@/lib/crm/queryKeys'
 const mocks = vi.hoisted(() => ({ client: null as unknown }))
 vi.mock('@/lib/supabase/client', () => ({ createClient: () => mocks.client }))
 
-import { useSfSync } from '@/lib/hooks/useSfSync'
+import { runPollInterval, useSfSync } from '@/lib/hooks/useSfSync'
 
 const SPACE = '11111111-1111-4111-8111-111111111111'
 const SF_ORG = '00D000000000062EAA'
@@ -216,6 +216,25 @@ describe('useSfSync の接続の取り違え防止', () => {
 
   it('キャッシュのキーに組織 ID が入る（つなぎ直して組織が変わったら別の入れ物になる）', () => {
     expect(crmQueryKeys.sfSyncLastRun(SPACE, SF_ORG)).not.toEqual(crmQueryKeys.sfSyncLastRun(SPACE, '00D000000000099EAA'))
+  })
+})
+
+describe('runPollInterval（読み直しの間隔）', () => {
+  const NOW = Date.parse('2026-12-10T12:00:00+09:00')
+  const run = (state: string, heartbeat_at: string | null) => ({ state, heartbeat_at }) as never
+
+  it('動いている間は 3 秒ごと', () => {
+    expect(runPollInterval(run('running', new Date(NOW - 30_000).toISOString()), NOW)).toBe(3000)
+    expect(runPollInterval(run('queued', null), NOW)).toBe(3000)
+  })
+
+  it('心拍が止まった実行は読み直さない（止まった予行で 3 秒ごとに問い合わせ続けない）', () => {
+    expect(runPollInterval(run('running', new Date(NOW - 11 * 60_000).toISOString()), NOW)).toBe(false)
+  })
+
+  it('終わった実行・記録なしも読み直さない', () => {
+    expect(runPollInterval(run('done', null), NOW)).toBe(false)
+    expect(runPollInterval(null, NOW)).toBe(false)
   })
 })
 
