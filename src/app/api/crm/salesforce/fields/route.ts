@@ -30,16 +30,24 @@ export async function POST(request: NextRequest) {
 
   try {
     const conn = { instanceUrl: token.instanceUrl, accessToken: token.accessToken }
+    // 取引先・責任者の describe と、カスタム項目の定義の読み込みを、すべて並べて待つ
+    const loaded = await Promise.all(
+      SYNC_OBJECTS.map(async (sobject) => {
+        const [described, defs] = await Promise.all([
+          describeSobject({ fetch }, conn, sobject),
+          supabase
+            .from('crm_custom_field_defs')
+            .select('api_name, label, data_type, picklist_values, sort_order')
+            .eq('space_id', spaceId)
+            .eq('sobject', sobject),
+        ])
+        return { sobject, described, defs }
+      }),
+    )
     const fields = {} as Record<SyncObject, CatalogField[]>
-    for (const sobject of SYNC_OBJECTS) {
-      const described = await describeSobject({ fetch }, conn, sobject)
-      const { data, error } = await supabase
-        .from('crm_custom_field_defs')
-        .select('api_name, label, data_type, picklist_values, sort_order')
-        .eq('space_id', spaceId)
-        .eq('sobject', sobject)
-      if (error) return sfJson({ error: 'failed' }, 500)
-      fields[sobject] = buildFieldCatalog(sobject, described, (data ?? []) as CustomFieldDefShape[])
+    for (const { sobject, described, defs } of loaded) {
+      if (defs.error) return sfJson({ error: 'failed' }, 500)
+      fields[sobject] = buildFieldCatalog(sobject, described, (defs.data ?? []) as CustomFieldDefShape[])
     }
     return sfJson({ fields })
   } catch (e) {

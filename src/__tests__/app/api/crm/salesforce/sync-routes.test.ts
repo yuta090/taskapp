@@ -223,6 +223,22 @@ describe('POST fields', () => {
     expect(JSON.stringify(json)).not.toContain('TOKEN')
   })
 
+  it('取引先と責任者の describe は並べて取る（同時に 2 本走る）', async () => {
+    let inflight = 0
+    let max = 0
+    const base = fetchMock.getMockImplementation() as (url: string) => Promise<Response>
+    fetchMock.mockImplementation(async (url: string) => {
+      inflight++
+      max = Math.max(max, inflight)
+      await new Promise((r) => setTimeout(r, 20))
+      inflight--
+      return base(url)
+    })
+    const res = await call('fields', { spaceId: SPACE })
+    expect(res.status).toBe(200)
+    expect(max).toBe(2)
+  })
+
   it.each([
     ['not_connected', 409],
     ['needs_reauth', 409],
