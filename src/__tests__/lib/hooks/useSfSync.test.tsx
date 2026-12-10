@@ -216,6 +216,7 @@ describe('useSfSync の接続の取り違え防止', () => {
 
   it('キャッシュのキーに組織 ID が入る（つなぎ直して組織が変わったら別の入れ物になる）', () => {
     expect(crmQueryKeys.sfSyncLastRun(SPACE, SF_ORG)).not.toEqual(crmQueryKeys.sfSyncLastRun(SPACE, '00D000000000099EAA'))
+    expect(crmQueryKeys.sfFields(SPACE, SF_ORG)).not.toEqual(crmQueryKeys.sfFields(SPACE, '00D000000000099EAA'))
   })
 })
 

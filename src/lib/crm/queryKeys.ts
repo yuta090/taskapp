@@ -136,8 +136,8 @@ export const crmQueryKeys = {
   sfSyncSettings: (spaceId: string) => ['crm', 'sf-sync-settings', spaceId, 'v1'] as const,
   /** space の最後の予行の記録（無ければ null）。いまの接続の組織（sf_org_id）で絞るので、組織ごとに別の入れ物にする */
   sfSyncLastRun: (spaceId: string, sfOrgId: string) => ['crm', 'sf-sync-last-run', spaceId, sfOrgId, 'v1'] as const,
-  /** Salesforce の項目一覧（API ルートの結果） */
-  sfFields: (spaceId: string) => ['crm', 'sf-fields', spaceId, 'v1'] as const,
+  /** Salesforce の項目一覧（API ルートの結果）。つなぎ直して組織（sf_org_id）が変わったら別の入れ物にする */
+  sfFields: (spaceId: string, sfOrgId: string) => ['crm', 'sf-fields', spaceId, sfOrgId, 'v1'] as const,
   /** space のリード（すべて）のキーの先頭。未変換と取引開始済みの両方をまとめて無効にするときに使う */
   leadsAll: (spaceId: string) => ['crm', 'leads', spaceId] as const,
   /** space の未変換のリード（全件）。一覧の既定。Inspector もここから引く */

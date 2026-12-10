@@ -149,7 +149,7 @@ export function useSfSync({ spaceId, sfOrgId, enabled = true }: UseSfSyncOptions
   })
 
   const fieldsQuery = useQuery({
-    queryKey: crmQueryKeys.sfFields(spaceId),
+    queryKey: crmQueryKeys.sfFields(spaceId, sfOrgId),
     enabled,
     retry: false,
     staleTime: FIELDS_STALE_MS,
