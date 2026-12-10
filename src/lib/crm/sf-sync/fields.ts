@@ -1,0 +1,118 @@
+/**
+ * 同期する項目の計画（純粋関数）。SF の項目名 → TaskApp の列・カスタム項目。
+ *
+ * - 標準の項目は `@/lib/crm/sf/schema` の対応表（CSV の取り込みと同じ正本）を使う。
+ * - カスタム項目は、crm_custom_field_defs に同じ API 名（大文字小文字を除く）の定義があるものだけ。
+ * - Id・関連をたどる名前（Parent.Name など）・SF が決める値（SystemModstamp など）は選べない。
+ * - 取引先は Name、責任者は LastName が必須（これが無いと行を作れない）。
+ */
+import type { CustomFieldDefShape } from '@/lib/crm/customFields'
+import { SF_SCHEMAS, type SfFieldType } from '@/lib/crm/sf/schema'
+import type { SyncObject } from './ids'
+
+export const REQUIRED_FIELDS: Readonly<Record<SyncObject, readonly string[]>> = {
+  Account: ['Name'],
+  Contact: ['LastName'],
+}
+
+export type FieldPlan = {
+  /** SF の API 名（選ばれたときの綴り） */
+  sf: string
+  kind: 'column' | 'owner' | 'ref' | 'custom'
+  /** TaskApp の列（custom は custom_fields の中の鍵と同じ API 名） */
+  column: string
+  label: string
+  type: SfFieldType
+  /** ref のとき、参照先のオブジェクト */
+  refObject?: SyncObject
+  /** custom のとき、custom_fields の鍵（定義の API 名） */
+  customKey?: string
+  def?: CustomFieldDefShape
+}
+
+/** 参照の列。SF の項目名 → [TaskApp の列, 参照先] */
+const REFS: Readonly<Record<SyncObject, Readonly<Record<string, readonly [string, SyncObject]>>>> = {
+  Account: { ParentId: ['parent_id', 'Account'] },
+  Contact: { AccountId: ['account_id', 'Account'] },
+}
+
+function standardIndex(sobject: SyncObject): Map<string, FieldPlan> {
+  const map = new Map<string, FieldPlan>()
+  for (const f of SF_SCHEMAS[sobject].fields) {
+    if (f.sf === 'Id' || f.sf.includes('.')) continue
+    if (map.has(f.sf)) continue
+    if (f.column === 'owner_id') {
+      map.set(f.sf, { sf: f.sf, kind: 'owner', column: 'owner_id', label: f.label, type: f.type })
+      continue
+    }
+    const ref = REFS[sobject][f.sf]
+    if (ref) {
+      map.set(f.sf, { sf: f.sf, kind: 'ref', column: ref[0], label: f.label, type: f.type, refObject: ref[1] })
+      continue
+    }
+    map.set(f.sf, { sf: f.sf, kind: 'column', column: f.column, label: f.label, type: f.type })
+  }
+  return map
+}
+
+function customPlan(name: string, defs: readonly CustomFieldDefShape[]): FieldPlan | null {
+  const def = defs.find((d) => d.api_name.toLowerCase() === name.toLowerCase())
+  if (!def) return null
+  return { sf: name, kind: 'custom', column: def.api_name, label: def.label, type: 'text', customKey: def.api_name, def }
+}
+
+/** 選ばれた SF の項目名を、同期の計画にする。計画にできない名前は外す。並びは選んだ順（重複は先の 1 つ） */
+export function planFields(sobject: SyncObject, selected: readonly string[], defs: readonly CustomFieldDefShape[]): FieldPlan[] {
+  const standard = standardIndex(sobject)
+  const seen = new Set<string>()
+  const out: FieldPlan[] = []
+  for (const name of selected) {
+    const key = name.toLowerCase()
+    if (seen.has(key)) continue
+    const plan = standard.get(name) ?? (name.endsWith('__c') ? customPlan(name, defs) : null)
+    if (!plan) continue
+    seen.add(key)
+    out.push(plan.kind === 'custom' ? plan : { ...plan, sf: name })
+  }
+  return out
+}
+
+export type DescribeField = { name: string; label: string; type: string }
+
+export type CatalogField = {
+  name: string
+  label: string
+  /** SF の項目の種類（string・picklist など） */
+  type: string
+  selectable: boolean
+  required: boolean
+  mapping: 'standard' | 'custom' | null
+  defaultSelected: boolean
+}
+
+/** SF の describe の項目を、画面に出す一覧にする。SF に無い項目は出さない */
+export function buildFieldCatalog(
+  sobject: SyncObject,
+  fields: readonly DescribeField[],
+  defs: readonly CustomFieldDefShape[],
+): CatalogField[] {
+  const standard = standardIndex(sobject)
+  const required = new Set(REQUIRED_FIELDS[sobject])
+  const out: CatalogField[] = []
+  for (const f of fields) {
+    if (f.name === 'Id') continue
+    const std = standard.has(f.name)
+    const custom = !std && f.name.endsWith('__c') && customPlan(f.name, defs) !== null
+    const mapping = std ? 'standard' : custom ? 'custom' : null
+    out.push({
+      name: f.name,
+      label: f.label,
+      type: f.type,
+      selectable: mapping !== null,
+      required: required.has(f.name),
+      mapping,
+      defaultSelected: mapping !== null,
+    })
+  }
+  return out
+}
