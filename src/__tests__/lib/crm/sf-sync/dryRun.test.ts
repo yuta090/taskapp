@@ -190,7 +190,7 @@ function spyDb(selectData: Record<string, unknown[]> = {}) {
   const makeBuilder = (table: string) => {
     const state = { table }
     const builder: Record<string, unknown> = {}
-    const chain = (op: string) => (..._args: unknown[]) => {
+    const chain = (op: string) => () => {
       ops.push({ table: state.table, op })
       return builder
     }
