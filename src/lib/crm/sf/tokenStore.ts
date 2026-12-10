@@ -58,6 +58,8 @@ export type SfConnRow = {
   connectedBy: string | null
   /** トークンを書き換えるたびに 1 増える世代番号（DB の比較条件に使う） */
   tokenVersion: number
+  /** needs_reauth になった時刻（updated_at）。status が needs_reauth の行を読んだときだけ入る。再接続の知らせの世代に使う */
+  needsReauthAt?: string | null
 }
 
 /** 条件付きの書き込みが狙う行。conn_id と世代番号の両方が合う行だけに効く */
@@ -379,12 +381,39 @@ async function toNeedsReauth(
     await release()
     return { ok: false, code: 'temporary' }
   }
+  // 知らせの世代は「needs_reauth になった時刻」。更新後の行を読み直して渡す（読み直せなければ、次の呼び出しで知らせる）
+  try {
+    const fresh = await repo.read(row.spaceId)
+    if (fresh && fresh.connId === row.connId && fresh.status === 'needs_reauth') await notifyNeedsReauth(deps, fresh, fresh.lastErrorCode ?? code)
+  } catch {
+    // 読み直しの失敗で結果を変えない
+  }
+  return { ok: false, code: 'needs_reauth' }
+}
+
+async function notifyNeedsReauth(deps: SfDeps, row: SfConnRow, code: string): Promise<void> {
   try {
     await deps.onNeedsReauth?.(row, code)
   } catch {
     // 知らせの失敗で結果を変えない
   }
-  return { ok: false, code: 'needs_reauth' }
+}
+
+/**
+ * 借りが取れなかったとき。DB の関数が「結果の分からない世代」を refresh_unknown の needs_reauth にした場合があるので、
+ * 読み直して、そうなっていれば再接続の知らせを出す。ほかの更新が動いているだけなら temporary のまま。
+ */
+async function afterLockDenied(repo: SfConnRepo, spaceId: string, row: SfConnRow, deps: SfDeps): Promise<AccessTokenResult> {
+  try {
+    const fresh = await repo.read(spaceId)
+    if (fresh && fresh.connId === row.connId && fresh.status === 'needs_reauth') {
+      await notifyNeedsReauth(deps, fresh, fresh.lastErrorCode ?? 'refresh_unknown')
+      return { ok: false, code: 'needs_reauth' }
+    }
+  } catch {
+    // 読み直せなければ次回
+  }
+  return { ok: false, code: 'temporary' }
 }
 
 function keyOf(row: SfConnRow): SfConnKey {
@@ -399,7 +428,11 @@ export async function getSfAccessToken(repo: SfConnRepo, spaceId: string, deps: 
     return { ok: false, code: 'temporary' }
   }
   if (!row) return { ok: false, code: 'not_connected' }
-  if (row.status !== 'active') return { ok: false, code: 'needs_reauth' }
+  if (row.status !== 'active') {
+    // 前の知らせの保存に失敗していても、呼ぶたびに渡せば次で届く（同じ世代は DB の dedupe_key で 1 通に落ちる）
+    await notifyNeedsReauth(deps, row, row.lastErrorCode ?? 'needs_reauth')
+    return { ok: false, code: 'needs_reauth' }
+  }
 
   // 復号・更新の前に「借り」を取る（Rotation 下では、同じトークンでの更新が 2 本走ると最新のトークンまで失効する）。
   // 送信済みのまま借りが切れた行は、この関数が needs_reauth にして false を返す
@@ -407,7 +440,8 @@ export async function getSfAccessToken(repo: SfConnRepo, spaceId: string, deps: 
   const owner = newId()
   try {
     const claim = await repo.acquireRefreshLock(key, owner, REFRESH_LEASE_SECONDS)
-    if (claim.error || claim.count !== 1) return { ok: false, code: 'temporary' }
+    if (claim.error) return { ok: false, code: 'temporary' }
+    if (claim.count !== 1) return await afterLockDenied(repo, spaceId, row, deps)
   } catch {
     return { ok: false, code: 'temporary' }
   }
@@ -578,7 +612,7 @@ async function replaceRotatedToken(
 // ---------------------------------------------------------------------------
 
 const COLS =
-  'conn_id, space_id, org_id, sf_org_id, sf_user_id, instance_url, login_host, refresh_token_encrypted, status, last_error_code, connected_by, token_version'
+  'conn_id, space_id, org_id, sf_org_id, sf_user_id, instance_url, login_host, refresh_token_encrypted, status, last_error_code, connected_by, token_version, updated_at'
 
 type DbRow = {
   conn_id: string
@@ -593,6 +627,7 @@ type DbRow = {
   last_error_code: string | null
   connected_by: string | null
   token_version: number | string
+  updated_at: string | null
 }
 
 function fromDb(r: DbRow): SfConnRow {
@@ -609,6 +644,7 @@ function fromDb(r: DbRow): SfConnRow {
     lastErrorCode: r.last_error_code,
     connectedBy: r.connected_by,
     tokenVersion: Number(r.token_version),
+    needsReauthAt: r.status === 'needs_reauth' ? r.updated_at : null,
   }
 }
 

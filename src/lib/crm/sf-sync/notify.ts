@@ -5,8 +5,10 @@
  * - 宛先: 接続した本人 ＋ その space の CRM を「管理できて、編集のチェックがある」社内の人。
  *   （管理できる = 組織の owner / admin、または社内でその space の admin。app_can_manage_crm と同じ条件を
  *   service role の側で組み直している。相手先・vendor の space 役割の人は入れない）
- * - 受信トレイ（in_app）に 1 回だけ。dedupe_key に 接続 ID と世代番号を入れ、upsert の ignoreDuplicates で重複を落とす
- *   （つなぎ直して世代が変われば、次に切れたときはまた 1 回届く）。
+ * - 受信トレイ（in_app）に 1 回だけ。dedupe_key に 接続 ID と「needs_reauth になった時刻」を入れ、upsert の ignoreDuplicates で重複を落とす
+ *   （つなぎ直したあと、次に切れたときは時刻が変わるので、また 1 回届く）。
+ * - 保存に失敗したら、次に tokenStore が呼んだときにもう一度入れる（保存できた鍵だけ、同じプロセスの中で覚えておく）。
+ *   tokenStore は needs_reauth の行を読むたびにこのフックを呼ぶ。状態の更新と同じトランザクションにはしていない。
  * - 文面にエラーコード・トークン・メールを入れない。
  *
  * onConfigError（SF 側の設定の誤り。invalid_client など）
@@ -17,6 +19,9 @@
  */
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { SfConnRow, SfDeps } from '@/lib/crm/sf/tokenStore'
+
+/** 保存できた知らせの dedupe_key（このプロセスの中だけ）。入れ直しの DB アクセスを減らす。失敗したものは入れない */
+const savedNeedsReauthKeys = new Set<string>()
 
 const CONFIG_ERROR_INTERVAL_MS = 60 * 60 * 1000
 const INTERNAL_ORG_ROLES = ['owner', 'admin', 'member']
@@ -30,9 +35,17 @@ export type SfNotifier = {
 /** プロセスをまたいで共有する、コードごとの最後のログの時刻 */
 const lastConfigErrorLog = new Map<string, number>()
 
-/** テスト用: 1 時間の間引きの記録を空にする */
+/** テスト用: 1 時間の間引きの記録と、保存できた知らせの記録を空にする */
 export function resetSfConfigErrorThrottle(): void {
   lastConfigErrorLog.clear()
+  savedNeedsReauthKeys.clear()
+}
+
+/** 世代は「needs_reauth になった時刻」。読めない行は、トークンの世代番号で代える */
+function needsReauthKey(row: SfConnRow): string {
+  const at = row.needsReauthAt ? Date.parse(row.needsReauthAt) : NaN
+  const gen = Number.isFinite(at) ? `t${at}` : `v${row.tokenVersion}`
+  return `crm_sf_needs_reauth:${row.spaceId}:${row.connId}:${gen}`
 }
 
 async function resolveRecipients(db: SupabaseClient, row: SfConnRow): Promise<string[]> {
@@ -65,6 +78,8 @@ export function createSfNotifier(db: SupabaseClient, opts: { now?: () => number 
   return {
     async onNeedsReauth(row) {
       try {
+        const dedupeKey = needsReauthKey(row)
+        if (savedNeedsReauthKeys.has(dedupeKey)) return
         const recipients = await resolveRecipients(db, row)
         if (recipients.length === 0) return
         const rows = recipients.map((toUserId) => ({
@@ -73,7 +88,7 @@ export function createSfNotifier(db: SupabaseClient, opts: { now?: () => number 
           to_user_id: toUserId,
           channel: 'in_app',
           type: 'crm_sf_needs_reauth',
-          dedupe_key: `crm_sf_needs_reauth:${row.spaceId}:${row.connId}:${row.tokenVersion}`,
+          dedupe_key: dedupeKey,
           payload: {
             title: 'Salesforce との接続が切れました',
             message: 'もう一度つなぎ直すまで、Salesforce からの取り込みは止まります。設定の「営業」から再接続してください。',
@@ -82,6 +97,7 @@ export function createSfNotifier(db: SupabaseClient, opts: { now?: () => number 
         }))
         const { error } = await db.from('notifications').upsert(rows, { onConflict: 'to_user_id,channel,dedupe_key', ignoreDuplicates: true })
         if (error) console.error('crm sf: needs_reauth notification failed', row.spaceId)
+        else savedNeedsReauthKeys.add(dedupeKey)
       } catch {
         console.error('crm sf: needs_reauth notification threw', row.spaceId)
       }

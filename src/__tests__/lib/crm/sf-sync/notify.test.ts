@@ -30,7 +30,7 @@ const row = (over: Partial<SfConnRow> = {}): SfConnRow => ({
 })
 
 type Tables = Record<string, unknown[]>
-function fakeAdmin(tables: Tables) {
+function fakeAdmin(tables: Tables, ctl: { upsertError?: boolean } = {}) {
   const upserts: Array<{ rows: Array<Record<string, unknown>>; opts: unknown }> = []
   const writes: string[] = []
   const from = (table: string) => {
@@ -40,7 +40,7 @@ function fakeAdmin(tables: Tables) {
     b.upsert = (rows: Array<Record<string, unknown>>, opts: unknown) => {
       writes.push(`${table}.upsert`)
       upserts.push({ rows, opts })
-      return Promise.resolve({ error: null })
+      return Promise.resolve({ error: ctl.upsertError ? { code: 'x' } : null })
     }
     b.then = (resolve: (v: unknown) => void) => resolve({ data: tables[table] ?? [], error: null })
     return b
@@ -78,6 +78,8 @@ describe('通知の種類 crm_sf_needs_reauth', () => {
 })
 
 describe('onNeedsReauth', () => {
+  beforeEach(() => resetSfConfigErrorThrottle())
+
   it('接続した本人と、管理できて編集のチェックがある社内の人に 1 通ずつ入れる（相手先・編集だけの人には入れない）', async () => {
     const a = fakeAdmin(tables())
     await createSfNotifier(a.client).onNeedsReauth(row(), 'invalid_grant')
@@ -94,7 +96,7 @@ describe('onNeedsReauth', () => {
     await n.onNeedsReauth(row(), 'invalid_grant')
     const keys = new Set(a.upserts.flatMap((u) => u.rows.map((r) => r.dedupe_key)))
     expect(keys.size).toBe(1)
-    expect([...keys][0]).toBe(`crm_sf_needs_reauth:${SPACE}:${CONN}:3`)
+    expect([...keys][0]).toBe(`crm_sf_needs_reauth:${SPACE}:${CONN}:v3`)
     expect(a.upserts[0].opts).toEqual({ onConflict: 'to_user_id,channel,dedupe_key', ignoreDuplicates: true })
   })
 
@@ -104,6 +106,33 @@ describe('onNeedsReauth', () => {
     await n.onNeedsReauth(row({ tokenVersion: 3 }), 'invalid_grant')
     await n.onNeedsReauth(row({ tokenVersion: 5 }), 'invalid_grant')
     expect(new Set(a.upserts.flatMap((u) => u.rows.map((r) => r.dedupe_key))).size).toBe(2)
+  })
+
+  it('needs_reauth になった時刻（世代）が違えば別の通知。同じ時刻なら同じ dedupe_key', async () => {
+    const a = fakeAdmin(tables())
+    const n = createSfNotifier(a.client)
+    await n.onNeedsReauth(row({ needsReauthAt: '2026-12-10T01:00:00.000Z' }), 'refresh_unknown')
+    await n.onNeedsReauth(row({ needsReauthAt: '2026-12-10T01:00:00.000Z' }), 'refresh_unknown')
+    await n.onNeedsReauth(row({ needsReauthAt: '2026-12-10T05:00:00.000Z' }), 'refresh_unknown')
+    const keys = [...new Set(a.upserts.flatMap((u) => u.rows.map((r) => r.dedupe_key)))]
+    expect(keys).toHaveLength(2)
+    expect(keys[0]).toBe(`crm_sf_needs_reauth:${SPACE}:${CONN}:t${Date.parse('2026-12-10T01:00:00.000Z')}`)
+  })
+
+  it('保存に失敗したら、次の呼び出しでもう一度入れる。入ったあとは同じプロセスでは DB を触らない', async () => {
+    const ctl = { upsertError: true }
+    const a = fakeAdmin(tables(), ctl)
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const n = createSfNotifier(a.client)
+    const r = row({ needsReauthAt: '2026-12-10T01:00:00.000Z' })
+    await n.onNeedsReauth(r, 'invalid_grant')
+    expect(a.upserts).toHaveLength(1)
+    ctl.upsertError = false
+    await n.onNeedsReauth(r, 'invalid_grant')
+    expect(a.upserts).toHaveLength(2)
+    await n.onNeedsReauth(r, 'invalid_grant')
+    expect(a.upserts).toHaveLength(2)
+    err.mockRestore()
   })
 
   it('文面にコード・トークン・メールを入れない。リンクは設定画面', async () => {
@@ -163,6 +192,8 @@ describe('onConfigError', () => {
 })
 
 describe('withSfNotifications', () => {
+  beforeEach(() => resetSfConfigErrorThrottle())
+
   it('SfDeps に 2 つの hook を足し、もとの値はそのまま残す', async () => {
     const a = fakeAdmin(tables())
     const base = { fetch: vi.fn(), encrypt: vi.fn(), decrypt: vi.fn(), clientId: 'id', clientSecret: 'sec' } as unknown as SfDeps
