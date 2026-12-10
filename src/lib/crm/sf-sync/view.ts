@@ -85,7 +85,7 @@ export type DryObjectCounts = {
 
 export type DryUsers = { matched: number; unmatchedSf: number; unmatchedMembers: number; ambiguous: number }
 
-export type DrySample = { object: SyncObject; sfId: string; kind: 'create' | 'rewrite' | 'unmappable'; fields: string[]; reason: string | null }
+export type DrySample = { object: SyncObject; sfId: string | null; kind: 'create' | 'rewrite' | 'unmappable'; fields: string[]; reason: string | null }
 
 export type DryResult = {
   total: DryObjectCounts
@@ -137,11 +137,12 @@ export function parseDryCounts(counts: unknown): DryResult | null {
     for (const s of counts.samples) {
       if (!isRecord(s)) continue
       const object = SYNC_OBJECTS.find((o) => o === s.object)
-      if (!object || typeof s.sfId !== 'string') continue
+      if (!object) continue
       if (s.kind !== 'create' && s.kind !== 'rewrite' && s.kind !== 'unmappable') continue
       samples.push({
         object,
-        sfId: s.sfId,
+        // 18 桁の英数字だけ通す。それ以外（古い記録に残った元の文字列など）は出さない
+        sfId: typeof s.sfId === 'string' && /^[A-Za-z0-9]{18}$/.test(s.sfId) ? s.sfId : null,
         kind: s.kind,
         fields: Array.isArray(s.fields) ? s.fields.filter((x): x is string => typeof x === 'string') : [],
         reason: typeof s.reason === 'string' ? s.reason : null,

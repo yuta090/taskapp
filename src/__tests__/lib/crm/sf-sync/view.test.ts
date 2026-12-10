@@ -103,6 +103,19 @@ describe('parseDryCounts', () => {
     expect(r?.samples).toHaveLength(1)
   })
 
+  it('見本の ID は 18 桁の英数字だけ通す。それ以外（古い記録に残った元の文字列）は null にして出さない', () => {
+    const r = parseDryCounts({
+      ...counts,
+      samples: [
+        { object: 'Account', sfId: 'secret-not-an-id', kind: 'unmappable', reason: 'invalid_id' },
+        { object: 'Account', sfId: null, kind: 'unmappable', reason: 'invalid_id' },
+        { object: 'Account', sfId: '001000000000001AAA', kind: 'create' },
+      ],
+    })
+    expect(r?.samples.map((s) => s.sfId)).toEqual([null, null, '001000000000001AAA'])
+    expect(JSON.stringify(r)).not.toContain('secret-not-an-id')
+  })
+
   it('形が違う・空なら null（壊れた値を画面に出さない）', () => {
     expect(parseDryCounts(null)).toBeNull()
     expect(parseDryCounts({})).toBeNull()

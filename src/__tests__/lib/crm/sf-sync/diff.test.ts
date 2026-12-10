@@ -57,6 +57,20 @@ describe('diffObject', () => {
     expect(out.samples[0]).toMatchObject({ kind: 'unmappable', reason: 'ambiguous_match' })
   })
 
+  it('ID の形が正しくない行は「写せない」。見本には元の文字列を残さず、理由だけ残す', () => {
+    const bad = 'secret-not-an-id'
+    const out = diffObject(input({ sfRecords: [{ Id: bad, IsDeleted: false, Name: 'A' }, rec(2, { Name: 'B' })] }))
+    expect(out.unmappable).toBe(1)
+    expect(out.samples[0]).toMatchObject({ kind: 'unmappable', reason: 'invalid_id', sfId: null })
+    expect(JSON.stringify(out.samples)).not.toContain(bad)
+  })
+
+  it('15 桁で来た ID も、見本には検証を通った 18 桁で残す', () => {
+    const fifteen = id18(7).slice(0, 15)
+    const out = diffObject(input({ sfRecords: [{ Id: fifteen, IsDeleted: false, Name: 'A' }] }))
+    expect(out.samples[0]).toMatchObject({ kind: 'create', sfId: id18(7) })
+  })
+
   it('必須の Name が空・長すぎる・法人番号の形が違う行は「写せない」', () => {
     const p = plans(['Name', 'CorporateNumber__c'])
     const out = diffObject(

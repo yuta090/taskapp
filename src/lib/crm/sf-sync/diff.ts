@@ -50,7 +50,8 @@ export type SampleReason = 'ambiguous_match' | 'invalid_id' | 'required_empty' |
 
 export type DiffSample = {
   object: SyncObject
-  sfId: string
+  /** 形の検査（18 桁・接頭辞・末尾の検査文字）を通った ID だけ。通らなかった行は null（元の文字列は残さない） */
+  sfId: string | null
   kind: 'create' | 'rewrite' | 'unmappable'
   /** 変わる項目の SF 名（値は入れない） */
   fields?: string[]
@@ -189,8 +190,10 @@ export function diffObject(input: DiffInput): ObjectDiff {
 
   for (const record of input.sfRecords.slice(0, MAX_ROWS)) {
     out.checked++
-    const sfId = typeof record.Id === 'string' ? record.Id : ''
-    const match = matcher(sfId)
+    const rawId = typeof record.Id === 'string' ? record.Id : ''
+    // 見本に残すのは、形の検査を通った 18 桁だけ（通らなかった元の文字列は、理由コードだけ残して捨てる）
+    const sfId = normalizeObjectSfId(input.sobject, rawId)
+    const match = matcher(rawId)
     if (match.kind === 'invalid') {
       out.unmappable++
       sample({ object: input.sobject, sfId, kind: 'unmappable', reason: 'invalid_id' })

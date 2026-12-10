@@ -282,8 +282,8 @@ function DryResultView({ result, finishedAt }: { result: DryResult; finishedAt: 
           <summary className="cursor-pointer text-xs text-gray-600">内訳の見本（最大 20 件）</summary>
           <ul className="mt-1 space-y-0.5">
             {result.samples.map((s, i) => (
-              <li key={`${s.sfId}-${i}`} className="text-xs text-gray-600">
-                {OBJECT_LABEL[s.object]} <span className="font-mono">{s.sfId}</span>・{KIND_TEXT[s.kind]}
+              <li key={`${s.sfId ?? 'invalid'}-${i}`} className="text-xs text-gray-600">
+                {OBJECT_LABEL[s.object]} <span className="font-mono">{s.sfId ?? '（ID が正しくない）'}</span>・{KIND_TEXT[s.kind]}
                 {s.reason ? `（${REASON_TEXT[s.reason] ?? s.reason}）` : s.fields.length > 0 ? `（${s.fields.join('・')}）` : ''}
               </li>
             ))}
