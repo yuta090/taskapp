@@ -98,15 +98,15 @@ function localColumns(plans: readonly FieldPlan[]): string[] {
 
 /**
  * 読む行数の配分。総数の少ない側から順に、残りを「まだ決めていない数」で割った枠と総数の小さいほうを取り、
- * 余りをあとの側へ回す（取引先 2,500・責任者 50 なら 1,950 + 50）。どの側も最低 1 行（LIMIT 0 にしない）
+ * 余りをあとの側へ回す（取引先 2,500・責任者 50 なら 1,950 + 50）。総数が 0 の側は 0（明細は読まず、枠は全部もう一方へ）
  */
 export function allocateRowLimits(totals: readonly number[], max: number): number[] {
-  const limits = totals.map(() => 1)
+  const limits = totals.map(() => 0)
   let budget = max
   const order = totals.map((t, i) => i).sort((a, b) => totals[a] - totals[b])
   for (const [k, i] of order.entries()) {
-    const share = Math.max(1, Math.floor(budget / (order.length - k)))
-    limits[i] = Math.max(1, Math.min(share, Math.floor(totals[i])))
+    const share = Math.floor(budget / (order.length - k))
+    limits[i] = Math.max(0, Math.min(share, Math.floor(totals[i])))
     budget = Math.max(0, budget - limits[i])
   }
   return limits
@@ -224,7 +224,11 @@ async function execute(
   for (const [i, o] of objects.entries()) {
     const plans = plansByObject[o] ?? []
     const total = totals[i]
-    const read = await queryRecords(rest, conn, { sobject: o, fields: plans.map((p) => p.sf), limit: limits[i] })
+    // 総数が 0 なら明細は読まない（LIMIT 0 の問い合わせも出さない）
+    const read =
+      limits[i] > 0
+        ? await queryRecords(rest, conn, { sobject: o, fields: plans.map((p) => p.sf), limit: limits[i] })
+        : { records: [], truncated: false }
     const localRows = o === 'Account' ? localAccounts : await repo.loadLocalRows(spaceId, o, localColumns(plans))
     if (o === 'Account') {
       incomingAccounts = new Set(

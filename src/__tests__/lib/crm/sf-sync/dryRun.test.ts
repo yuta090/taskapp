@@ -327,11 +327,15 @@ describe('読む行数の予算（取引先と責任者で 2,000 行を分け合
     ])
   })
 
-  it('総数が 0 でも 1 行分の枠は取る（LIMIT 0 にしない）。もう一方は 1,999 まで', async () => {
-    expect(await run({ Account: 0, Contact: 5000 })).toEqual([
-      { sobject: 'Account', limit: 1 },
-      { sobject: 'Contact', limit: 1999 },
-    ])
+  it('総数が 0 の対象は明細を読まず、全枠をもう一方へ（取引先 0・責任者 2,000 → 0 + 2,000）', async () => {
+    expect(await run({ Account: 0, Contact: 2000 })).toEqual([{ sobject: 'Contact', limit: 2000 }])
+  })
+
+  it('総数が 0 の対象があっても、結果は done（その対象は 0 件の差分）', async () => {
+    const { repo, finished } = fakeRepo({ loadLocalRows: vi.fn(async () => []) })
+    const routes = { ...okRoutes, 'SELECT COUNT() FROM Account': { totalSize: 0, done: true, records: [] } }
+    await runDryRun(deps(repo, routes), { runId: RUN, spaceId: SPACE })
+    expect(finished[0].state).toBe('done')
   })
 
   it('1 つだけ選ぶと、そのオブジェクトが 2,000 まで（総数が多いとき）', async () => {
