@@ -225,21 +225,51 @@ describe('読む行数の予算（取引先と責任者で 2,000 行を分け合
       .filter((u) => /FROM (Account|Contact) WHERE IsDeleted = false ORDER BY/.test(u))
       .map((u) => ({ sobject: /FROM (\w+)/.exec(u)?.[1], limit: Number(/LIMIT (\d+)/.exec(u)?.[1]) }))
 
-  it('2 つ選ぶと、取引先は半分（1,000）まで。責任者は残り（読めた分を引いた数）まで', async () => {
+  const run = async (counts: { Account: number; Contact: number }) => {
     const { repo } = fakeRepo()
-    const fetchSpy = vi.fn(sfFetch(okRoutes))
-    await runDryRun({ ...deps(repo), rest: { fetch: fetchSpy as unknown as typeof fetch } }, { runId: RUN, spaceId: SPACE })
-    // 取引先は 2 行しか返らない → 責任者は 2,000 - 2
-    expect(limitsOf(fetchSpy)).toEqual([
+    const routes = {
+      ...okRoutes,
+      'SELECT COUNT() FROM Account': { totalSize: counts.Account, done: true, records: [] },
+      'SELECT COUNT() FROM Contact': { totalSize: counts.Contact, done: true, records: [] },
+    }
+    const fetchSpy = vi.fn(sfFetch(routes))
+    await runDryRun({ ...deps(repo, routes), rest: { fetch: fetchSpy as unknown as typeof fetch } }, { runId: RUN, spaceId: SPACE })
+    return limitsOf(fetchSpy)
+  }
+
+  it('両方が多いときは 1,000 ずつ', async () => {
+    expect(await run({ Account: 5000, Contact: 5000 })).toEqual([
       { sobject: 'Account', limit: 1000 },
-      { sobject: 'Contact', limit: 1998 },
+      { sobject: 'Contact', limit: 1000 },
     ])
   })
 
-  it('1 つだけ選ぶと、そのオブジェクトが 2,000 まで', async () => {
+  it('責任者が少なければ、余りは取引先に回る（取引先 2,500・責任者 50 → 1,950 + 50）', async () => {
+    expect(await run({ Account: 2500, Contact: 50 })).toEqual([
+      { sobject: 'Account', limit: 1950 },
+      { sobject: 'Contact', limit: 50 },
+    ])
+  })
+
+  it('取引先が少なければ、余りは責任者に回る（取引先 30・責任者 9,000 → 30 + 1,970）', async () => {
+    expect(await run({ Account: 30, Contact: 9000 })).toEqual([
+      { sobject: 'Account', limit: 30 },
+      { sobject: 'Contact', limit: 1970 },
+    ])
+  })
+
+  it('総数が 0 でも 1 行分の枠は取る（LIMIT 0 にしない）。もう一方は 1,999 まで', async () => {
+    expect(await run({ Account: 0, Contact: 5000 })).toEqual([
+      { sobject: 'Account', limit: 1 },
+      { sobject: 'Contact', limit: 1999 },
+    ])
+  })
+
+  it('1 つだけ選ぶと、そのオブジェクトが 2,000 まで（総数が多いとき）', async () => {
     const { repo } = fakeRepo({ loadSettings: vi.fn(async () => settings({ objects: ['Contact'], fieldMap: { Contact: ['LastName'] } })) })
-    const fetchSpy = vi.fn(sfFetch(okRoutes))
-    await runDryRun({ ...deps(repo), rest: { fetch: fetchSpy as unknown as typeof fetch } }, { runId: RUN, spaceId: SPACE })
+    const routes = { ...okRoutes, 'SELECT COUNT() FROM Contact': { totalSize: 9000, done: true, records: [] } }
+    const fetchSpy = vi.fn(sfFetch(routes))
+    await runDryRun({ ...deps(repo, routes), rest: { fetch: fetchSpy as unknown as typeof fetch } }, { runId: RUN, spaceId: SPACE })
     expect(limitsOf(fetchSpy)).toEqual([{ sobject: 'Contact', limit: 2000 }])
   })
 

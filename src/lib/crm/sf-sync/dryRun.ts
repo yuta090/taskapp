@@ -96,6 +96,22 @@ function localColumns(plans: readonly FieldPlan[]): string[] {
   return [...new Set(plans.filter((p) => p.kind !== 'custom').map((p) => p.column))]
 }
 
+/**
+ * 読む行数の配分。総数の少ない側から順に、残りを「まだ決めていない数」で割った枠と総数の小さいほうを取り、
+ * 余りをあとの側へ回す（取引先 2,500・責任者 50 なら 1,950 + 50）。どの側も最低 1 行（LIMIT 0 にしない）
+ */
+export function allocateRowLimits(totals: readonly number[], max: number): number[] {
+  const limits = totals.map(() => 1)
+  let budget = max
+  const order = totals.map((t, i) => i).sort((a, b) => totals[a] - totals[b])
+  for (const [k, i] of order.entries()) {
+    const share = Math.max(1, Math.floor(budget / (order.length - k)))
+    limits[i] = Math.max(1, Math.min(share, Math.floor(totals[i])))
+    budget = Math.max(0, budget - limits[i])
+  }
+  return limits
+}
+
 export async function runDryRun(deps: DryRunDeps, args: { runId: string; spaceId: string }): Promise<void> {
   const { repo } = deps
   const { runId, spaceId } = args
@@ -197,17 +213,15 @@ async function execute(
 
   const diffs: Partial<Record<SyncObject, ObjectDiff>> = {}
   let incomingAccounts = new Set<string>()
-  // 読む行数は全体で MAX_ROWS。残りを、まだ読んでいないオブジェクトの数で割って、1 つあたりの上限にする
-  // （取引先が少なければ、余りは責任者に回る。取引先だけで使い切って責任者を 0 行にしない）
-  let budget = MAX_ROWS
+  // 読む行数は全体で MAX_ROWS。先に全オブジェクトの総数を取り、少ない側の余りをもう一方に回す（allocateRowLimits）
+  const totals = await Promise.all(objects.map((o) => countRecords(rest, conn, o)))
+  await verifyConnection()
+  await beat()
+  const limits = allocateRowLimits(totals, MAX_ROWS)
   for (const [i, o] of objects.entries()) {
     const plans = plansByObject[o] ?? []
-    const limit = Math.max(1, Math.floor(budget / (objects.length - i)))
-    const [total, read] = await Promise.all([
-      countRecords(rest, conn, o),
-      queryRecords(rest, conn, { sobject: o, fields: plans.map((p) => p.sf), limit }),
-    ])
-    budget = Math.max(0, budget - read.records.length)
+    const total = totals[i]
+    const read = await queryRecords(rest, conn, { sobject: o, fields: plans.map((p) => p.sf), limit: limits[i] })
     const localRows = o === 'Account' ? localAccounts : await repo.loadLocalRows(spaceId, o, localColumns(plans))
     if (o === 'Account') {
       incomingAccounts = new Set(
