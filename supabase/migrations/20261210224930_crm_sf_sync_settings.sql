@@ -152,8 +152,9 @@ grant select, insert, update, delete on table public.crm_sf_sync_runs to service
 -- 節 3: 設定を保存する関数
 --   呼べる人: 組織の owner / admin または社内でその space の admin（app_can_manage_crm）で、編集のチェックもあり
 --   （app_can_write_crm）、二要素認証が済んでいる人。つながっていない space には保存できない。
---   21a は向きが 'import' のときだけ受ける。対象は Account・Contact。
---   項目の対応は {"Account": ["Name", ...], "Contact": [...]}（SF の API 名の配列。形だけ確かめる）。
+--   21a は向きが 'import' のときだけ受ける。対象は Account・Contact を 1 つ以上。
+--   項目の対応は {"Account": ["Name", ...], "Contact": [...]}（選んだ対象ごと。SF の API 名の配列で、必須の項目を含む）。
+--   入力の規則はルートの parseSettingsInput と同じ（ルートを通らずに直接呼んでも、同じ規則で断る）。実行権は authenticated に付けたまま。
 --   向き・対象・項目の対応・残す側が変わったら、確定（approved_*）を外して state を unconfirmed に戻す。
 --   項目の対応が変わったオブジェクトは、カーソルを最初に戻す。戻り値は「確定を外したか」。
 -- =============================================================================
@@ -194,28 +195,36 @@ begin
     raise exception 'mfa required' using errcode = '42501';
   end if;
 
-  -- 入力の形（21a は取り込みだけ。Account・Contact だけ）
+  -- 入力の形。ルート（src/lib/crm/sf-sync/settings.ts の parseSettingsInput）と同じ規則。
+  --   ルートを通らずにこの関数を直接呼んでも、同じ規則で断る（最後の砦）。
+  --   21a は取り込みだけ。対象は Account・Contact を 1 つ以上（重複なし）。
+  --   項目の対応は、選んだ対象ごとに 1 つずつ（選んでいない対象の項目は入れない）。項目名は API 名の形（80 字まで）で、
+  --   1 対象 200 個まで・重複なし・必須の項目（Account は Name・Contact は LastName）を含む。
   if p_direction is distinct from 'import' then
     raise exception 'direction not supported' using errcode = '22023';
   end if;
   if p_conflict_winner is null or p_conflict_winner not in ('salesforce', 'taskapp') then
     raise exception 'invalid conflict_winner' using errcode = '22023';
   end if;
-  if p_objects is null or jsonb_typeof(p_objects) <> 'array' or jsonb_array_length(p_objects) > 2
+  if p_objects is null or jsonb_typeof(p_objects) <> 'array'
+     or jsonb_array_length(p_objects) < 1 or jsonb_array_length(p_objects) > 2
      or exists (select 1 from jsonb_array_elements(p_objects) e
                  where jsonb_typeof(e) <> 'string' or (e #>> '{}') not in ('Account', 'Contact'))
      or (select count(distinct e #>> '{}') from jsonb_array_elements(p_objects) e) <> jsonb_array_length(p_objects) then
     raise exception 'invalid objects' using errcode = '22023';
   end if;
   if p_field_map is null or jsonb_typeof(p_field_map) <> 'object'
-     or exists (select 1 from jsonb_object_keys(p_field_map) k where k not in ('Account', 'Contact')) then
+     or exists (select 1 from jsonb_object_keys(p_field_map) k where not p_objects @> to_jsonb(k::text)) then
     raise exception 'invalid field_map' using errcode = '22023';
   end if;
-  for v_obj in select k from jsonb_object_keys(p_field_map) k loop
-    if jsonb_typeof(p_field_map -> v_obj) <> 'array'
+  for v_obj in select e #>> '{}' from jsonb_array_elements(p_objects) e loop
+    if jsonb_typeof(p_field_map -> v_obj) is distinct from 'array'
        or jsonb_array_length(p_field_map -> v_obj) > 200
        or exists (select 1 from jsonb_array_elements(p_field_map -> v_obj) e
-                   where jsonb_typeof(e) <> 'string' or (e #>> '{}') !~ '^[A-Za-z][A-Za-z0-9_]{0,79}$') then
+                   where jsonb_typeof(e) <> 'string' or (e #>> '{}') !~ '^[A-Za-z][A-Za-z0-9_]{0,79}$')
+       or (select count(distinct e #>> '{}') from jsonb_array_elements(p_field_map -> v_obj) e)
+            <> jsonb_array_length(p_field_map -> v_obj)
+       or not (p_field_map -> v_obj) @> to_jsonb(case v_obj when 'Account' then 'Name' else 'LastName' end) then
       raise exception 'invalid field_map' using errcode = '22023';
     end if;
   end loop;

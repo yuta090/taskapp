@@ -278,6 +278,16 @@ select test.check('save_map_not_array', test.as('authenticated', :'sadm', test.q
 select test.check('save_map_bad_name', test.as('authenticated', :'sadm', test.q_save(p_map => '{"Account":["Name; drop"]}')), 'error:22023');
 select test.check('save_map_number', test.as('authenticated', :'sadm', test.q_save(p_map => '{"Account":[1]}')), 'error:22023');
 select test.check('save_map_not_object', test.as('authenticated', :'sadm', test.q_save(p_map => '["Name"]')), 'error:22023');
+-- ルートを通らずに（Bearer などで）直接呼んでも、ルートと同じ規則で断る（対象が空・必須項目なし・重複・選んでいない対象の項目）
+select test.check('save_objs_empty', test.as('authenticated', :'sadm', test.q_save(p_objs => '[]', p_map => '{}')), 'error:22023');
+select test.check('save_objs_null', test.as('authenticated', :'sadm', test.q_save(p_objs => 'null', p_map => '{}')), 'error:22023');
+select test.check('save_map_missing_selected', test.as('authenticated', :'sadm', test.q_save(p_map => '{"Account":["Name"]}')), 'error:22023');
+select test.check('save_map_missing_required_account', test.as('authenticated', :'sadm', test.q_save(p_map => '{"Account":["Industry"],"Contact":["LastName"]}')), 'error:22023');
+select test.check('save_map_missing_required_contact', test.as('authenticated', :'sadm', test.q_save(p_map => '{"Account":["Name"],"Contact":["Email"]}')), 'error:22023');
+select test.check('save_map_dup_name', test.as('authenticated', :'sadm', test.q_save(p_map => '{"Account":["Name","Name"],"Contact":["LastName"]}')), 'error:22023');
+select test.check('save_map_unselected_object', test.as('authenticated', :'sadm', test.q_save(p_objs => '["Account"]', p_map => '{"Account":["Name"],"Contact":["LastName"]}')), 'error:22023');
+select test.check('save_map_over_200', test.as('authenticated', :'sadm', test.q_save(p_map => (select '{"Account":["Name",' || string_agg('"F' || g || '"', ',') || '],"Contact":["LastName"]}' from generate_series(1, 200) g))), 'error:22023');
+select test.check('save_map_name_81', test.as('authenticated', :'sadm', test.q_save(p_map => '{"Account":["Name","' || repeat('a', 81) || '"],"Contact":["LastName"]}')), 'error:22023');
 -- 接続の無い space（S2）には保存できない（s2adm は S2 の付けられる人で編集のチェックもある）
 select test.check('save_not_connected', test.as('authenticated', :'s2adm', test.q_save(p_space => :'S2')), 'error:P0002');
 select test.check('save_unknown_space', test.as('authenticated', :'sadm', test.q_save(p_space => 'b1000000-0000-0000-0000-0000000009ff')), 'error:42501');
