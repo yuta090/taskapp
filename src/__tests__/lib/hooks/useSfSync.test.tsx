@@ -11,6 +11,7 @@ vi.mock('@/lib/supabase/client', () => ({ createClient: () => mocks.client }))
 import { useSfSync } from '@/lib/hooks/useSfSync'
 
 const SPACE = '11111111-1111-4111-8111-111111111111'
+const SF_ORG = '00D000000000062EAA'
 
 const catalogResponse = {
   fields: {
@@ -43,7 +44,7 @@ function setup(db: Db, fetchImpl: (path: string, body: Record<string, unknown>) 
   )
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>
-  const { result } = renderHook(() => useSfSync({ spaceId: SPACE }), { wrapper })
+  const { result } = renderHook(() => useSfSync({ spaceId: SPACE, sfOrgId: SF_ORG }), { wrapper })
   return { mock, qc, result, calls }
 }
 
@@ -145,6 +146,20 @@ describe('useSfSync の保存（保存ボタンなし・すぐ反映）', () => 
   })
 })
 
+describe('useSfSync の接続の取り違え防止', () => {
+  it('最後の予行は、いまの接続の組織（sf_org_id）で絞って読む（旧組織の結果を出さない）', async () => {
+    const { mock, result } = setup({ settings: null, run: null }, okFetch)
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    const runsCall = mock.calls.find((c) => c.table === 'crm_sf_sync_runs')!
+    const eqs = runsCall.ops.filter((o) => o.op === 'eq').map((o) => o.args)
+    expect(eqs).toContainEqual(['sf_org_id', SF_ORG])
+  })
+
+  it('キャッシュのキーに組織 ID が入る（つなぎ直して組織が変わったら別の入れ物になる）', () => {
+    expect(crmQueryKeys.sfSyncLastRun(SPACE, SF_ORG)).not.toEqual(crmQueryKeys.sfSyncLastRun(SPACE, '00D000000000099EAA'))
+  })
+})
+
 describe('useSfSync の予行', () => {
   it('設定が未保存なら先に既定を保存してから始め、押した瞬間に「待っている」を出す', async () => {
     // 本物ではサーバーが記録を作ってから 202 を返す。読み直しで消えないよう、記録のある状態を真似る
@@ -161,7 +176,7 @@ describe('useSfSync の予行', () => {
     })
     const paths = calls.map((c) => c.path.split('/').pop())
     expect(paths.indexOf('sync-settings')).toBeLessThan(paths.indexOf('dry-run'))
-    expect(qc.getQueryData<{ id: string; state: string }>(crmQueryKeys.sfSyncLastRun(SPACE))).toMatchObject({ id: 'run-1', state: 'queued' })
+    expect(qc.getQueryData<{ id: string; state: string }>(crmQueryKeys.sfSyncLastRun(SPACE, SF_ORG))).toMatchObject({ id: 'run-1', state: 'queued' })
   })
 
   it('動いている間は running。止まったら false', async () => {
@@ -176,6 +191,6 @@ describe('useSfSync の予行', () => {
     await waitFor(() => expect(result.current.settings).not.toBeNull())
     const spy = vi.spyOn(qc, 'invalidateQueries')
     await expect(act(async () => result.current.startDryRun())).rejects.toThrow('already_running')
-    expect(spy).toHaveBeenCalledWith({ queryKey: crmQueryKeys.sfSyncLastRun(SPACE) })
+    expect(spy).toHaveBeenCalledWith({ queryKey: crmQueryKeys.sfSyncLastRun(SPACE, SF_ORG) })
   })
 })

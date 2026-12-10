@@ -108,6 +108,7 @@ create table if not exists public.crm_sf_sync_runs (
   finished_at   timestamptz,
   fingerprint   text,
   sf_org_id     text,
+  conn_id       uuid,
   counts        jsonb not null default '{}'::jsonb,
   stop_reason   text,
   requested_by  uuid references auth.users (id) on delete set null,
@@ -125,6 +126,10 @@ create table if not exists public.crm_sf_sync_runs (
   constraint crm_sf_sync_runs_stop_reason_check check (stop_reason is null or stop_reason ~ '^[a-z_]{1,40}$')
 );
 
+-- conn_id・sf_org_id: 実行を始めた時点の接続（crm_sf_connections.conn_id と SF の組織 ID）。切断・再接続で組織が入れ替わっても、
+--   旧組織の結果を新しい組織のものとして残さないための基準（実行中と完了の直前にいまの接続と照合する）。
+alter table public.crm_sf_sync_runs add column if not exists conn_id uuid;
+
 comment on table public.crm_sf_sync_runs is
   'CRM の Salesforce 同期: 予行（dry）と本番（apply）の実行の記録。同時に動くのは space ごとに 1 本（部分一意インデックス）';
 
@@ -138,7 +143,7 @@ create index if not exists crm_sf_sync_runs_space_created_idx
 select public.crm_attach('public.crm_sf_sync_runs'::regclass, 'manage');
 
 grant select (id, space_id, org_id, mode, state, heartbeat_at, started_at, finished_at, fingerprint,
-              sf_org_id, counts, stop_reason, requested_by, created_at, updated_at, updated_by)
+              sf_org_id, conn_id, counts, stop_reason, requested_by, created_at, updated_at, updated_by)
   on table public.crm_sf_sync_runs to authenticated;
 grant select, insert, update, delete on table public.crm_sf_sync_runs to service_role;
 

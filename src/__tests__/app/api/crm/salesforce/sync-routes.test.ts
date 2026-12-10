@@ -8,6 +8,7 @@ import { NextRequest, NextResponse } from 'next/server'
 
 const SPACE = '11111111-1111-4111-8111-111111111111'
 const ORG = '22222222-2222-4222-8222-222222222222'
+const CONN = '55555555-5555-4555-8555-555555555555'
 const USER = '33333333-3333-4333-8333-333333333333'
 const RUN = '44444444-4444-4444-8444-444444444444'
 const APP = 'https://app.example.com'
@@ -139,7 +140,7 @@ beforeEach(() => {
   admin.insertResult = { data: [{ id: RUN }], error: null }
   admin.writes = []
   createAdminMock.mockImplementation(() => adminClient())
-  connRepo.read.mockResolvedValue({ spaceId: SPACE, status: 'active', sfOrgId: '00D000000000062EAA' })
+  connRepo.read.mockResolvedValue({ spaceId: SPACE, connId: CONN, status: 'active', sfOrgId: '00D000000000062EAA' })
   getTokenMock.mockResolvedValue({ ok: true, accessToken: 'TOKEN', instanceUrl: 'https://acme.my.salesforce.com' })
   fetchMock.mockImplementation(async (url: string) => {
     if (String(url).includes('/describe')) {
@@ -294,7 +295,7 @@ describe('POST dry-run', () => {
     expect(await res.json()).toEqual({ runId: RUN })
     const inserts = admin.writes.filter((w) => w.op === 'insert')
     expect(inserts).toHaveLength(1)
-    expect(inserts[0]).toMatchObject({ table: 'crm_sf_sync_runs', payload: { space_id: SPACE, org_id: ORG, mode: 'dry', state: 'queued', requested_by: USER } })
+    expect(inserts[0]).toMatchObject({ table: 'crm_sf_sync_runs', payload: { space_id: SPACE, org_id: ORG, mode: 'dry', state: 'queued', requested_by: USER, conn_id: CONN, sf_org_id: '00D000000000062EAA' } })
     expect(mockAfter).toHaveBeenCalledTimes(1)
     expect(runDryRunMock).toHaveBeenCalledTimes(1)
     expect(runDryRunMock.mock.calls[0][1]).toEqual({ runId: RUN, spaceId: SPACE })

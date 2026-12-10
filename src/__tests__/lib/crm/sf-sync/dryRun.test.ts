@@ -5,6 +5,7 @@ import { normalizeSfId } from '@/lib/crm/sf/loginHost'
 const SPACE = '11111111-1111-4111-8111-111111111111'
 const RUN = '22222222-2222-4222-8222-222222222222'
 const SF_ORG = '00D000000000062EAA'
+const CONN = '33333333-3333-4333-8333-333333333333'
 const conn = { instanceUrl: 'https://example.my.salesforce.com', accessToken: 'TOKEN-SECRET' }
 
 const acct = (n: number) => `001${String(n).padStart(12, '0')}`
@@ -19,13 +20,13 @@ const settings = (over: Partial<SettingsRow> = {}): SettingsRow => ({
 function fakeRepo(over: Partial<DryRunRepo> = {}) {
   const finished: FinishPatch[] = []
   const repo: DryRunRepo = {
-    claimRun: vi.fn(async () => ({ mode: 'dry' as const })),
+    claimRun: vi.fn(async () => ({ mode: 'dry' as const, connId: CONN, sfOrgId: SF_ORG })),
     heartbeat: vi.fn(async () => {}),
     finish: vi.fn(async (_id, patch) => {
       finished.push(patch)
     }),
     loadSettings: vi.fn(async () => settings()),
-    readSfOrgId: vi.fn(async () => SF_ORG),
+    readConnection: vi.fn(async () => ({ connId: CONN, sfOrgId: SF_ORG })),
     loadCustomDefs: vi.fn(async () => []),
     loadLocalRows: vi.fn(async (_s, sobject) =>
       sobject === 'Account' ? [{ id: 'la1', sf_id: acct(1), custom_fields: {}, name: '旧名', industry: null, owner_id: null }] : [],
@@ -116,7 +117,7 @@ describe('runDryRun', () => {
   })
 
   it('mode が dry でなければ実行しない（21a は予行だけ）', async () => {
-    const { repo, finished } = fakeRepo({ claimRun: vi.fn(async () => ({ mode: 'apply' as const })) })
+    const { repo, finished } = fakeRepo({ claimRun: vi.fn(async () => ({ mode: 'apply' as const, connId: CONN, sfOrgId: SF_ORG })) })
     await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
     expect(finished[0]).toMatchObject({ state: 'stopped', stopReason: 'mode_unsupported' })
     expect(repo.loadLocalRows).not.toHaveBeenCalled()
@@ -173,6 +174,59 @@ describe('runDryRun', () => {
   })
 })
 
+describe('接続の固定（切断・再接続が重なっても、旧組織の結果を新組織の指紋で残さない）', () => {
+  const NEW_CONN = '44444444-4444-4444-8444-444444444444'
+
+  it('開始時に固定した接続と、いまの接続が違えば、SF を読まずに connection_changed で止まる', async () => {
+    const { repo, finished } = fakeRepo({ readConnection: vi.fn(async () => ({ connId: NEW_CONN, sfOrgId: SF_ORG })) })
+    const fetchSpy = vi.fn(sfFetch(okRoutes))
+    await runDryRun({ ...deps(repo), rest: { fetch: fetchSpy as unknown as typeof fetch } }, { runId: RUN, spaceId: SPACE })
+    expect(finished).toEqual([{ state: 'stopped', stopReason: 'connection_changed' }])
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it('同じ接続 ID でも組織 ID が違えば止まる', async () => {
+    const { repo, finished } = fakeRepo({ readConnection: vi.fn(async () => ({ connId: CONN, sfOrgId: '00D000000000099EAA' })) })
+    await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+    expect(finished[0]).toMatchObject({ state: 'stopped', stopReason: 'connection_changed' })
+  })
+
+  it('SF を読んでいる間に接続が差し替わったら、done にせず止まる（完了の直前にも照合する）', async () => {
+    let n = 0
+    const readConnection = vi.fn(async () => {
+      n++
+      // 最後の照合だけ新しい接続（読んでいる間に切断・再接続された）
+      return n >= 4 ? { connId: NEW_CONN, sfOrgId: '00D000000000099EAA' } : { connId: CONN, sfOrgId: SF_ORG }
+    })
+    const { repo, finished } = fakeRepo({ readConnection })
+    await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+    expect(readConnection.mock.calls.length).toBeGreaterThanOrEqual(4)
+    expect(finished).toHaveLength(1)
+    expect(finished[0]).toMatchObject({ state: 'stopped', stopReason: 'connection_changed' })
+    expect(finished[0].fingerprint).toBeUndefined()
+    expect(finished[0].counts).toBeUndefined()
+  })
+
+  it('接続が消えていたら（切断された）止まる', async () => {
+    const { repo, finished } = fakeRepo({ readConnection: vi.fn(async () => null) })
+    await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+    expect(finished[0]).toMatchObject({ state: 'stopped', stopReason: 'connection_changed' })
+  })
+
+  it('run の行に固定した接続が無ければ（開始時に固定されていない）動かさない', async () => {
+    const { repo, finished } = fakeRepo({ claimRun: vi.fn(async () => ({ mode: 'dry' as const, connId: null, sfOrgId: null })) })
+    await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+    expect(finished[0]).toMatchObject({ state: 'stopped', stopReason: 'connection_changed' })
+    expect(repo.loadSettings).not.toHaveBeenCalled()
+  })
+
+  it('指紋と記録する組織 ID は、開始時に固定した値を使う', async () => {
+    const { repo, finished } = fakeRepo()
+    await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+    expect(finished[0].sfOrgId).toBe(SF_ORG)
+  })
+})
+
 describe('担当者 ID の鍵', () => {
   it('テストの SF ユーザー ID は 18 桁にできる形', () => {
     expect(normalizeSfId('005000000000001', '005')).not.toBeNull()
@@ -217,7 +271,7 @@ describe('supabaseDryRunRepo', () => {
     await repo.heartbeat(RUN)
     await repo.finish(RUN, { state: 'done', counts: { mode: 'dry' } })
     await repo.loadSettings(SPACE)
-    await repo.readSfOrgId(SPACE)
+    await repo.readConnection(SPACE)
     await repo.loadCustomDefs(SPACE, 'Account')
     await repo.loadLocalRows(SPACE, 'Account', ['name'])
     await repo.loadMemberEmails(SPACE)

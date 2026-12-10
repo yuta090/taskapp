@@ -37,6 +37,8 @@ const FIELDS_STALE_MS = 5 * 60 * 1000
 
 export interface UseSfSyncOptions {
   spaceId: string
+  /** いまの接続の Salesforce 組織 ID。最後の予行はこの組織のものだけを出す（つなぎ直しで旧組織の結果を見せない） */
+  sfOrgId: string
   /** false の間は取りに行かない。既定 true */
   enabled?: boolean
 }
@@ -97,11 +99,11 @@ function toView(row: Record<string, unknown>): SyncSettingsView {
 
 const isActive = (run: SfRunView | null | undefined) => run?.state === 'queued' || run?.state === 'running'
 
-export function useSfSync({ spaceId, enabled = true }: UseSfSyncOptions): UseSfSyncResult {
+export function useSfSync({ spaceId, sfOrgId, enabled = true }: UseSfSyncOptions): UseSfSyncResult {
   const supabase = useMemo(() => createClient() as unknown as SupabaseClient, [])
   const queryClient = useQueryClient()
   const settingsKey = crmQueryKeys.sfSyncSettings(spaceId)
-  const runKey = crmQueryKeys.sfSyncLastRun(spaceId)
+  const runKey = crmQueryKeys.sfSyncLastRun(spaceId, sfOrgId)
 
   const settingsQuery = useQuery({
     queryKey: settingsKey,
@@ -124,6 +126,7 @@ export function useSfSync({ spaceId, enabled = true }: UseSfSyncOptions): UseSfS
         .from('crm_sf_sync_runs')
         .select(RUN_COLUMNS)
         .eq('space_id', spaceId)
+        .eq('sf_org_id', sfOrgId)
         .eq('mode', 'dry')
         .order('created_at', { ascending: false })
         .limit(1)

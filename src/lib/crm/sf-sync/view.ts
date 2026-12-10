@@ -164,6 +164,7 @@ const STOP_TEXT: Record<string, string> = {
   sf_rate_limited: 'Salesforce の API の上限に達したため、止まりました。時間を置いてからもう一度実行してください。',
   sf_bad_response: 'Salesforce から想定外の応答があり、止まりました。',
   too_many_local_rows: 'TaskApp 側の件数が 10 万件を超えているため、予行できません。',
+  connection_changed: '予行の途中で Salesforce の接続が変わった（切断・つなぎ直し）ため、結果を残さず止めました。もう一度実行してください。',
   heartbeat_lost: '途中で止まったため、打ち切りました。もう一度実行してください。',
   internal_error: '予行の途中で問題が起き、止まりました。もう一度実行してください。',
 }

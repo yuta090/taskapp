@@ -127,6 +127,7 @@ describe('stopReasonText', () => {
     expect(stopReasonText('needs_reauth')).toContain('つなぎ直')
     expect(stopReasonText('sf_rate_limited')).toContain('Salesforce')
     expect(stopReasonText('too_many_local_rows')).toContain('10 万')
+    expect(stopReasonText('connection_changed')).toContain('接続が変わった')
     expect(stopReasonText('something_new')).toContain('止まりました')
     expect(stopReasonText(null)).toContain('止まりました')
   })

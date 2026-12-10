@@ -52,7 +52,16 @@ export async function POST(request: NextRequest) {
 
   const inserted = await admin
     .from('crm_sf_sync_runs')
-    .insert({ space_id: spaceId, org_id: orgId, mode: 'dry', state: 'queued', requested_by: user.id })
+    .insert({
+      space_id: spaceId,
+      org_id: orgId,
+      mode: 'dry',
+      state: 'queued',
+      requested_by: user.id,
+      // 開始時の接続を固定する。切断・再接続で組織が入れ替わっても、結果を取り違えないための基準
+      conn_id: conn.connId,
+      sf_org_id: conn.sfOrgId,
+    })
     .select('id')
   if (inserted.error) {
     return inserted.error.code === '23505' ? sfJson({ error: 'already_running' }, 409) : sfJson({ error: 'failed' }, 500)

@@ -37,12 +37,16 @@ export type FinishPatch = {
 
 /** 予行が使う口。書けるのは run の行だけ */
 export interface DryRunRepo {
-  /** queued → running にして mode を返す。他が先に取っていたら null */
-  claimRun(runId: string): Promise<{ mode: 'dry' | 'apply' } | null>
+  /**
+   * queued → running にして、mode と、開始時に run の行へ固定した接続（conn_id・sf_org_id）を返す。他が先に取っていたら null。
+   * 固定した値は、切断・再接続で組織が入れ替わっても取り違えないための基準
+   */
+  claimRun(runId: string): Promise<{ mode: 'dry' | 'apply'; connId: string | null; sfOrgId: string | null } | null>
   heartbeat(runId: string): Promise<void>
   finish(runId: string, patch: FinishPatch): Promise<void>
   loadSettings(spaceId: string): Promise<SettingsRow | null>
-  readSfOrgId(spaceId: string): Promise<string | null>
+  /** いまの接続（無ければ null）。固定した接続と同じかを確かめるために、何度も読む */
+  readConnection(spaceId: string): Promise<{ connId: string; sfOrgId: string } | null>
   loadCustomDefs(spaceId: string, sobject: SyncObject): Promise<CustomFieldDefShape[]>
   loadLocalRows(spaceId: string, sobject: SyncObject, columns: readonly string[]): Promise<LocalRow[]>
   /** 担当者の自動対応用。メールはメモリの中だけで使う */
@@ -91,7 +95,7 @@ export async function runDryRun(deps: DryRunDeps, args: { runId: string; spaceId
     if (!claimed) return
     try {
       if (claimed.mode !== 'dry') throw new Stop('mode_unsupported')
-      await execute(deps, runId, spaceId)
+      await execute(deps, runId, spaceId, claimed)
     } catch (e) {
       if (e instanceof Stop) {
         await repo.finish(runId, { state: 'stopped', stopReason: e.reason })
@@ -106,8 +110,22 @@ export async function runDryRun(deps: DryRunDeps, args: { runId: string; spaceId
   }
 }
 
-async function execute(deps: DryRunDeps, runId: string, spaceId: string): Promise<void> {
+async function execute(
+  deps: DryRunDeps,
+  runId: string,
+  spaceId: string,
+  claimed: { connId: string | null; sfOrgId: string | null },
+): Promise<void> {
   const { repo } = deps
+  // 開始時に固定した接続。以降はいまの接続がこれと同じかを、SF を読む前後と完了の直前に確かめる
+  const { connId, sfOrgId } = claimed
+  if (!connId || !sfOrgId) throw new Stop('connection_changed')
+  const verifyConnection = async () => {
+    const now = await repo.readConnection(spaceId)
+    if (!now || now.connId !== connId || now.sfOrgId !== sfOrgId) throw new Stop('connection_changed')
+  }
+  await verifyConnection()
+
   const settings = await repo.loadSettings(spaceId)
   if (!settings) throw new Stop('no_settings')
   if (settings.direction !== 'import') throw new Stop('direction_unsupported')
@@ -115,8 +133,8 @@ async function execute(deps: DryRunDeps, runId: string, spaceId: string): Promis
   const token = await deps.getToken(spaceId)
   if (!token.ok) throw new Stop(TOKEN_STOP[token.code] ?? 'sf_unavailable')
   const conn = { instanceUrl: token.instanceUrl, accessToken: token.accessToken }
-  const sfOrgId = await repo.readSfOrgId(spaceId)
-  if (!sfOrgId) throw new Stop('not_connected')
+  // トークンは「いまの接続」のもの。固定した接続のままかを、トークンを使う前に確かめる
+  await verifyConnection()
   await repo.heartbeat(runId)
 
   const objects = SYNC_OBJECTS.filter((o) => settings.objects.includes(o))
@@ -129,6 +147,7 @@ async function execute(deps: DryRunDeps, runId: string, spaceId: string): Promis
   // 担当者の自動対応（メールはメモリだけ）
   const [sfUsers, members] = await Promise.all([queryActiveUsers(deps.rest, conn), repo.loadMemberEmails(spaceId)])
   const users = autoMapUsers(sfUsers, members)
+  await verifyConnection()
   await repo.heartbeat(runId)
 
   // 参照の先になる取引先（責任者だけを選んでも、取引先の結びを調べるために読む）
@@ -170,6 +189,7 @@ async function execute(deps: DryRunDeps, runId: string, spaceId: string): Promis
       sfTotal: total,
       truncated: read.truncated || total > read.records.length,
     })
+    await verifyConnection()
     await repo.heartbeat(runId)
   }
 
@@ -181,6 +201,8 @@ async function execute(deps: DryRunDeps, runId: string, spaceId: string): Promis
     fieldMap: settings.fieldMap,
     conflictWinner: settings.conflictWinner,
   })
+  // 完了の直前にもう一度。ここで違えば、旧組織の結果を新しい組織のものとして残さない
+  await verifyConnection()
   await repo.finish(runId, {
     state: 'done',
     stopReason: null,
@@ -210,10 +232,10 @@ export function supabaseDryRunRepo(db: SupabaseClient): DryRunRepo {
         .update({ state: 'running', started_at: now, heartbeat_at: now })
         .eq('id', runId)
         .eq('state', 'queued')
-        .select('mode')
+        .select('mode, conn_id, sf_org_id')
       if (error || !data || data.length === 0) return null
-      const mode = (data[0] as { mode: string }).mode
-      return { mode: mode === 'dry' ? 'dry' : 'apply' }
+      const row = data[0] as { mode: string; conn_id: string | null; sf_org_id: string | null }
+      return { mode: row.mode === 'dry' ? 'dry' : 'apply', connId: row.conn_id ?? null, sfOrgId: row.sf_org_id ?? null }
     },
     async heartbeat(runId) {
       await runs().update({ heartbeat_at: localTimestamp() }).eq('id', runId).eq('state', 'running')
@@ -235,10 +257,11 @@ export function supabaseDryRunRepo(db: SupabaseClient): DryRunRepo {
       const row = (data?.[0] ?? null) as { direction: SettingsRow['direction']; objects: SyncObject[]; field_map: SettingsRow['fieldMap']; conflict_winner: SettingsRow['conflictWinner'] } | null
       return row ? { direction: row.direction, objects: row.objects, fieldMap: row.field_map ?? {}, conflictWinner: row.conflict_winner } : null
     },
-    async readSfOrgId(spaceId) {
-      const { data, error } = await db.from('crm_sf_connections').select('sf_org_id').eq('space_id', spaceId)
+    async readConnection(spaceId) {
+      const { data, error } = await db.from('crm_sf_connections').select('conn_id, sf_org_id').eq('space_id', spaceId)
       if (error) throw new Error('read_connection_failed')
-      return ((data?.[0] as { sf_org_id?: string } | undefined)?.sf_org_id) ?? null
+      const row = data?.[0] as { conn_id?: string; sf_org_id?: string } | undefined
+      return row?.conn_id && row.sf_org_id ? { connId: row.conn_id, sfOrgId: row.sf_org_id } : null
     },
     async loadCustomDefs(spaceId, sobject) {
       const { data, error } = await db

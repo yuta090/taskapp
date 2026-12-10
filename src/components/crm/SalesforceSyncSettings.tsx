@@ -60,6 +60,8 @@ function formatDateTime(iso: string | null): string {
 
 interface Props {
   spaceId: string
+  /** いまの接続の Salesforce 組織 ID（最後の予行をこの組織のものに絞る） */
+  sfOrgId: string
 }
 
 /**
@@ -68,8 +70,8 @@ interface Props {
  * 予行は Salesforce の件数と差を調べるだけで、データは何も変えない。結果は件数だけを出し、顧客の値・メールは出さない。
  * 裁定: .claude/handoffs/crm/pr21-sf-import-decision.md（21a）
  */
-export function SalesforceSyncSettings({ spaceId }: Props) {
-  const sync = useSfSync({ spaceId })
+export function SalesforceSyncSettings({ spaceId, sfOrgId }: Props) {
+  const sync = useSfSync({ spaceId, sfOrgId })
   const [notice, setNotice] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
 

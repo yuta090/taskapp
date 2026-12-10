@@ -205,7 +205,7 @@ function SalesforceConnectionPanel({ spaceId, navigate = (url) => window.locatio
               </div>
             )}
           </div>
-          {connection.status === 'active' && <SalesforceSyncSettings spaceId={spaceId} />}
+          {connection.status === 'active' && <SalesforceSyncSettings spaceId={spaceId} sfOrgId={connection.sf_org_id} />}
         </>
       ) : (
         <div className="mt-3 rounded-lg border border-gray-200 px-3 py-3">
