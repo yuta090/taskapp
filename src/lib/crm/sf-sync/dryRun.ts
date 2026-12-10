@@ -180,12 +180,17 @@ async function execute(
 
   const diffs: Partial<Record<SyncObject, ObjectDiff>> = {}
   let incomingAccounts = new Set<string>()
-  for (const o of objects) {
+  // 読む行数は全体で MAX_ROWS。残りを、まだ読んでいないオブジェクトの数で割って、1 つあたりの上限にする
+  // （取引先が少なければ、余りは責任者に回る。取引先だけで使い切って責任者を 0 行にしない）
+  let budget = MAX_ROWS
+  for (const [i, o] of objects.entries()) {
     const plans = plansByObject[o] ?? []
+    const limit = Math.max(1, Math.floor(budget / (objects.length - i)))
     const [total, read] = await Promise.all([
       countRecords(rest, conn, o),
-      queryRecords(rest, conn, { sobject: o, fields: plans.map((p) => p.sf), limit: MAX_ROWS }),
+      queryRecords(rest, conn, { sobject: o, fields: plans.map((p) => p.sf), limit }),
     ])
+    budget = Math.max(0, budget - read.records.length)
     const localRows = o === 'Account' ? localAccounts : await repo.loadLocalRows(spaceId, o, localColumns(plans))
     if (o === 'Account') {
       incomingAccounts = new Set(

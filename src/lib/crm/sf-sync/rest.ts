@@ -108,15 +108,18 @@ export async function describeSobject(deps: SfRestDeps, conn: SfRestConn, sobjec
   return out
 }
 
+/** 総数も明細も、削除済みを除く（同じ条件で数えるので、総数と読んだ行の対象が揃う） */
+const NOT_DELETED = 'WHERE IsDeleted = false'
+
 export async function countRecords(deps: SfRestDeps, conn: SfRestConn, sobject: string): Promise<number> {
   assertApiName(sobject)
-  const q = encodeURIComponent(`SELECT COUNT() FROM ${sobject}`)
+  const q = encodeURIComponent(`SELECT COUNT() FROM ${sobject} ${NOT_DELETED}`)
   const body = await getJson(deps, conn, baseOf(conn), `/services/data/${SF_API_VERSION}/query?q=${q}`)
   if (typeof body.totalSize !== 'number' || !Number.isFinite(body.totalSize)) throw new SfRestError('bad_response')
   return body.totalSize
 }
 
-/** SOQL を組む。名前は API 名の形だけ。Id・IsDeleted・SystemModstamp は常に読む */
+/** SOQL を組む。名前は API 名の形だけ。Id・IsDeleted・SystemModstamp は常に読み、IsDeleted = false で絞る */
 export function buildSelectSoql(sobject: string, fields: readonly string[], opts: { limit: number }): string {
   assertApiName(sobject)
   const seen = new Set<string>()
@@ -129,7 +132,7 @@ export function buildSelectSoql(sobject: string, fields: readonly string[], opts
     list.push(key === 'id' ? 'Id' : name)
   }
   const limit = Math.min(MAX_LIMIT, Math.max(1, Math.floor(opts.limit)))
-  return `SELECT ${list.join(', ')} FROM ${sobject} ORDER BY SystemModstamp ASC, Id ASC LIMIT ${limit}`
+  return `SELECT ${list.join(', ')} FROM ${sobject} ${NOT_DELETED} ORDER BY SystemModstamp ASC, Id ASC LIMIT ${limit}`
 }
 
 export type QueryResult = {
@@ -140,7 +143,7 @@ export type QueryResult = {
   truncated: boolean
 }
 
-/** 削除済みも含めて読む（queryAll）。続きの URL は SF のパスだけをたどり、上限で止める */
+/** 削除済みを除いて読む（WHERE IsDeleted = false。queryAll の口を使うが、削除の取り込みは 21b）。続きの URL は SF のパスだけをたどり、上限で止める */
 export async function queryRecords(
   deps: SfRestDeps,
   conn: SfRestConn,

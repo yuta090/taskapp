@@ -21,7 +21,7 @@ function deps(handler: (url: string, init: RequestInit) => Response | Promise<Re
 describe('buildSelectSoql', () => {
   it('Id・IsDeleted・SystemModstamp を足し、並びと上限を付ける', () => {
     const q = buildSelectSoql('Account', ['Name', 'Industry'], { limit: 2000 })
-    expect(q).toBe('SELECT Id, IsDeleted, SystemModstamp, Name, Industry FROM Account ORDER BY SystemModstamp ASC, Id ASC LIMIT 2000')
+    expect(q).toBe('SELECT Id, IsDeleted, SystemModstamp, Name, Industry FROM Account WHERE IsDeleted = false ORDER BY SystemModstamp ASC, Id ASC LIMIT 2000')
   })
   it('同じ項目は 1 回だけ（大文字小文字を除く）', () => {
     expect(buildSelectSoql('Contact', ['id', 'LastName', 'lastname'], { limit: 10 })).toContain('SELECT Id, IsDeleted, SystemModstamp, LastName FROM Contact')
@@ -131,7 +131,7 @@ describe('countRecords', () => {
   it('SELECT COUNT() の totalSize を返す', async () => {
     const d = deps(() => res(200, { totalSize: 1234, done: true, records: [] }))
     expect(await countRecords(d, conn, 'Contact')).toBe(1234)
-    expect(decodeURIComponent(d.calls[0].url)).toContain('/query?q=SELECT COUNT() FROM Contact')
+    expect(decodeURIComponent(d.calls[0].url)).toContain('/query?q=SELECT COUNT() FROM Contact WHERE IsDeleted = false')
   })
 })
 

@@ -50,7 +50,7 @@ function sfFetch(routes: Record<string, unknown>): typeof fetch {
 const okRoutes = {
   'SELECT COUNT() FROM Account': { totalSize: 5000, done: true, records: [] },
   'SELECT COUNT() FROM Contact': { totalSize: 1, done: true, records: [] },
-  'FROM Account ORDER BY': {
+  'FROM Account WHERE IsDeleted = false ORDER BY': {
     totalSize: 5000,
     done: true,
     records: [
@@ -58,7 +58,7 @@ const okRoutes = {
       { Id: acct(2), IsDeleted: false, Name: '新規', Industry: 'IT', OwnerId: null },
     ],
   },
-  'FROM Contact ORDER BY': {
+  'FROM Contact WHERE IsDeleted = false ORDER BY': {
     totalSize: 1,
     done: true,
     records: [{ Id: '003000000000001', IsDeleted: false, LastName: '山田', Email: 'y@example.com', AccountId: acct(2) }],
@@ -171,6 +171,41 @@ describe('runDryRun', () => {
     const fetchSpy = vi.fn(sfFetch(okRoutes))
     await runDryRun({ ...deps(repo), rest: { fetch: fetchSpy as unknown as typeof fetch } }, { runId: RUN, spaceId: SPACE })
     expect(fetchSpy.mock.calls.some((c) => decodeURIComponent(String(c[0])).includes('FROM Contact'))).toBe(false)
+  })
+})
+
+describe('読む行数の予算（取引先と責任者で 2,000 行を分け合う）', () => {
+  const limitsOf = (spy: ReturnType<typeof vi.fn>) =>
+    spy.mock.calls
+      .map((c) => decodeURIComponent(String(c[0])))
+      .filter((u) => /FROM (Account|Contact) WHERE IsDeleted = false ORDER BY/.test(u))
+      .map((u) => ({ sobject: /FROM (\w+)/.exec(u)?.[1], limit: Number(/LIMIT (\d+)/.exec(u)?.[1]) }))
+
+  it('2 つ選ぶと、取引先は半分（1,000）まで。責任者は残り（読めた分を引いた数）まで', async () => {
+    const { repo } = fakeRepo()
+    const fetchSpy = vi.fn(sfFetch(okRoutes))
+    await runDryRun({ ...deps(repo), rest: { fetch: fetchSpy as unknown as typeof fetch } }, { runId: RUN, spaceId: SPACE })
+    // 取引先は 2 行しか返らない → 責任者は 2,000 - 2
+    expect(limitsOf(fetchSpy)).toEqual([
+      { sobject: 'Account', limit: 1000 },
+      { sobject: 'Contact', limit: 1998 },
+    ])
+  })
+
+  it('1 つだけ選ぶと、そのオブジェクトが 2,000 まで', async () => {
+    const { repo } = fakeRepo({ loadSettings: vi.fn(async () => settings({ objects: ['Contact'], fieldMap: { Contact: ['LastName'] } })) })
+    const fetchSpy = vi.fn(sfFetch(okRoutes))
+    await runDryRun({ ...deps(repo), rest: { fetch: fetchSpy as unknown as typeof fetch } }, { runId: RUN, spaceId: SPACE })
+    expect(limitsOf(fetchSpy)).toEqual([{ sobject: 'Contact', limit: 2000 }])
+  })
+
+  it('総数（COUNT）も、読む明細も、削除済みを除く（IsDeleted = false）', async () => {
+    const { repo } = fakeRepo()
+    const fetchSpy = vi.fn(sfFetch(okRoutes))
+    await runDryRun({ ...deps(repo), rest: { fetch: fetchSpy as unknown as typeof fetch } }, { runId: RUN, spaceId: SPACE })
+    const urls = fetchSpy.mock.calls.map((c) => decodeURIComponent(String(c[0]))).filter((u) => /FROM (Account|Contact)/.test(u))
+    expect(urls.length).toBe(4)
+    expect(urls.every((u) => u.includes('WHERE IsDeleted = false'))).toBe(true)
   })
 })
 
