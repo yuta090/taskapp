@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useMemo, useRef } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
@@ -9,7 +9,7 @@ import { DEFAULT_STALE_TIME_MS } from '@/lib/query/constants'
 import { localTimestamp } from '@/lib/crm/time'
 import { SYNC_OBJECTS, type SyncObject } from '@/lib/crm/sf-sync/ids'
 import type { CatalogField } from '@/lib/crm/sf-sync/fields'
-import { defaultSettings, type FieldCatalogs, type SyncSettingsView } from '@/lib/crm/sf-sync/view'
+import { defaultSettings, isRunStale, type FieldCatalogs, type SyncSettingsView } from '@/lib/crm/sf-sync/view'
 
 /**
  * プロジェクト設定「営業」の Salesforce 同期（取り込み）の設定と予行。
@@ -23,6 +23,7 @@ export interface SfRunView {
   id: string
   mode: 'dry' | 'apply'
   state: 'queued' | 'running' | 'done' | 'stopped' | 'failed' | 'abandoned'
+  heartbeat_at: string | null
   started_at: string | null
   finished_at: string | null
   counts: unknown
@@ -31,7 +32,7 @@ export interface SfRunView {
 }
 
 const SETTINGS_COLUMNS = 'direction, objects, field_map, conflict_winner, state'
-const RUN_COLUMNS = 'id, mode, state, started_at, finished_at, counts, stop_reason, created_at'
+const RUN_COLUMNS = 'id, mode, state, heartbeat_at, started_at, finished_at, counts, stop_reason, created_at'
 const POLL_MS = 3000
 const FIELDS_STALE_MS = 5 * 60 * 1000
 
@@ -57,7 +58,10 @@ export interface UseSfSyncResult {
   isPending: boolean
   isError: boolean
   lastRun: SfRunView | null
+  /** 動いている予行がある（心拍が止まったものは含めない） */
   running: boolean
+  /** 最後の予行が、心拍が 10 分以上止まったまま残っている（時間切れ）。押し直せる */
+  stale: boolean
   /** すぐ画面に反映し、サーバーへ送る。失敗は理由（ルートの列挙）を例外で返し、読み直す */
   saveSettings: (next: SyncSettingsView) => Promise<void>
   /** 予行を始める。設定が未保存なら先に保存する。失敗は理由を例外で返す */
@@ -188,6 +192,7 @@ export function useSfSync({ spaceId, sfOrgId, enabled = true }: UseSfSyncOptions
         id: data.runId,
         mode: 'dry',
         state: 'queued',
+        heartbeat_at: null,
         started_at: null,
         finished_at: null,
         counts: {},
@@ -204,6 +209,16 @@ export function useSfSync({ spaceId, sfOrgId, enabled = true }: UseSfSyncOptions
   }, [settings, effective, saveSettings, spaceId, queryClient, runKey])
 
   const lastRun = runQuery.data ?? null
+  const active = isActive(lastRun)
+
+  // 動いているように見える間だけ、30 秒ごとに「止まったか」を判定し直す（心拍の行が変わらなくても画面を更新する）
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  useEffect(() => {
+    if (!active) return
+    const timer = setInterval(() => setNowMs(Date.now()), 30_000)
+    return () => clearInterval(timer)
+  }, [active])
+  const stale = lastRun !== null && isRunStale(lastRun, nowMs)
 
   return {
     settings,
@@ -215,7 +230,8 @@ export function useSfSync({ spaceId, sfOrgId, enabled = true }: UseSfSyncOptions
     isPending: settingsQuery.isPending && enabled,
     isError: settingsQuery.isError,
     lastRun,
-    running: isActive(lastRun),
+    running: active && !stale,
+    stale,
     saveSettings,
     startDryRun,
   }

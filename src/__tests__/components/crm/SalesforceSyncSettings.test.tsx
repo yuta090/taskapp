@@ -20,7 +20,7 @@ const catalogs = {
 
 const obj = { sfTotal: 10, checked: 10, truncated: false, create: 3, rewrite: 4, csvRewrite: 1, same: 2, deleted: 0, unmappable: 1, ownerUnmapped: 0, unresolvedRefs: 0 }
 const doneRun = (over: Record<string, unknown> = {}) => ({
-  id: 'r1', mode: 'dry' as const, state: 'done' as const, started_at: null, finished_at: '2026-12-10T10:00:00+09:00', stop_reason: null, created_at: 'x',
+  id: 'r1', mode: 'dry' as const, state: 'done' as const, heartbeat_at: null, started_at: null, finished_at: '2026-12-10T10:00:00+09:00', stop_reason: null, created_at: 'x',
   counts: {
     mode: 'dry', ...obj, byObject: { Account: obj },
     samples: [{ object: 'Account', sfId: '001000000000001AAA', kind: 'unmappable', reason: 'required_empty' }],
@@ -41,6 +41,7 @@ function hook(over: Partial<UseSfSyncResult> = {}): UseSfSyncResult {
     isError: false,
     lastRun: null,
     running: false,
+    stale: false,
     saveSettings: vi.fn(async () => {}),
     startDryRun: vi.fn(async () => {}),
     ...over,
@@ -123,6 +124,14 @@ describe('予行', () => {
     render(<SalesforceSyncSettings spaceId="s" sfOrgId="00D000000000062EAA" />)
     expect(screen.getByRole('button', { name: /予行を実行/ })).toBeDisabled()
     expect(screen.getByTestId('crm-sf-dry-running')).toBeInTheDocument()
+  })
+
+  it('心拍が止まったまま残った実行（時間切れ）は、止まったと伝え、押し直せる', () => {
+    mocks.hook = hook({ running: false, stale: true, lastRun: { ...doneRun(), state: 'running', counts: {} } })
+    render(<SalesforceSyncSettings spaceId="s" sfOrgId="00D000000000062EAA" />)
+    expect(screen.getByRole('button', { name: /予行を実行/ })).toBeEnabled()
+    expect(screen.queryByTestId('crm-sf-dry-running')).toBeNull()
+    expect(screen.getByTestId('crm-sf-dry-stopped')).toHaveTextContent('途中で止まった')
   })
 
   it('すでに実行中（already_running）の失敗は、実行中と伝える', async () => {

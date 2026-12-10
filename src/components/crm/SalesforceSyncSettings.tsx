@@ -206,7 +206,7 @@ export function SalesforceSyncSettings({ spaceId, sfOrgId }: Props) {
               </button>
               <p className="text-xs text-gray-500">予行では、データは何も変わりません。件数だけを調べます。</p>
             </div>
-            <DryRunStatus run={sync.lastRun} />
+            <DryRunStatus run={sync.lastRun} stale={sync.stale} />
           </div>
         </>
       )}
@@ -218,9 +218,9 @@ export function SalesforceSyncSettings({ spaceId, sfOrgId }: Props) {
 // 予行の状態と結果
 // ---------------------------------------------------------------------------
 
-function DryRunStatus({ run }: { run: ReturnType<typeof useSfSync>['lastRun'] }) {
+function DryRunStatus({ run, stale }: { run: ReturnType<typeof useSfSync>['lastRun']; stale: boolean }) {
   if (!run) return null
-  if (run.state === 'queued' || run.state === 'running') {
+  if ((run.state === 'queued' || run.state === 'running') && !stale) {
     return (
       <p data-testid="crm-sf-dry-running" role="status" className="mt-3 rounded-md border border-gray-200 bg-gray-50 px-3 py-2 text-xs text-gray-700">
         Salesforce の件数と差を調べています。件数が多いと数分かかります。
@@ -229,7 +229,10 @@ function DryRunStatus({ run }: { run: ReturnType<typeof useSfSync>['lastRun'] })
   }
   const result = run.state === 'done' ? parseDryCounts(run.counts) : null
   if (!result) {
-    const text = run.state === 'done' ? '前回の予行の結果を読み取れませんでした。もう一度実行してください。' : stopReasonText(run.stop_reason)
+    const text =
+      run.state === 'done'
+        ? '前回の予行の結果を読み取れませんでした。もう一度実行してください。'
+        : stopReasonText(run.state === 'queued' || run.state === 'running' ? 'heartbeat_lost' : run.stop_reason)
     return (
       <p data-testid="crm-sf-dry-stopped" className="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-gray-700">
         {text}

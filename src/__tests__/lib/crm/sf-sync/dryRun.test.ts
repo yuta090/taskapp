@@ -21,7 +21,7 @@ function fakeRepo(over: Partial<DryRunRepo> = {}) {
   const finished: FinishPatch[] = []
   const repo: DryRunRepo = {
     claimRun: vi.fn(async () => ({ mode: 'dry' as const, connId: CONN, sfOrgId: SF_ORG })),
-    heartbeat: vi.fn(async () => {}),
+    heartbeat: vi.fn(async () => true),
     finish: vi.fn(async (_id, patch) => {
       finished.push(patch)
     }),
@@ -227,6 +227,25 @@ describe('接続の固定（切断・再接続が重なっても、旧組織の�
   })
 })
 
+describe('心拍・止まった実行の扱い（時間切れで画面から復旧できなくならない）', () => {
+  it('SF を呼ぶたびに心拍を打つ（長い読み取りの間も生きている印を残す）', async () => {
+    const { repo } = fakeRepo()
+    const fetchSpy = vi.fn(sfFetch(okRoutes))
+    await runDryRun({ ...deps(repo), rest: { fetch: fetchSpy as unknown as typeof fetch } }, { runId: RUN, spaceId: SPACE })
+    const beats = (repo.heartbeat as ReturnType<typeof vi.fn>).mock.calls.length
+    expect(beats).toBeGreaterThanOrEqual(fetchSpy.mock.calls.length)
+  })
+
+  it('心拍が「もう running でない」と返したら（心拍切れで abandoned にされた）、続きを読まず、結果も書かない', async () => {
+    const heartbeat = vi.fn(async () => false)
+    const { repo, finished } = fakeRepo({ heartbeat })
+    const fetchSpy = vi.fn(sfFetch(okRoutes))
+    await runDryRun({ ...deps(repo), rest: { fetch: fetchSpy as unknown as typeof fetch } }, { runId: RUN, spaceId: SPACE })
+    expect(finished).toHaveLength(0)
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+})
+
 describe('担当者 ID の鍵', () => {
   it('テストの SF ユーザー ID は 18 桁にできる形', () => {
     expect(normalizeSfId('005000000000001', '005')).not.toBeNull()
@@ -237,15 +256,15 @@ describe('担当者 ID の鍵', () => {
 // supabase を使う repo: 書くのは crm_sf_sync_runs の update だけ
 // ---------------------------------------------------------------------------
 
-type Op = { table: string; op: string }
+type Op = { table: string; op: string; args: unknown[] }
 function spyDb(selectData: Record<string, unknown[]> = {}) {
   const ops: Op[] = []
   const rpcs: string[] = []
   const makeBuilder = (table: string) => {
     const state = { table }
     const builder: Record<string, unknown> = {}
-    const chain = (op: string) => () => {
-      ops.push({ table: state.table, op })
+    const chain = (op: string) => (...args: unknown[]) => {
+      ops.push({ table: state.table, op, args })
       return builder
     }
     for (const op of ['select', 'insert', 'update', 'upsert', 'delete', 'eq', 'in', 'order', 'range', 'limit', 'is', 'maybeSingle', 'single']) builder[op] = chain(op)
@@ -279,5 +298,22 @@ describe('supabaseDryRunRepo', () => {
     expect(writes.length).toBeGreaterThan(0)
     expect(writes.every((w) => w.table === 'crm_sf_sync_runs' && w.op === 'update')).toBe(true)
     expect(rpcs).toEqual([])
+  })
+
+  it('完了・失敗の更新は、この run の running の行だけに効く（遅れて戻った処理が abandoned を上書きしない）', async () => {
+    const { db, ops } = spyDb()
+    const repo = supabaseDryRunRepo(db as never)
+    await repo.finish(RUN, { state: 'done', counts: { mode: 'dry' } })
+    const eqs = ops.filter((o) => o.table === 'crm_sf_sync_runs' && o.op === 'eq').map((o) => o.args)
+    expect(eqs).toContainEqual(['id', RUN])
+    expect(eqs).toContainEqual(['state', 'running'])
+  })
+
+  it('心拍は running の行だけを更新し、行が無ければ false（もう running でない）を返す', async () => {
+    const live = spyDb({ crm_sf_sync_runs: [{ id: RUN }] })
+    expect(await supabaseDryRunRepo(live.db as never).heartbeat(RUN)).toBe(true)
+    expect(live.ops.filter((o) => o.op === 'eq').map((o) => o.args)).toContainEqual(['state', 'running'])
+    const gone = spyDb({ crm_sf_sync_runs: [] })
+    expect(await supabaseDryRunRepo(gone.db as never).heartbeat(RUN)).toBe(false)
   })
 })

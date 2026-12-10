@@ -184,6 +184,21 @@ describe('useSfSync の予行', () => {
     await waitFor(() => expect(result.current.running).toBe(true))
   })
 
+  it('心拍が 10 分以上止まった running は、動いているものにしない（画面から押し直せる）', async () => {
+    const old = new Date(Date.now() - 11 * 60 * 1000).toISOString()
+    const { result } = setup({ settings: null, run: { id: 'r', mode: 'dry', state: 'running', heartbeat_at: old, counts: {}, stop_reason: null, created_at: 'x', started_at: null, finished_at: null } }, okFetch)
+    await waitFor(() => expect(result.current.lastRun).not.toBeNull())
+    expect(result.current.running).toBe(false)
+    expect(result.current.stale).toBe(true)
+  })
+
+  it('心拍が新しい running は running のまま', async () => {
+    const fresh = new Date(Date.now() - 30 * 1000).toISOString()
+    const { result } = setup({ settings: null, run: { id: 'r', mode: 'dry', state: 'running', heartbeat_at: fresh, counts: {}, stop_reason: null, created_at: 'x', started_at: null, finished_at: null } }, okFetch)
+    await waitFor(() => expect(result.current.running).toBe(true))
+    expect(result.current.stale).toBe(false)
+  })
+
   it('すでに実行中（409）は例外で返し、最後の予行を読み直す', async () => {
     const { result, qc } = setup({ settings: { direction: 'import', objects: ['Account'], field_map: { Account: ['Name'] }, conflict_winner: 'salesforce', state: 'unconfirmed' }, run: null }, (p) =>
       p.endsWith('/dry-run') ? { status: 409, json: { error: 'already_running' } } : okFetch(p),

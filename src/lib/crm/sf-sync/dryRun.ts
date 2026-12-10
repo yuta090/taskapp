@@ -42,7 +42,8 @@ export interface DryRunRepo {
    * 固定した値は、切断・再接続で組織が入れ替わっても取り違えないための基準
    */
   claimRun(runId: string): Promise<{ mode: 'dry' | 'apply'; connId: string | null; sfOrgId: string | null } | null>
-  heartbeat(runId: string): Promise<void>
+  /** 心拍を打つ。true = まだ running（続けてよい）。false = 行が running でなくなっている（心拍切れで abandoned にされた） */
+  heartbeat(runId: string): Promise<boolean>
   finish(runId: string, patch: FinishPatch): Promise<void>
   loadSettings(spaceId: string): Promise<SettingsRow | null>
   /** いまの接続（無ければ null）。固定した接続と同じかを確かめるために、何度も読む */
@@ -58,6 +59,9 @@ export type DryRunDeps = {
   getToken: (spaceId: string) => Promise<AccessTokenResult>
   rest: SfRestDeps
 }
+
+/** 心拍切れで abandoned にされた。結果を書かずに黙って止める（書いても running の行が無いので 0 件になる） */
+class Lost extends Error {}
 
 class Stop extends Error {
   constructor(readonly reason: string) {
@@ -97,6 +101,7 @@ export async function runDryRun(deps: DryRunDeps, args: { runId: string; spaceId
       if (claimed.mode !== 'dry') throw new Stop('mode_unsupported')
       await execute(deps, runId, spaceId, claimed)
     } catch (e) {
+      if (e instanceof Lost) return
       if (e instanceof Stop) {
         await repo.finish(runId, { state: 'stopped', stopReason: e.reason })
       } else if (e instanceof SfRestError) {
@@ -125,6 +130,17 @@ async function execute(
     if (!now || now.connId !== connId || now.sfOrgId !== sfOrgId) throw new Stop('connection_changed')
   }
   await verifyConnection()
+  const beat = async () => {
+    if (!(await repo.heartbeat(runId))) throw new Lost()
+  }
+  // SF を 1 回呼ぶたびに心拍を打つ（60 秒の実行枠の中で長く読む間も、生きている印を残す）
+  const rest: SfRestDeps = {
+    ...deps.rest,
+    fetch: (async (...args: Parameters<typeof fetch>) => {
+      await beat()
+      return deps.rest.fetch(...args)
+    }) as typeof fetch,
+  }
 
   const settings = await repo.loadSettings(spaceId)
   if (!settings) throw new Stop('no_settings')
@@ -135,7 +151,7 @@ async function execute(
   const conn = { instanceUrl: token.instanceUrl, accessToken: token.accessToken }
   // トークンは「いまの接続」のもの。固定した接続のままかを、トークンを使う前に確かめる
   await verifyConnection()
-  await repo.heartbeat(runId)
+  await beat()
 
   const objects = SYNC_OBJECTS.filter((o) => settings.objects.includes(o))
   const plansByObject: Partial<Record<SyncObject, FieldPlan[]>> = {}
@@ -145,10 +161,10 @@ async function execute(
   }
 
   // 担当者の自動対応（メールはメモリだけ）
-  const [sfUsers, members] = await Promise.all([queryActiveUsers(deps.rest, conn), repo.loadMemberEmails(spaceId)])
+  const [sfUsers, members] = await Promise.all([queryActiveUsers(rest, conn), repo.loadMemberEmails(spaceId)])
   const users = autoMapUsers(sfUsers, members)
   await verifyConnection()
-  await repo.heartbeat(runId)
+  await beat()
 
   // 参照の先になる取引先（責任者だけを選んでも、取引先の結びを調べるために読む）
   const localAccounts = await repo.loadLocalRows(spaceId, 'Account', localColumns(plansByObject.Account ?? []))
@@ -166,8 +182,8 @@ async function execute(
   for (const o of objects) {
     const plans = plansByObject[o] ?? []
     const [total, read] = await Promise.all([
-      countRecords(deps.rest, conn, o),
-      queryRecords(deps.rest, conn, { sobject: o, fields: plans.map((p) => p.sf), limit: MAX_ROWS }),
+      countRecords(rest, conn, o),
+      queryRecords(rest, conn, { sobject: o, fields: plans.map((p) => p.sf), limit: MAX_ROWS }),
     ])
     const localRows = o === 'Account' ? localAccounts : await repo.loadLocalRows(spaceId, o, localColumns(plans))
     if (o === 'Account') {
@@ -190,7 +206,7 @@ async function execute(
       truncated: read.truncated || total > read.records.length,
     })
     await verifyConnection()
-    await repo.heartbeat(runId)
+    await beat()
   }
 
   const summary = sumDiffs(diffs)
@@ -238,7 +254,10 @@ export function supabaseDryRunRepo(db: SupabaseClient): DryRunRepo {
       return { mode: row.mode === 'dry' ? 'dry' : 'apply', connId: row.conn_id ?? null, sfOrgId: row.sf_org_id ?? null }
     },
     async heartbeat(runId) {
-      await runs().update({ heartbeat_at: localTimestamp() }).eq('id', runId).eq('state', 'running')
+      const { data, error } = await runs().update({ heartbeat_at: localTimestamp() }).eq('id', runId).eq('state', 'running').select('id')
+      // 通信の失敗では止めない（行が running でないと分かったときだけ false）
+      if (error) return true
+      return (data?.length ?? 0) > 0
     },
     async finish(runId, patch) {
       const now = localTimestamp()
@@ -246,7 +265,8 @@ export function supabaseDryRunRepo(db: SupabaseClient): DryRunRepo {
       if (patch.counts) row.counts = patch.counts
       if (patch.fingerprint) row.fingerprint = patch.fingerprint
       if (patch.sfOrgId) row.sf_org_id = patch.sfOrgId
-      await runs().update(row).eq('id', runId)
+      // running の行だけに効かせる。心拍切れで abandoned にされたあとに、遅れて戻った処理が上書きしない
+      await runs().update(row).eq('id', runId).eq('state', 'running')
     },
     async loadSettings(spaceId) {
       const { data, error } = await db

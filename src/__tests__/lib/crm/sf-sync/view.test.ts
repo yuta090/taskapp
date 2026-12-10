@@ -3,6 +3,8 @@ import {
   defaultSettings,
   parseDryCounts,
   stopReasonText,
+  isRunStale,
+  RUN_STALE_MS,
   toggleField,
   toggleObject,
   type SyncSettingsView,
@@ -130,5 +132,25 @@ describe('stopReasonText', () => {
     expect(stopReasonText('connection_changed')).toContain('接続が変わった')
     expect(stopReasonText('something_new')).toContain('止まりました')
     expect(stopReasonText(null)).toContain('止まりました')
+  })
+})
+
+describe('isRunStale（心拍が止まったままの実行は、画面からやり直せる）', () => {
+  const NOW = Date.parse('2026-12-10T12:00:00+09:00')
+  const beat = (msAgo: number) => new Date(NOW - msAgo).toISOString()
+
+  it('queued・running で、心拍が 10 分より前なら止まったもの', () => {
+    expect(isRunStale({ state: 'running', heartbeat_at: beat(RUN_STALE_MS + 1000) }, NOW)).toBe(true)
+    expect(isRunStale({ state: 'queued', heartbeat_at: beat(RUN_STALE_MS + 1000) }, NOW)).toBe(true)
+  })
+
+  it('心拍が 10 分以内なら動いているもの', () => {
+    expect(isRunStale({ state: 'running', heartbeat_at: beat(60_000) }, NOW)).toBe(false)
+  })
+
+  it('終わった実行・心拍の時刻が無い（押した直後の仮の行）・読めない値は、止まったものにしない', () => {
+    expect(isRunStale({ state: 'done', heartbeat_at: beat(RUN_STALE_MS * 10) }, NOW)).toBe(false)
+    expect(isRunStale({ state: 'queued', heartbeat_at: null }, NOW)).toBe(false)
+    expect(isRunStale({ state: 'running', heartbeat_at: 'x' }, NOW)).toBe(false)
   })
 })
