@@ -46,7 +46,7 @@ beforeEach(() => {
 })
 
 describe('CrmShell', () => {
-  it('見出し「営業」と、タブを ToDo・リード・商談・取引先・責任者の順で出す（リードは商談より前。2026-12-07 ユーザー指定）', () => {
+  it('見出し「営業」と、タブをダッシュボード・ToDo・リード・商談・取引先・責任者の順で出す（リードは商談より前。2026-12-07 ユーザー指定。ダッシュボードは 12-11 に先頭へ）', () => {
     setup()
     expect(screen.getByRole('heading', { name: '営業' })).toBeInTheDocument()
     const tab = screen.getByRole('link', { name: '取引先' })
@@ -58,7 +58,8 @@ describe('CrmShell', () => {
     const labels = within(screen.getByRole('navigation', { name: '営業のタブ' }))
       .getAllByRole('link')
       .map((a) => a.textContent)
-    expect(labels).toEqual(['ToDo', 'リード', '商談', '取引先', '責任者'])
+    expect(labels).toEqual(['ダッシュボード', 'ToDo', 'リード', '商談', '取引先', '責任者'])
+    expect(screen.getByRole('link', { name: 'ダッシュボード' })).toHaveAttribute('href', '/o1/project/s1/crm/dashboard')
     expect(screen.getByRole('link', { name: 'ToDo' })).toHaveAttribute('href', '/o1/project/s1/crm/todos')
     expect(screen.getByRole('link', { name: '商談' })).toHaveAttribute('href', '/o1/project/s1/crm/opportunities')
     expect(screen.getByRole('link', { name: 'リード' })).toHaveAttribute('href', '/o1/project/s1/crm/leads')
@@ -131,7 +132,7 @@ describe('CrmShell', () => {
       const labels = within(screen.getByRole('navigation', { name: '営業のタブ' }))
         .getAllByRole('link')
         .map((a) => a.textContent)
-      expect(labels).toEqual(['ToDo', 'リード', '商談', '取引先', '責任者', '取り込み'])
+      expect(labels).toEqual(['ダッシュボード', 'ToDo', 'リード', '商談', '取引先', '責任者', '取り込み'])
     })
 
     it.each([
@@ -147,6 +148,13 @@ describe('CrmShell', () => {
       expect(screen.getByRole('link', { name: '取り込み' })).toHaveAttribute('href', `/o1/project/s1/crm/import?object=${object}`)
     })
 
+    it('ダッシュボードでは、?object= を付けない（取り込む種類が決まらない）', () => {
+      canWrite()
+      mockPathname.mockReturnValue('/o1/project/s1/crm/dashboard')
+      setup()
+      expect(screen.getByRole('link', { name: '取り込み' })).toHaveAttribute('href', '/o1/project/s1/crm/import')
+    })
+
     it('タブ以外（営業の最初のページなど）では、?object= を付けない', () => {
       canWrite()
       mockPathname.mockReturnValue('/o1/project/s1/crm')
@@ -159,7 +167,7 @@ describe('CrmShell', () => {
       mockPathname.mockReturnValue('/o1/project/s1/crm/import')
       setup()
       const nav = within(screen.getByRole('navigation', { name: '営業のタブ' }))
-      for (const name of ['ToDo', 'リード', '商談', '取引先', '責任者']) {
+      for (const name of ['ダッシュボード', 'ToDo', 'リード', '商談', '取引先', '責任者']) {
         expect(nav.getByRole('link', { name })).not.toHaveAttribute('aria-current')
       }
       const link = nav.getByRole('link', { name: '取り込み' })

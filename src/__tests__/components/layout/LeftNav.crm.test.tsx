@@ -118,7 +118,7 @@ describe('LeftNav — 「営業」の入口', () => {
   it('許可リストの組織で、チェックがあれば出る（営業の画面へのリンク）', () => {
     renderNav()
     const link = screen.getByRole('link', { name: /営業/ })
-    expect(link).toHaveAttribute('href', '/org1/project/space1/crm/todos')
+    expect(link).toHaveAttribute('href', '/org1/project/space1/crm/dashboard')
   })
 
   it('チェックが無ければ出ない', () => {

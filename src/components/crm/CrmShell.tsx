@@ -16,9 +16,10 @@ interface CrmShellProps {
   children: ReactNode
 }
 
-// タブの並び: ToDo / リード / 商談 / 取引先 / 責任者。リードは商談の前の段階なので、商談より左に置く
+// タブの並び: ダッシュボード / ToDo / リード / 商談 / 取引先 / 責任者。リードは商談の前の段階なので、商談より左に置く
 // （2026-12-07 ユーザー指定。Portal・SF の既定の並びとは違う）。まだ作っていないタブは implemented を false にして出さない
 const TABS = [
+  { key: 'dashboard', label: 'ダッシュボード', implemented: true },
   { key: 'todos', label: 'ToDo', implemented: true },
   { key: 'leads', label: 'リード', implemented: true },
   { key: 'opportunities', label: '商談', implemented: true },
@@ -28,7 +29,8 @@ const TABS = [
 const VISIBLE_TABS = TABS.filter((tab) => tab.implemented)
 
 // 取り込みの入口が、今のタブの種類を引き継ぐための対応（取り込み画面の ?object= の値）
-const IMPORT_OBJECT_BY_TAB: Record<(typeof TABS)[number]['key'], string> = {
+const IMPORT_OBJECT_BY_TAB: Record<(typeof TABS)[number]['key'], string | null> = {
+  dashboard: null,
   todos: 'Task',
   opportunities: 'Opportunity',
   leads: 'Lead',
@@ -59,7 +61,8 @@ export function CrmShell({ orgId, spaceId, children }: CrmShellProps) {
   const importPath = `${basePath}/crm/import`
   const importActive = pathname.startsWith(importPath)
   const currentTab = VISIBLE_TABS.find((tab) => pathname.startsWith(`${basePath}/crm/${tab.key}`))
-  const importHref = currentTab ? `${importPath}?object=${IMPORT_OBJECT_BY_TAB[currentTab.key]}` : importPath
+  const importObject = currentTab ? IMPORT_OBJECT_BY_TAB[currentTab.key] : null
+  const importHref = importObject ? `${importPath}?object=${importObject}` : importPath
 
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-surface">
