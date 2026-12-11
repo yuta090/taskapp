@@ -174,7 +174,19 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
   const stageLabels = useMemo(() => new Map(stages.map((s) => [s.api_name, s.label])), [stages])
   // 活動のパネルを出すときは、未完了の一覧も読む（全件は作った新しい順 10,000 件までなので、古い未完了の ToDo を開けるように。
   // ToDo タブが読んでいれば同じキャッシュで、取り直さない）
-  const { activities, openActivities, openPending, openLoadingError, openTruncated, createTodo, createEvent, updateActivity, deleteActivity } = useCrmActivities({
+  const {
+    activities,
+    isPending: activitiesPending,
+    isLoadingError: activitiesLoadingError,
+    openActivities,
+    openPending,
+    openLoadingError,
+    openTruncated,
+    createTodo,
+    createEvent,
+    updateActivity,
+    deleteActivity,
+  } = useCrmActivities({
     spaceId,
     orgId,
     meId,
@@ -248,6 +260,8 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
       relation: { what_account_id?: string; what_opportunity_id?: string; who_contact_id?: string }
     ): ActivitySectionData => ({
       activities: activities.filter(matches),
+      loading: activitiesPending,
+      loadError: activitiesLoadingError,
       statusLabels: taskStatusLabels,
       onOpen: (activityId) => go({ kind: 'activity', id: activityId }),
       onCreate: async (subject) => {
@@ -684,6 +698,8 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     convertedLeads,
     leadStatuses,
     activities,
+    activitiesPending,
+    activitiesLoadingError,
     openActivities,
     openPending,
     openLoadingError,

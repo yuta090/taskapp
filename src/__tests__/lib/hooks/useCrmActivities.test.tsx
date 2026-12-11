@@ -595,6 +595,25 @@ describe('useCrmActivities — 未完了の ToDo の別の読み込み', () => {
     expect(result.current.activities.map((a) => a.id)).toEqual(['open-1'])
   })
 
+  it('最初の読み込み中に作って失敗したら、止めた読み込みを取り直す（空の一覧を読み込み済みのまま残さない）', async () => {
+    let listCalls = 0
+    setup((call) => {
+      if (hasOp(call, 'insert')) return { data: null, error: new Error('rls') }
+      listCalls += 1
+      // 1 回目の全件の取得は返事が来ない（作る前に止められる）。2 回目からは既存の 1 件を返す
+      if (!isOpenQuery(call) && listCalls === 1) return new Promise(() => {})
+      return { data: isOpenQuery(call) ? [] : [act1({ id: 'old' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(listCalls).toBe(1))
+    expect(result.current.isPending).toBe(true)
+
+    await act(async () => {
+      await expect(result.current.createTodo({ subject: '新しい' })).rejects.toThrow('rls')
+    })
+    await waitFor(() => expect(result.current.activities.map((a) => a.id)).toEqual(['old']))
+  })
+
   it('完了にすると未完了の一覧から外れ、失敗したら戻る。完了から戻すと未完了の一覧へ入る', async () => {
     const d = deferred()
     setup((call) => {

@@ -19,6 +19,10 @@ export interface ActivitySectionData {
   onCreate: (subject: string) => Promise<void> | void
   /** 件名を入れて行動を作る（開始・終了の既定と関連先は呼び出し側が付ける） */
   onCreateEvent: (subject: string) => Promise<void> | void
+  /** 活動の一覧をまだ一度も読めていない（読み込み中）。「活動はまだありません」の代わりに読み込み中と出す */
+  loading?: boolean
+  /** 活動の一覧を読めなかった */
+  loadError?: boolean
 }
 
 interface ActivitySectionProps extends ActivitySectionData {
@@ -38,7 +42,7 @@ const NEW_KINDS: ReadonlyArray<{ kind: NewKind; label: string }> = [
  * 「今後の予定と期限切れ」（日付の近い順）と「過去の活動」（新しい順）に分けて出す。
  * 「＋」で ToDo / 行動を選び、件名を入れて Enter を押すと作れる（保存ボタンは無い）。
  */
-export function ActivitySection({ activities, statusLabels, canEdit, onOpen, onCreate, onCreateEvent }: ActivitySectionProps) {
+export function ActivitySection({ activities, statusLabels, canEdit, onOpen, onCreate, onCreateEvent, loading = false, loadError = false }: ActivitySectionProps) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [adding, setAdding] = useState<NewKind | null>(null)
   const [draft, setDraft] = useState('')
@@ -182,7 +186,11 @@ export function ActivitySection({ activities, statusLabels, canEdit, onOpen, onC
           className={`${INPUT_CLASS} border-dashed`}
         />
       )}
-      {activities.length === 0 ? (
+      {activities.length === 0 && loadError ? (
+        <p className="text-xs text-gray-500">活動を読み込めませんでした</p>
+      ) : activities.length === 0 && loading ? (
+        <p className="text-xs text-gray-400">読み込み中…</p>
+      ) : activities.length === 0 ? (
         <p className="text-xs text-gray-400">活動はまだありません</p>
       ) : (
         <div className="space-y-3">

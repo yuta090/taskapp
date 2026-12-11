@@ -42,6 +42,20 @@ describe('ActivitySection', () => {
     expect(row).toHaveTextContent('未着手')
   })
 
+  it('読み込み中・読み込めなかったときは「活動はまだありません」と出さない', () => {
+    const { rerender } = render(
+      <ActivitySection activities={[]} loading statusLabels={statusLabels} canEdit onOpen={onOpen} onCreate={onCreate} onCreateEvent={onCreateEvent} />
+    )
+    expect(screen.queryByText('活動はまだありません')).toBeNull()
+    expect(screen.getByText('読み込み中…')).toBeTruthy()
+
+    rerender(
+      <ActivitySection activities={[]} loadError statusLabels={statusLabels} canEdit onOpen={onOpen} onCreate={onCreate} onCreateEvent={onCreateEvent} />
+    )
+    expect(screen.queryByText('活動はまだありません')).toBeNull()
+    expect(screen.getByText('活動を読み込めませんでした')).toBeTruthy()
+  })
+
   it('未完了を期日の近い順に出し、完了済みは「過去の活動」。期日なしは未完了の最後', () => {
     setup([
       todo({ id: 'done', subject: '済み', is_closed: true, status: 'completed', activity_date: '2026-11-01' }),

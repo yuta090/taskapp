@@ -416,6 +416,8 @@ export function useCrmActivities({
       if (err) {
         patchList((rows) => rows.filter((r) => r.id !== id))
         patchOpen(id, null)
+        // 最初の読み込みを止めていたら取り直す（戻したあとの空の一覧が、読み込み済みの顔で残らないように）
+        if (neverLoaded.all || neverLoaded.open) void markListStale(neverLoaded)
         const fallback = sobject === 'Task' ? 'ToDo を作れませんでした' : '行動を作れませんでした'
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? fallback)
       }
