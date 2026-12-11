@@ -15,8 +15,11 @@
  * 注意: 返り値の絶対時刻（getTime()/UTC）は真の現在時刻とは JSTオフセット分ずれる。
  * この Date は「日付成分の解決」専用であり、絶対時刻の記録には使わないこと。
  */
+// Intl.DateTimeFormat は作るのが重い（リード 5,000 件の判定で 1 万個作っていた）ので、1 つを使い回す
+let jstFormatter: Intl.DateTimeFormat | null = null
+
 export function jstNow(now: Date = new Date()): Date {
-  const parts = new Intl.DateTimeFormat('en-US', {
+  jstFormatter ??= new Intl.DateTimeFormat('en-US', {
     timeZone: 'Asia/Tokyo',
     year: 'numeric',
     month: '2-digit',
@@ -25,7 +28,8 @@ export function jstNow(now: Date = new Date()): Date {
     minute: '2-digit',
     second: '2-digit',
     hourCycle: 'h23',
-  }).formatToParts(now)
+  })
+  const parts = jstFormatter.formatToParts(now)
 
   const get = (type: string): number => {
     const p = parts.find((x) => x.type === type)

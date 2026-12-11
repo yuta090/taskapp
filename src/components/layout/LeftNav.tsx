@@ -212,7 +212,7 @@ function CrmSubNavItem({
   if (!selectMyAccess(rows, spaceId).canRead) return null
   return (
     <SubNavItem
-      href={`${basePath}/crm/todos`}
+      href={`${basePath}/crm/dashboard`}
       icon={<Handshake />}
       label="営業"
       active={isActive(`${basePath}/crm`, pathname.includes(`/project/${spaceId}/crm`))}
