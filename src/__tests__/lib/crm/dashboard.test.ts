@@ -180,6 +180,27 @@ describe('summarizeDashboard の担当者で絞る', () => {
     expect(s.stages.find((r) => r.api_name === 'Proposal')?.count).toBe(1)
     expect(s.attention).toEqual([])
   })
+
+  it('担当者で絞っても、商談の次の ToDo がほかの人の担当なら「ToDo 未設定」にしない', () => {
+    const s = summarize({
+      ownerId: 'u1',
+      opportunities: [opp({ id: 'a', owner_id: 'u1' })],
+      openTodos: [todo({ what_opportunity_id: 'a', owner_id: 'u2' })],
+    })
+    expect(s.attention).toEqual([])
+  })
+
+  it('担当者で絞ったとき、期限切れの ToDo はその人の分だけ数える', () => {
+    const s = summarize({
+      ownerId: 'u1',
+      opportunities: [opp({ id: 'a', owner_id: 'u1' })],
+      openTodos: [
+        todo({ what_opportunity_id: 'a', owner_id: 'u2', activity_date: '2026-12-01' }),
+        todo({ what_opportunity_id: 'a', owner_id: 'u1', activity_date: '2026-12-01' }),
+      ],
+    })
+    expect(s.owners).toEqual([{ ownerId: 'u1', openCount: 1, forecastAmount: expect.any(Number), overdueTodos: 1 }])
+  })
 })
 
 describe('summarizeDashboard の担当者別', () => {

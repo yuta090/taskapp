@@ -14,7 +14,8 @@ const mockLeads = vi.fn()
 const mockInspector = vi.fn()
 const replaceQuery = vi.fn()
 
-vi.mock('next/navigation', () => ({ useSearchParams: () => new URLSearchParams() }))
+let searchParamsValue = new URLSearchParams()
+vi.mock('next/navigation', () => ({ useSearchParams: () => searchParamsValue }))
 vi.mock('next/link', () => ({
   default: ({ href, children, ...rest }: { href: string; children: React.ReactNode }) => (
     <a href={href} {...rest}>
@@ -68,6 +69,7 @@ const opp = (over: Record<string, unknown>) => ({
 
 beforeEach(() => {
   vi.clearAllMocks()
+  searchParamsValue = new URLSearchParams()
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(new Date('2026-12-04T03:00:00Z'))
   mockOpps.mockReturnValue({
@@ -136,6 +138,48 @@ describe('CrmDashboardClient', () => {
     expect(replaceQuery).toHaveBeenLastCalledWith('period', 'year')
     fireEvent.click(screen.getByRole('button', { name: '今月' }))
     expect(replaceQuery).toHaveBeenLastCalledWith('period', null)
+  })
+
+  it('商談を読めなかったら、¥0 ではなく読めなかったと出す', () => {
+    mockOpps.mockReturnValue({ opportunities: [], isPending: false, error: new Error('x') })
+    render(<CrmDashboardClient orgId="o" spaceId="s" />)
+    expect(within(screen.getByTestId('crm-dashboard-won')).getByText('—')).toBeInTheDocument()
+    expect(screen.getByText('営業のデータを読み込めませんでした。時間をおいて開き直してください')).toBeInTheDocument()
+    expect(screen.queryByText('対応が必要なものはありません')).not.toBeInTheDocument()
+    expect(screen.queryByText('進行中の商談はありません')).not.toBeInTheDocument()
+  })
+
+  it('ToDo を読み終えるまでは、担当者別の期限切れの ToDo を 0 件と出さない', () => {
+    mockActivities.mockReturnValue({ openActivities: [], openPending: true, openLoadingError: false, openTruncated: false })
+    render(<CrmDashboardClient orgId="o" spaceId="s" />)
+    expect(within(screen.getByTestId('crm-dashboard-owners')).queryByText('0 件')).not.toBeInTheDocument()
+  })
+
+  it('要対応が 8 件を超えたら、カードの中で残りを広げる（リードも含めて同じ絞り込みのまま）', () => {
+    mockOpps.mockReturnValue({ opportunities: [], isPending: false })
+    mockLeads.mockReturnValue({
+      leads: Array.from({ length: 9 }, (_, i) => ({
+        id: `l${i}`,
+        name: `リード${i}`,
+        company: null,
+        status: 'Open',
+        is_converted: false,
+        owner_id: 'u1',
+        created_at: '2026-11-01T00:00:00Z',
+        updated_at: '2026-11-01T00:00:00Z',
+      })),
+      isPending: false,
+    })
+    render(<CrmDashboardClient orgId="o" spaceId="s" />)
+    expect(screen.queryByText('リード8')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'ほか 1 件を表示' }))
+    expect(screen.getByText('リード8')).toBeInTheDocument()
+  })
+
+  it('候補に無い担当者が URL にあれば、全員として集計する', () => {
+    searchParamsValue = new URLSearchParams('owner=unknown')
+    render(<CrmDashboardClient orgId="o" spaceId="s" />)
+    expect(within(screen.getByTestId('crm-dashboard-forecast')).getByText('¥2,500,000')).toBeInTheDocument()
   })
 
   it('要対応の行を押すと、その商談を Inspector で開く', () => {

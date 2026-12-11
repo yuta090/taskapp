@@ -59,10 +59,10 @@ export function CrmDashboardClient({ orgId, spaceId }: CrmDashboardClientProps) 
   const basePath = `/${orgId}/project/${spaceId}/crm`
   const { meId } = useCrmPermissions(orgId, spaceId)
 
-  const { opportunities, isPending: oppPending } = useCrmOpportunities({ spaceId, orgId, meId })
+  const { opportunities, isPending: oppPending, error: oppError } = useCrmOpportunities({ spaceId, orgId, meId })
   const { openActivities, openPending, openLoadingError, openTruncated } = useCrmActivities({ spaceId, orgId, meId, withOpen: true })
   const { stages, isPending: stagesPending } = useCrmOpportunityStages({ spaceId })
-  const { leads, isPending: leadsPending } = useCrmLeads({ spaceId, orgId, meId })
+  const { leads, isPending: leadsPending, error: leadsError } = useCrmLeads({ spaceId, orgId, meId })
   const { defaultStatus, isPending: statusesPending } = useCrmLeadStatuses({ spaceId })
   const { owners, ownerNameById } = useCrmOwners({ spaceId, orgId, meId })
 
@@ -70,7 +70,10 @@ export function CrmDashboardClient({ orgId, spaceId }: CrmDashboardClientProps) 
   const [period, setPeriod] = useState<DashboardPeriod>(
     initialPeriod && PERIOD_IDS.has(initialPeriod) ? (initialPeriod as DashboardPeriod) : 'month'
   )
-  const [ownerId, setOwnerId] = useState<string | null>(searchParams.get('owner'))
+  const [ownerParam, setOwnerId] = useState<string | null>(searchParams.get('owner') || null)
+  // 候補に無い担当者（消えた人・手で書いた URL）は全員として扱う。候補を読み終える前はそのまま
+  const ownerId = ownerParam != null && owners.length > 0 && !owners.some((o) => o.id === ownerParam) ? null : ownerParam
+  const [showAllAttention, setShowAllAttention] = useState(false)
   const [selection, setSelection] = useState<CrmRecordRef | null>(null)
   // 「今日」は開いた時点で固定する（描画のたびに集計をやり直さない）
   const [now] = useState(() => new Date())
@@ -110,6 +113,10 @@ export function CrmDashboardClient({ orgId, spaceId }: CrmDashboardClientProps) 
   // キャッシュがあれば isPending は false なので、2 回目以降はすぐ出る
   const loading = oppPending || stagesPending || leadsPending || statusesPending
   const todosFailed = openLoadingError || openTruncated
+  // 商談・リードを読めなかったら、¥0 や「ありません」と確定した数字に見せない
+  const failed = !!oppError || !!leadsError
+  const statValue = (v: string) => (failed ? '—' : loading ? '…' : v)
+  const attentionRows = showAllAttention ? summary.attention : summary.attention.slice(0, ATTENTION_MAX)
 
   return (
     <div className="flex-1 min-h-0 overflow-y-auto bg-gray-50">
@@ -148,13 +155,15 @@ export function CrmDashboardClient({ orgId, spaceId }: CrmDashboardClientProps) 
           </p>
         </div>
 
+        {failed && <p className="text-xs text-red-600">営業のデータを読み込めませんでした。時間をおいて開き直してください</p>}
+
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <Stat testId="crm-dashboard-won" label={`受注済み（${periodLabel}）`} value={loading ? '…' : yen(summary.wonAmount)} sub={loading ? undefined : `${summary.wonCount} 件`} />
-          <Stat testId="crm-dashboard-forecast" label={`見込み（${periodLabel}）`} value={loading ? '…' : yen(summary.forecastAmount)} sub="金額 × 確度" />
+          <Stat testId="crm-dashboard-won" label={`受注済み（${periodLabel}）`} value={statValue(yen(summary.wonAmount))} sub={loading || failed ? undefined : `${summary.wonCount} 件`} />
+          <Stat testId="crm-dashboard-forecast" label={`見込み（${periodLabel}）`} value={statValue(yen(summary.forecastAmount))} sub="金額 × 確度" />
           <Stat
             testId="crm-dashboard-attention-count"
             label="要対応"
-            value={loading || !summary.followUpReady ? '…' : `${summary.attentionCount} 件`}
+            value={summary.followUpReady ? statValue(`${summary.attentionCount} 件`) : failed ? '—' : '…'}
             sub="期限切れ・ToDo 未設定・未着手のリード"
           />
         </div>
@@ -169,7 +178,7 @@ export function CrmDashboardClient({ orgId, spaceId }: CrmDashboardClientProps) 
               </Link>
             }
           >
-            {loading && <p className="text-xs text-gray-500">読み込み中です</p>}
+            {loading && !failed && <p className="text-xs text-gray-500">読み込み中です</p>}
             <ul className="flex flex-col gap-2">
               {summary.stages.map((s) => (
                 <li key={s.api_name} className="grid grid-cols-[112px_minmax(0,1fr)_96px] items-center gap-3 text-xs">
@@ -194,13 +203,13 @@ export function CrmDashboardClient({ orgId, spaceId }: CrmDashboardClientProps) 
             ) : (
               !summary.followUpReady && <p className="mb-2 text-xs text-gray-500">ToDo を読み込み中です</p>
             )}
-            {loading ? (
+            {failed ? null : loading ? (
               <p className="text-xs text-gray-500">読み込み中です</p>
             ) : summary.attention.length === 0 ? (
               summary.followUpReady && <p className="text-xs text-gray-500">対応が必要なものはありません</p>
             ) : (
               <ul className="flex flex-col divide-y divide-gray-100">
-                {summary.attention.slice(0, ATTENTION_MAX).map((a) => (
+                {attentionRows.map((a) => (
                   <li key={`${a.kind}:${a.id}`}>
                     <button
                       type="button"
@@ -226,19 +235,20 @@ export function CrmDashboardClient({ orgId, spaceId }: CrmDashboardClientProps) 
                 ))}
               </ul>
             )}
-            {summary.attention.length > ATTENTION_MAX && (
-              <Link
-                href={`${basePath}/opportunities?attention=only`}
-                className="mt-2 inline-block text-xs text-gray-500 hover:text-gray-700"
+            {!failed && !loading && summary.attention.length > ATTENTION_MAX && (
+              <button
+                type="button"
+                onClick={() => setShowAllAttention((v) => !v)}
+                className="mt-2 text-xs text-gray-500 hover:text-gray-700"
               >
-                ほか {summary.attention.length - ATTENTION_MAX} 件を商談で見る
-              </Link>
+                {showAllAttention ? 'たたむ' : `ほか ${summary.attention.length - ATTENTION_MAX} 件を表示`}
+              </button>
             )}
           </Card>
         </div>
 
         <Card testId="crm-dashboard-owners" title="担当者別">
-          {loading ? (
+          {failed ? null : loading ? (
             <p className="text-xs text-gray-500">読み込み中です</p>
           ) : summary.owners.length === 0 ? (
             <p className="text-xs text-gray-500">進行中の商談はありません</p>
@@ -258,7 +268,9 @@ export function CrmDashboardClient({ orgId, spaceId }: CrmDashboardClientProps) 
                     <td className="py-2">{ownerName(o.ownerId)}</td>
                     <td className="py-2 text-right tabular-nums">{o.openCount} 件</td>
                     <td className="py-2 text-right tabular-nums">{yen(o.forecastAmount)}</td>
-                    <td className={`py-2 text-right tabular-nums ${o.overdueTodos > 0 ? 'text-red-600' : ''}`}>{o.overdueTodos} 件</td>
+                    <td className={`py-2 text-right tabular-nums ${o.overdueTodos > 0 ? 'text-red-600' : ''}`}>
+                      {summary.followUpReady ? `${o.overdueTodos} 件` : todosFailed ? '—' : '…'}
+                    </td>
                   </tr>
                 ))}
               </tbody>

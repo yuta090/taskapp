@@ -176,7 +176,8 @@ export function summarizeDashboard(input: SummarizeDashboardInput): DashboardSum
   // 要対応: 商談の抜け漏れ → リードの未着手
   const attention: DashboardAttention[] = []
   if (openTodos != null) {
-    const issues = followUpIssuesByOpportunity(opportunities, openTodos, input.stages, now)
+    // 商談の次の ToDo はほかの人の担当でもよいので、担当者で絞る前の ToDo で判定する
+    const issues = followUpIssuesByOpportunity(opportunities, input.openTodos ?? [], input.stages, now)
     for (const o of opportunities) {
       const list = issues.get(o.id) ?? []
       if (list.length === 0) continue
