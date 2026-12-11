@@ -170,7 +170,7 @@ export function CrmDashboardClient({ orgId, spaceId }: CrmDashboardClientProps) 
           <Stat
             testId="crm-dashboard-attention-count"
             label="要対応"
-            value={summary.followUpReady ? statValue(`${summary.attentionCount} 件`) : failed ? '—' : '…'}
+            value={summary.followUpReady ? statValue(`${summary.attentionCount} 件`) : failed || todosFailed ? '—' : '…'}
             sub="期限切れ・ToDo 未設定・未着手のリード"
           />
         </div>

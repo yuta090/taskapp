@@ -127,6 +127,7 @@ describe('CrmDashboardClient', () => {
     render(<CrmDashboardClient orgId="o" spaceId="s" />)
     expect(screen.getByText('ToDo を読み切れなかったため、商談の要対応は出していません')).toBeInTheDocument()
     expect(screen.queryByText('ToDo を読み込み中です')).not.toBeInTheDocument()
+    expect(within(screen.getByTestId('crm-dashboard-attention-count')).getByText('—')).toBeInTheDocument()
   })
 
   it('担当者を選ぶと、その人の分だけになり、URL に残す', () => {
