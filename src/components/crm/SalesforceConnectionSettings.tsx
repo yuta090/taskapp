@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { useSfConnection } from '@/lib/hooks/useSfConnection'
+import { SalesforceSyncSettings } from './SalesforceSyncSettings'
 import {
   SF_LOGIN_PRESETS,
   parseSfResult,
@@ -155,54 +156,57 @@ function SalesforceConnectionPanel({ spaceId, navigate = (url) => window.locatio
           </button>
         </div>
       ) : connection ? (
-        <div className="mt-3 rounded-lg border border-gray-200">
-          {connection.status === 'needs_reauth' && (
-            <div className="flex items-center gap-2 px-3 py-2 bg-amber-50 border-b border-amber-200 text-xs text-gray-700">
-              <span className="flex-1">Salesforce への接続が切れています。同期は止まっています。つなぎ直してください。</span>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => begin(connection.login_host)}
-                className={PRIMARY_BUTTON_CLASS}
-              >
-                つなぎ直す
-              </button>
+        <>
+          <div className="mt-3 rounded-lg border border-gray-200">
+            {connection.status === 'needs_reauth' && (
+              <div className="flex items-center gap-2 px-3 py-2 bg-amber-50 border-b border-amber-200 text-xs text-gray-700">
+                <span className="flex-1">Salesforce への接続が切れています。同期は止まっています。つなぎ直してください。</span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => begin(connection.login_host)}
+                  className={PRIMARY_BUTTON_CLASS}
+                >
+                  つなぎ直す
+                </button>
+              </div>
+            )}
+            <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1.5 px-3 py-3 text-xs">
+              <dt className="text-gray-500">組織 ID</dt>
+              <dd className="text-gray-900 font-mono">{connection.sf_org_id}</dd>
+              <dt className="text-gray-500">接続先</dt>
+              <dd className="text-gray-900 break-all">{connection.instance_url}</dd>
+              <dt className="text-gray-500">ログイン先</dt>
+              <dd className="text-gray-900">{connection.login_host}</dd>
+              <dt className="text-gray-500">つないだ日</dt>
+              <dd className="text-gray-900">{formatDate(connection.connected_at)}</dd>
+            </dl>
+            <div className="flex justify-end px-3 pb-3">
+              {!confirmingDisconnect && (
+                <button type="button" disabled={busy} onClick={() => setConfirmingDisconnect(true)} className={SMALL_BUTTON_CLASS}>
+                  切断
+                </button>
+              )}
             </div>
-          )}
-          <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1.5 px-3 py-3 text-xs">
-            <dt className="text-gray-500">組織 ID</dt>
-            <dd className="text-gray-900 font-mono">{connection.sf_org_id}</dd>
-            <dt className="text-gray-500">接続先</dt>
-            <dd className="text-gray-900 break-all">{connection.instance_url}</dd>
-            <dt className="text-gray-500">ログイン先</dt>
-            <dd className="text-gray-900">{connection.login_host}</dd>
-            <dt className="text-gray-500">つないだ日</dt>
-            <dd className="text-gray-900">{formatDate(connection.connected_at)}</dd>
-          </dl>
-          <div className="flex justify-end px-3 pb-3">
-            {!confirmingDisconnect && (
-              <button type="button" disabled={busy} onClick={() => setConfirmingDisconnect(true)} className={SMALL_BUTTON_CLASS}>
-                切断
-              </button>
+            {confirmingDisconnect && (
+              <div className="flex items-center gap-2 px-3 py-2 bg-amber-50 border-t border-amber-200 text-xs text-gray-700">
+                <span className="flex-1">切断すると、Salesforce との同期が止まります。つなぎ直すまで再開しません。</span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={runDisconnect}
+                  className="h-7 rounded-md px-2.5 text-xs font-medium bg-red-600 text-white hover:bg-red-500 transition-colors disabled:opacity-40"
+                >
+                  切断する
+                </button>
+                <button type="button" disabled={busy} onClick={() => setConfirmingDisconnect(false)} className={SMALL_BUTTON_CLASS}>
+                  やめる
+                </button>
+              </div>
             )}
           </div>
-          {confirmingDisconnect && (
-            <div className="flex items-center gap-2 px-3 py-2 bg-amber-50 border-t border-amber-200 text-xs text-gray-700">
-              <span className="flex-1">切断すると、Salesforce との同期が止まります。つなぎ直すまで再開しません。</span>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={runDisconnect}
-                className="h-7 rounded-md px-2.5 text-xs font-medium bg-red-600 text-white hover:bg-red-500 transition-colors disabled:opacity-40"
-              >
-                切断する
-              </button>
-              <button type="button" disabled={busy} onClick={() => setConfirmingDisconnect(false)} className={SMALL_BUTTON_CLASS}>
-                やめる
-              </button>
-            </div>
-          )}
-        </div>
+          {connection.status === 'active' && <SalesforceSyncSettings spaceId={spaceId} sfOrgId={connection.sf_org_id} />}
+        </>
       ) : (
         <div className="mt-3 rounded-lg border border-gray-200 px-3 py-3">
           <fieldset>

@@ -18,6 +18,7 @@ const SPACE = '11111111-1111-4111-8111-111111111111'
 const ORG = '22222222-2222-4222-8222-222222222222'
 const USER = '33333333-3333-4333-8333-333333333333'
 const SF_ORG = '00D000000000062EAA'
+const NEEDS_AT = '2026-12-09T00:05:00.000Z'
 const SF_ORG_OTHER = '00D000000000063EAA'
 const SF_USER = '005A0000000abcDIAQ'
 const ID_URL = 'https://login.salesforce.com/id/00D000000000062/005A0000000abcD'
@@ -95,7 +96,7 @@ function memRepo(initial?: SfConnRow): MemRepo {
       const r = hit(key)
       if (!r || r.status !== 'active') return { count: 0, error: null }
       if (owner !== null && locks.get(key.spaceId)?.owner !== owner) return { count: 0, error: null }
-      rows.set(key.spaceId, { ...r, status: 'needs_reauth', lastErrorCode: code })
+      rows.set(key.spaceId, { ...r, status: 'needs_reauth', lastErrorCode: code, needsReauthAt: NEEDS_AT })
       locks.set(key.spaceId, null)
       sent.delete(key.spaceId)
       return { count: 1, error: null }
@@ -109,7 +110,7 @@ function memRepo(initial?: SfConnRow): MemRepo {
       if (sent.has(key.spaceId)) {
         // 送信済みの行には借りを渡さない。借りが切れていたら結果の分からない世代として needs_reauth
         if (expired) {
-          rows.set(key.spaceId, { ...r, status: 'needs_reauth', lastErrorCode: 'refresh_unknown' })
+          rows.set(key.spaceId, { ...r, status: 'needs_reauth', lastErrorCode: 'refresh_unknown', needsReauthAt: NEEDS_AT })
           locks.set(key.spaceId, null)
           sent.delete(key.spaceId)
         }
@@ -847,6 +848,48 @@ describe('getSfAccessToken', () => {
       expect(f).toHaveBeenCalledTimes(1)
     })
 
+    it('借りの期限切れで DB が refresh_unknown にしたときも、再接続の知らせを 1 回出す（読み直した行で）', async () => {
+      const repo = memRepo(row())
+      const f = vi.fn(async () => {
+        throw new Error('timeout')
+      })
+      const onNeedsReauth = vi.fn()
+      await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch, { onNeedsReauth }))
+      expect(onNeedsReauth).not.toHaveBeenCalled()
+      repo.clock.now += 31_000
+      expect(await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch, { onNeedsReauth }))).toEqual({ ok: false, code: 'needs_reauth' })
+      expect(onNeedsReauth).toHaveBeenCalledTimes(1)
+      expect(onNeedsReauth).toHaveBeenCalledWith(expect.objectContaining({ status: 'needs_reauth', needsReauthAt: NEEDS_AT, connId: CONN }), 'refresh_unknown')
+    })
+
+    it('借りが取れなかっただけ（別の更新が動いている）では知らせない', async () => {
+      const repo = memRepo(row())
+      repo.locks.set(SPACE, { until: repo.clock.now + 30_000, owner: 'other' })
+      const onNeedsReauth = vi.fn()
+      expect(await getSfAccessToken(repo, SPACE, deps(vi.fn() as unknown as typeof fetch, { onNeedsReauth }))).toEqual({ ok: false, code: 'temporary' })
+      expect(onNeedsReauth).not.toHaveBeenCalled()
+    })
+
+    it('すでに needs_reauth の行は、呼ぶたびに知らせの口へ渡す（前の保存が失敗していても次で届くように）', async () => {
+      const repo = memRepo(row({ status: 'needs_reauth', lastErrorCode: 'invalid_grant', needsReauthAt: NEEDS_AT }))
+      const onNeedsReauth = vi.fn()
+      const f = vi.fn()
+      expect(await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch, { onNeedsReauth }))).toEqual({ ok: false, code: 'needs_reauth' })
+      expect(await getSfAccessToken(repo, SPACE, deps(f as unknown as typeof fetch, { onNeedsReauth }))).toEqual({ ok: false, code: 'needs_reauth' })
+      expect(onNeedsReauth).toHaveBeenCalledTimes(2)
+      expect(onNeedsReauth).toHaveBeenCalledWith(expect.objectContaining({ needsReauthAt: NEEDS_AT }), 'invalid_grant')
+      expect(f).not.toHaveBeenCalled()
+    })
+
+    it('invalid_grant で needs_reauth にしたときは、更新後の行（時刻つき）を知らせの口へ渡す', async () => {
+      const repo = memRepo(row())
+      const onNeedsReauth = vi.fn()
+      const f = vi.fn(async () => json(400, { error: 'invalid_grant' }))
+      await getSfAccessToken(repo, SPACE, deps(f, { onNeedsReauth }))
+      expect(onNeedsReauth).toHaveBeenCalledTimes(1)
+      expect(onNeedsReauth).toHaveBeenCalledWith(expect.objectContaining({ needsReauthAt: NEEDS_AT, status: 'needs_reauth' }), 'invalid_grant')
+    })
+
     it('200 でも本文が読めないときは結果が分からないので、印も借りも残す', async () => {
       const repo = memRepo(row())
       const f = vi.fn(async () => new Response('not json', { status: 200 }))
@@ -881,6 +924,19 @@ describe('getSfAccessToken', () => {
       expect(repo.rows.get(SPACE)?.lastErrorCode).toBe('rotation_save_failed')
       expect(repo.sent.has(SPACE)).toBe(false)
       expect(onNeedsReauth).toHaveBeenCalledWith(expect.anything(), 'rotation_save_failed')
+    })
+
+    it('rotation_save_failed の知らせにも、更新後の行（needs_reauth の時刻つき）を渡す。次の呼び出しで渡す行と同じ世代になる', async () => {
+      const repo = memRepo(row())
+      repo.replaceError = 'error'
+      const onNeedsReauth = vi.fn()
+      await getSfAccessToken(repo, SPACE, deps(rotatedFetch() as unknown as typeof fetch, { onNeedsReauth }))
+      await getSfAccessToken(repo, SPACE, deps(vi.fn() as unknown as typeof fetch, { onNeedsReauth }))
+      expect(onNeedsReauth).toHaveBeenCalledTimes(2)
+      const [first, second] = onNeedsReauth.mock.calls.map((c) => c[0] as SfConnRow)
+      expect(first).toMatchObject({ status: 'needs_reauth', needsReauthAt: NEEDS_AT })
+      expect(first.needsReauthAt).toBe(second.needsReauthAt)
+      expect(first.tokenVersion).toBe(second.tokenVersion)
     })
 
     it('保存が 0 件でも同じ（行は同じ世代のまま）', async () => {
@@ -945,7 +1001,8 @@ describe('getSfAccessToken', () => {
       expect(repo.rows.get(SPACE)?.refreshTokenEncrypted).toBe('enc:old-rt')
       expect(repo.rows.get(SPACE)?.lastErrorCode).toBe('rotation_save_failed')
       expect(revokedTokens(f)).toEqual(['rt2'])
-      expect(reads).toBe(1) // 行を読むのは最初の 1 回だけ。保存の失敗後に読み直さない
+      // 最初の 1 回のほかは、締めたあとに知らせの世代（needs_reauth の時刻）を得る読み直しだけ。締める前には読み直さない
+      expect(reads).toBe(2)
     })
 
     it('差し替えが先にコミットされていた（応答だけ失われた）ときは、needs_reauth を当てても 0 件で、読み直して保存済みと分かり revoke しない', async () => {

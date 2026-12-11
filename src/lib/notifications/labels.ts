@@ -89,6 +89,10 @@ export const NOTIFICATION_TYPE_META: Readonly<Record<string, NotificationTypeMet
     label: 'ToDo の期日',
     description: 'CRM の ToDo の期日の当日のお知らせ',
   },
+  crm_sf_needs_reauth: {
+    label: 'Salesforce の再接続',
+    description: 'Salesforce との接続が切れ、再接続が必要になった通知',
+  },
   file_uploaded: {
     label: 'ファイル',
     description: 'タスクにファイルが追加された通知',
