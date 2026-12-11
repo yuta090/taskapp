@@ -6,6 +6,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { isListTruncated, markTruncated, shareTruncatedMark } from '@/lib/crm/fetchTruncated'
 import type { OpenActivitiesData } from '@/lib/crm/activityCache'
 import { localTimestamp } from '@/lib/crm/time'
 import { nullIfBlank } from '@/lib/crm/contactFields'
@@ -83,10 +84,17 @@ async function fetchActivities(supabase: SupabaseClient, spaceId: string): Promi
           .range(from, to)
           .then((res) => ({ data: (res.data ?? null) as CrmActivity[] | null, error: res.error }))
 
-  const first = await fetchPage(0, PAGE_SIZE - 1)
+  let fetchedCount = 0
+  const countingFetch = async (from: number, to: number) => {
+    const res = await fetchPage(from, to)
+    fetchedCount += res.data?.length ?? 0
+    return res
+  }
+  const first = await countingFetch(0, PAGE_SIZE - 1)
   if (first.error) throw first.error
-  const rows = await collectRemainingPages<CrmActivity>(first.data ?? [], fetchPage, PAGE_SIZE)
-  return rows.slice(0, CRM_ACTIVITIES_MAX_ROWS)
+  const rows = await collectRemainingPages<CrmActivity>(first.data ?? [], countingFetch, PAGE_SIZE)
+  // 上限に達したかは、重複を除く前の取得件数で決める（境目の重複 1 件で上限に見えなくならないように）
+  return markTruncated(rows.slice(0, CRM_ACTIVITIES_MAX_ROWS), fetchedCount >= CRM_ACTIVITIES_MAX_ROWS)
 }
 
 /** 未完了の一覧の並び: 期日の早い順（期日なしは後ろ）、同じ日は id。部分索引 (space_id, activity_date) の並びに合わせる */
@@ -159,6 +167,11 @@ export interface UseCrmActivitiesOptions {
    * 全件に入らない古い未完了も数えるため、全件ではなくこちらを使う。書き込みは常に両方へ反映する
    */
   withOpen?: boolean
+  /**
+   * 全件を読む（既定 true）。未完了の一覧だけで足りる画面（ダッシュボード）は false にして、10,000 件の取得を省く。
+   * false のときは書き込みを使わない（書き込みは全件のキャッシュも直すため、書いた行だけの全件ができてしまう）
+   */
+  withAll?: boolean
 }
 
 export interface UseCrmActivitiesResult {
@@ -196,6 +209,7 @@ export function useCrmActivities({
   meId = null,
   enabled = true,
   withOpen = false,
+  withAll = true,
 }: UseCrmActivitiesOptions): UseCrmActivitiesResult {
   const queryClient = useQueryClient()
 
@@ -208,7 +222,8 @@ export function useCrmActivities({
   const { data, isPending, isLoadingError, error } = useQuery<CrmActivity[]>({
     queryKey,
     queryFn: () => fetchActivities(supabase, spaceId),
-    enabled: enabled && !!spaceId,
+    structuralSharing: shareTruncatedMark,
+    enabled: enabled && withAll && !!spaceId,
     // staleTime は既定（2 分）。タブを切り替えても取り直さない
   })
 
@@ -545,10 +560,10 @@ export function useCrmActivities({
 
   return {
     activities,
-    isPending: !!spaceId && isPending && !data,
+    isPending: withAll && !!spaceId && isPending && !data,
     isLoadingError,
     error: error ?? null,
-    truncated: activities.length >= CRM_ACTIVITIES_MAX_ROWS,
+    truncated: isListTruncated(data, CRM_ACTIVITIES_MAX_ROWS),
     openActivities,
     openPending: withOpen && !!spaceId && openIsPending && !openData,
     openLoadingError,

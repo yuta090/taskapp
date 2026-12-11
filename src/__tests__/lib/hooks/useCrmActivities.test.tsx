@@ -135,6 +135,18 @@ describe('useCrmActivities — 読み込み', () => {
     expect(result.current.truncated).toBe(true)
   })
 
+  it('ページの境目で 1 件重なって、重複を除くと 9,999 件になっても、10,000 件読んだので truncated を立てる', async () => {
+    setup((call) => {
+      const range = opArgs(call, 'range') as [number, number]
+      // 2 ページ目からは 1 件前から返す（取得中に先頭側へ 1 件増えた）
+      const start = range[0] === 0 ? 0 : range[0] - 1
+      return { data: makeRows(1000, start), error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.activities).toHaveLength(9999))
+    expect(result.current.truncated).toBe(true)
+  })
+
   it('キャッシュがあれば、すぐ返す。無い最初の 1 回だけ isPending', () => {
     setup(() => new Promise(() => {}))
     const qc = newClient()
@@ -471,6 +483,17 @@ describe('useCrmActivities — 未完了の ToDo の別の読み込み', () => {
     expect(openCalls[0].ops.filter((o) => o.op === 'order').map((o) => o.args[0])).toEqual(['activity_date', 'id'])
     expect(result.current.openTruncated).toBe(false)
     expect(result.current.openPending).toBe(false)
+  })
+
+  it('withAll: false なら、全件は読まず、未完了の一覧だけを読む（ダッシュボード用）', async () => {
+    const mock = setup((call) => ({ data: isOpenQuery(call) ? makeRows(3, 0) : [], error: null }))
+    const { result } = renderHook(
+      () => useCrmActivities({ spaceId: SPACE, orgId: ORG, meId: 'user-me', withOpen: true, withAll: false }),
+      { wrapper: wrap(newClient()) }
+    )
+    await waitFor(() => expect(result.current.openActivities).toHaveLength(3))
+    expect(mock.calls.filter((c) => !isOpenQuery(c))).toHaveLength(0)
+    expect(result.current.isPending).toBe(false)
   })
 
   it('withOpen が無ければ取りに行かない', async () => {

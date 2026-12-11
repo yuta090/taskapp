@@ -6,7 +6,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
-import { markTruncated, shareTruncatedMark } from '@/lib/crm/fetchTruncated'
+import { isListTruncated, markTruncated, shareTruncatedMark } from '@/lib/crm/fetchTruncated'
 import { syncActivitiesAfterAccountDelete } from '@/lib/crm/activityCache'
 import { localTimestamp } from '@/lib/crm/time'
 import type { CrmAccount, CrmAccountInsert, CrmAccountUpdate, CrmContact } from '@/types/database'
@@ -392,7 +392,7 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
     isPending: !!spaceId && isPending && !data,
     isLoadingError,
     error: error ?? null,
-    truncated: accounts.length >= CRM_ACCOUNTS_MAX_ROWS,
+    truncated: isListTruncated(data, CRM_ACCOUNTS_MAX_ROWS),
     createAccount,
     updateAccount,
     archiveAccount,

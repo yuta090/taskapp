@@ -136,6 +136,18 @@ describe('useCrmOpportunities — 読み込み', () => {
     expect(result.current.truncated).toBe(true)
   })
 
+  it('ページの境目で 1 件重なって、重複を除くと 9,999 件になっても、10,000 件読んだので truncated を立てる', async () => {
+    setup((call) => {
+      const range = opArgs(call, 'range') as [number, number]
+      // 2 ページ目からは 1 件前から返す（取得中に先頭側へ 1 件増えた）
+      const start = range[0] === 0 ? 0 : range[0] - 1
+      return { data: makeRows(1000, start), error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.opportunities).toHaveLength(9999))
+    expect(result.current.truncated).toBe(true)
+  })
+
   it('キャッシュがあれば、読み込み中の表示にせず、すぐ返す', () => {
     setup(() => new Promise(() => {}))
     const qc = newClient()

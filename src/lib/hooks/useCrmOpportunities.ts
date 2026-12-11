@@ -6,7 +6,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
-import { markTruncated, shareTruncatedMark } from '@/lib/crm/fetchTruncated'
+import { isListTruncated, markTruncated, shareTruncatedMark } from '@/lib/crm/fetchTruncated'
 import { syncActivitiesAfterAccountMove, syncActivitiesAfterOpportunityDelete } from '@/lib/crm/activityCache'
 import { localTimestamp } from '@/lib/crm/time'
 import { nullIfBlank } from '@/lib/crm/contactFields'
@@ -426,7 +426,7 @@ export function useCrmOpportunities({ spaceId, orgId, meId = null, enabled = tru
     isPending: !!spaceId && isPending && !data,
     isLoadingError,
     error: error ?? null,
-    truncated: opportunities.length >= CRM_OPPORTUNITIES_MAX_ROWS,
+    truncated: isListTruncated(data, CRM_OPPORTUNITIES_MAX_ROWS),
     createOpportunity,
     updateOpportunity,
     deleteOpportunity,

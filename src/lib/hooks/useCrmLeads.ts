@@ -6,6 +6,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { collectRemainingPages, TASKS_PAGE_SIZE } from '@/lib/supabase/queries'
 import { crmQueryKeys } from '@/lib/crm/queryKeys'
+import { isListTruncated, markTruncated, shareTruncatedMark } from '@/lib/crm/fetchTruncated'
 import { localTimestamp } from '@/lib/crm/time'
 import { buildContactName, buildContactPhoneDigits, nullIfBlank } from '@/lib/crm/contactFields'
 import { convertedLeadStatusOf, defaultLeadStatusOf } from '@/lib/crm/leadFields'
@@ -84,10 +85,17 @@ async function fetchLeads(supabase: SupabaseClient, spaceId: string, converted: 
           .range(from, to)
           .then((res) => ({ data: (res.data ?? null) as CrmLead[] | null, error: res.error }))
 
-  const first = await fetchPage(0, PAGE_SIZE - 1)
+  let fetchedCount = 0
+  const countingFetch = async (from: number, to: number) => {
+    const res = await fetchPage(from, to)
+    fetchedCount += res.data?.length ?? 0
+    return res
+  }
+  const first = await countingFetch(0, PAGE_SIZE - 1)
   if (first.error) throw first.error
-  const rows = await collectRemainingPages<CrmLead>(first.data ?? [], fetchPage, PAGE_SIZE)
-  return rows.slice(0, CRM_LEADS_MAX_ROWS)
+  const rows = await collectRemainingPages<CrmLead>(first.data ?? [], countingFetch, PAGE_SIZE)
+  // 上限に達したかは、重複を除く前の取得件数で決める（境目の重複 1 件で上限に見えなくならないように）
+  return markTruncated(rows.slice(0, CRM_LEADS_MAX_ROWS), fetchedCount >= CRM_LEADS_MAX_ROWS)
 }
 
 export interface CreateLeadInput extends Partial<Omit<CrmLeadInsert, 'id' | 'space_id' | 'org_id' | 'last_name' | 'company' | 'status'>> {
@@ -160,6 +168,7 @@ export function useCrmLeads({ spaceId, orgId, meId = null, enabled = true, inclu
   const { data, isPending, isLoadingError, error } = useQuery<CrmLead[]>({
     queryKey,
     queryFn: () => fetchLeads(supabase, spaceId, false),
+    structuralSharing: shareTruncatedMark,
     enabled: enabled && !!spaceId,
     // staleTime は既定（2 分）。タブを切り替えても取り直さない
   })
@@ -460,7 +469,7 @@ export function useCrmLeads({ spaceId, orgId, meId = null, enabled = true, inclu
     isPending: !!spaceId && isPending && !data,
     isLoadingError,
     error: error ?? null,
-    truncated: leads.length >= CRM_LEADS_MAX_ROWS,
+    truncated: isListTruncated(data, CRM_LEADS_MAX_ROWS),
     createLead,
     updateLead,
     deleteLead,

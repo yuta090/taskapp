@@ -60,7 +60,7 @@ export function CrmDashboardClient({ orgId, spaceId }: CrmDashboardClientProps) 
   const { meId } = useCrmPermissions(orgId, spaceId)
 
   const { opportunities, isPending: oppPending, error: oppError, truncated: oppTruncated } = useCrmOpportunities({ spaceId, orgId, meId })
-  const { openActivities, openPending, openLoadingError, openTruncated } = useCrmActivities({ spaceId, orgId, meId, withOpen: true })
+  const { openActivities, openPending, openLoadingError, openTruncated } = useCrmActivities({ spaceId, orgId, meId, withOpen: true, withAll: false })
   const { stages, isPending: stagesPending, error: stagesError } = useCrmOpportunityStages({ spaceId })
   const { leads, isPending: leadsPending, error: leadsError, truncated: leadsTruncated } = useCrmLeads({ spaceId, orgId, meId })
   const { defaultStatus, isPending: statusesPending, error: statusesError } = useCrmLeadStatuses({ spaceId })

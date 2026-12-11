@@ -120,6 +120,18 @@ describe('useCrmAccounts — 読み込み', () => {
     expect(result.current.truncated).toBe(true)
   })
 
+  it('ページの境目で 1 件重なって、重複を除くと 4,999 件になっても、5,000 件読んだので truncated を立てる', async () => {
+    setup((call) => {
+      const range = opArgs(call, 'range') as [number, number]
+      // 2 ページ目からは 1 件前から返す（取得中に先頭側へ 1 件増えた）
+      const start = range[0] === 0 ? 0 : range[0] - 1
+      return { data: makeRows(1000, start), error: null }
+    })
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(newClient()) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(4999))
+    expect(result.current.truncated).toBe(true)
+  })
+
   it('キャッシュがあれば、読み込み中の表示にせず、すぐ返す（2 回目以降）', async () => {
     setup(() => new Promise(() => {})) // 通信は返ってこない
     const qc = newClient()
