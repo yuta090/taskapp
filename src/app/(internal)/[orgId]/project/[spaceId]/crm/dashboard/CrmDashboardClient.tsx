@@ -7,9 +7,9 @@ import { useCrmInspector, type CrmRecordRef } from '@/components/crm/useCrmInspe
 import { replaceQuery } from '@/components/crm/replaceQuery'
 import { useCrmPermissions } from '@/lib/hooks/useCrmPermissions'
 import { useCrmActivities } from '@/lib/hooks/useCrmActivities'
-import { useCrmOpportunities } from '@/lib/hooks/useCrmOpportunities'
+import { useCrmOpportunities, CRM_OPPORTUNITIES_MAX_ROWS } from '@/lib/hooks/useCrmOpportunities'
 import { useCrmOpportunityStages } from '@/lib/hooks/useCrmOpportunityStages'
-import { useCrmLeads } from '@/lib/hooks/useCrmLeads'
+import { useCrmLeads, CRM_LEADS_MAX_ROWS } from '@/lib/hooks/useCrmLeads'
 import { useCrmLeadStatuses } from '@/lib/hooks/useCrmLeadStatuses'
 import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
 import { formatAmountYen } from '@/lib/crm/opportunityFields'
@@ -59,11 +59,11 @@ export function CrmDashboardClient({ orgId, spaceId }: CrmDashboardClientProps) 
   const basePath = `/${orgId}/project/${spaceId}/crm`
   const { meId } = useCrmPermissions(orgId, spaceId)
 
-  const { opportunities, isPending: oppPending, error: oppError } = useCrmOpportunities({ spaceId, orgId, meId })
+  const { opportunities, isPending: oppPending, error: oppError, truncated: oppTruncated } = useCrmOpportunities({ spaceId, orgId, meId })
   const { openActivities, openPending, openLoadingError, openTruncated } = useCrmActivities({ spaceId, orgId, meId, withOpen: true })
-  const { stages, isPending: stagesPending } = useCrmOpportunityStages({ spaceId })
-  const { leads, isPending: leadsPending, error: leadsError } = useCrmLeads({ spaceId, orgId, meId })
-  const { defaultStatus, isPending: statusesPending } = useCrmLeadStatuses({ spaceId })
+  const { stages, isPending: stagesPending, error: stagesError } = useCrmOpportunityStages({ spaceId })
+  const { leads, isPending: leadsPending, error: leadsError, truncated: leadsTruncated } = useCrmLeads({ spaceId, orgId, meId })
+  const { defaultStatus, isPending: statusesPending, error: statusesError } = useCrmLeadStatuses({ spaceId })
   const { owners, ownerNameById } = useCrmOwners({ spaceId, orgId, meId })
 
   const initialPeriod = searchParams.get('period')
@@ -71,8 +71,8 @@ export function CrmDashboardClient({ orgId, spaceId }: CrmDashboardClientProps) 
     initialPeriod && PERIOD_IDS.has(initialPeriod) ? (initialPeriod as DashboardPeriod) : 'month'
   )
   const [ownerParam, setOwnerId] = useState<string | null>(searchParams.get('owner') || null)
-  // 候補に無い担当者（消えた人・手で書いた URL）は全員として扱う。候補を読み終える前はそのまま
-  const ownerId = ownerParam != null && owners.length > 0 && !owners.some((o) => o.id === ownerParam) ? null : ownerParam
+  // 候補に無い担当者（消えた人・手で書いた URL・候補を読めていない）は全員として扱う。選択欄の「全員」と集計をそろえる
+  const ownerId = ownerParam != null && owners.some((o) => o.id === ownerParam) ? ownerParam : null
   const [showAllAttention, setShowAllAttention] = useState(false)
   const [selection, setSelection] = useState<CrmRecordRef | null>(null)
   // 「今日」は開いた時点で固定する（描画のたびに集計をやり直さない）
@@ -113,8 +113,12 @@ export function CrmDashboardClient({ orgId, spaceId }: CrmDashboardClientProps) 
   // キャッシュがあれば isPending は false なので、2 回目以降はすぐ出る
   const loading = oppPending || stagesPending || leadsPending || statusesPending
   const todosFailed = openLoadingError || openTruncated
-  // 商談・リードを読めなかったら、¥0 や「ありません」と確定した数字に見せない
-  const failed = !!oppError || !!leadsError
+  // 商談・フェーズ・リード・リードの状況のどれかを読めなかったら、¥0 や「ありません」と確定した数字に見せない
+  const failed = !!oppError || !!stagesError || !!leadsError || !!statusesError
+  const truncatedNote = [
+    oppTruncated && `商談は最初の ${CRM_OPPORTUNITIES_MAX_ROWS.toLocaleString()} 件`,
+    leadsTruncated && `リードは最初の ${CRM_LEADS_MAX_ROWS.toLocaleString()} 件`,
+  ].filter(Boolean)
   const statValue = (v: string) => (failed ? '—' : loading ? '…' : v)
   const attentionRows = showAllAttention ? summary.attention : summary.attention.slice(0, ATTENTION_MAX)
 
@@ -156,6 +160,9 @@ export function CrmDashboardClient({ orgId, spaceId }: CrmDashboardClientProps) 
         </div>
 
         {failed && <p className="text-xs text-red-600">営業のデータを読み込めませんでした。時間をおいて開き直してください</p>}
+        {!failed && truncatedNote.length > 0 && (
+          <p className="text-xs text-gray-500">件数が多いため、{truncatedNote.join('、')}だけで集計しています</p>
+        )}
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <Stat testId="crm-dashboard-won" label={`受注済み（${periodLabel}）`} value={statValue(yen(summary.wonAmount))} sub={loading || failed ? undefined : `${summary.wonCount} 件`} />
@@ -179,6 +186,7 @@ export function CrmDashboardClient({ orgId, spaceId }: CrmDashboardClientProps) 
             }
           >
             {loading && !failed && <p className="text-xs text-gray-500">読み込み中です</p>}
+            {!loading && !failed && (
             <ul className="flex flex-col gap-2">
               {summary.stages.map((s) => (
                 <li key={s.api_name} className="grid grid-cols-[112px_minmax(0,1fr)_96px] items-center gap-3 text-xs">
@@ -195,6 +203,7 @@ export function CrmDashboardClient({ orgId, spaceId }: CrmDashboardClientProps) 
                 </li>
               ))}
             </ul>
+            )}
           </Card>
 
           <Card testId="crm-dashboard-attention" title="要対応">

@@ -26,10 +26,11 @@ vi.mock('next/link', () => ({
 vi.mock('@/components/crm/replaceQuery', () => ({ replaceQuery: (...a: unknown[]) => replaceQuery(...a) }))
 vi.mock('@/components/crm/useCrmInspector', () => ({ useCrmInspector: (...a: unknown[]) => mockInspector(...a) }))
 vi.mock('@/lib/hooks/useCrmPermissions', () => ({ useCrmPermissions: () => ({ meId: 'u1' }) }))
-vi.mock('@/lib/hooks/useCrmOpportunities', () => ({ useCrmOpportunities: (...a: unknown[]) => mockOpps(...a) }))
+vi.mock('@/lib/hooks/useCrmOpportunities', () => ({ useCrmOpportunities: (...a: unknown[]) => mockOpps(...a) , CRM_OPPORTUNITIES_MAX_ROWS: 10000 }))
 vi.mock('@/lib/hooks/useCrmActivities', () => ({ useCrmActivities: (...a: unknown[]) => mockActivities(...a) }))
-vi.mock('@/lib/hooks/useCrmLeads', () => ({ useCrmLeads: (...a: unknown[]) => mockLeads(...a) }))
-vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({ useCrmLeadStatuses: () => ({ defaultStatus: { api_name: 'Open' } }) }))
+vi.mock('@/lib/hooks/useCrmLeads', () => ({ useCrmLeads: (...a: unknown[]) => mockLeads(...a) , CRM_LEADS_MAX_ROWS: 5000 }))
+const mockStatuses = vi.fn()
+vi.mock('@/lib/hooks/useCrmLeadStatuses', () => ({ useCrmLeadStatuses: () => mockStatuses() }))
 vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({
   useCrmOpportunityStages: () => ({
     stages: [
@@ -38,8 +39,9 @@ vi.mock('@/lib/hooks/useCrmOpportunityStages', () => ({
     ],
   }),
 }))
+let ownersEmpty = false
 vi.mock('@/lib/hooks/useCrmOwners', () => ({
-  useCrmOwners: () => ({
+  useCrmOwners: () => ownersEmpty ? { owners: [], ownerNameById: new Map() } : ({
     owners: [
       { id: 'u1', name: '山田' },
       { id: 'u2', name: '佐藤' },
@@ -70,6 +72,8 @@ const opp = (over: Record<string, unknown>) => ({
 beforeEach(() => {
   vi.clearAllMocks()
   searchParamsValue = new URLSearchParams()
+  ownersEmpty = false
+  mockStatuses.mockReturnValue({ defaultStatus: { api_name: 'Open' } })
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(new Date('2026-12-04T03:00:00Z'))
   mockOpps.mockReturnValue({
@@ -180,6 +184,27 @@ describe('CrmDashboardClient', () => {
     searchParamsValue = new URLSearchParams('owner=unknown')
     render(<CrmDashboardClient orgId="o" spaceId="s" />)
     expect(within(screen.getByTestId('crm-dashboard-forecast')).getByText('¥2,500,000')).toBeInTheDocument()
+  })
+
+  it('リードの状況を読めなかったら、「対応が必要なものはありません」と出さない', () => {
+    mockOpps.mockReturnValue({ opportunities: [], isPending: false })
+    mockStatuses.mockReturnValue({ defaultStatus: null, isPending: false, error: new Error('x') })
+    render(<CrmDashboardClient orgId="o" spaceId="s" />)
+    expect(screen.queryByText('対応が必要なものはありません')).not.toBeInTheDocument()
+    expect(screen.getByText('営業のデータを読み込めませんでした。時間をおいて開き直してください')).toBeInTheDocument()
+  })
+
+  it('担当者の候補が空でも、URL の担当者で絞って ¥0 にしない', () => {
+    ownersEmpty = true
+    searchParamsValue = new URLSearchParams('owner=unknown')
+    render(<CrmDashboardClient orgId="o" spaceId="s" />)
+    expect(within(screen.getByTestId('crm-dashboard-forecast')).getByText('¥2,500,000')).toBeInTheDocument()
+  })
+
+  it('商談が取得の上限に達したら、上限までの集計だと断る', () => {
+    mockOpps.mockReturnValue({ opportunities: [opp({})], isPending: false, truncated: true })
+    render(<CrmDashboardClient orgId="o" spaceId="s" />)
+    expect(screen.getByText(/件数が多いため、商談は最初の 10,000 件だけで集計しています/)).toBeInTheDocument()
   })
 
   it('要対応の行を押すと、その商談を Inspector で開く', () => {
