@@ -208,6 +208,15 @@ describe('CrmDashboardClient', () => {
     expect(screen.getByText(/件数が多いため、商談は最初の 10,000 件だけで集計しています/)).toBeInTheDocument()
   })
 
+  it('フェーズの合計がマイナスでも空欄にせず出す', () => {
+    mockOpps.mockReturnValue({
+      opportunities: [opp({ id: 'a', amount: 100_000 }), opp({ id: 'b', amount: -150_000 })],
+      isPending: false,
+    })
+    render(<CrmDashboardClient orgId="o" spaceId="s" />)
+    expect(within(screen.getByTestId('crm-dashboard-stages')).getByText(/-50,000/)).toBeInTheDocument()
+  })
+
   it('要対応の行を押すと、その商談を Inspector で開く', () => {
     render(<CrmDashboardClient orgId="o" spaceId="s" />)
     fireEvent.click(screen.getByRole('button', { name: /ToDo の無い商談/ }))

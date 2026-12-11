@@ -198,7 +198,7 @@ export function CrmDashboardClient({ orgId, spaceId }: CrmDashboardClientProps) 
                     />
                   </span>
                   <span className="text-right tabular-nums text-gray-700">
-                    {s.count} 件 <span className="text-gray-500">{s.amount > 0 ? yen(s.amount) : ''}</span>
+                    {s.count} 件 <span className="text-gray-500">{s.amount !== 0 ? yen(s.amount) : ''}</span>
                   </span>
                 </li>
               ))}
