@@ -302,6 +302,11 @@ end $$;
 
 grant select (settings_revision, logic_version, generation) on table public.crm_sf_sync_runs to authenticated;
 
+-- 画面の「最後の予行」「最後の同期」と cron は、space・組織・mode ごとの最新 1 件を読む。
+-- 同期は 15 分ごとに行が増えるので、mode まで入れた索引で、たまにしか走らない予行の 1 件目へ直接届くようにする
+create index if not exists crm_sf_sync_runs_space_org_mode_created_idx
+  on public.crm_sf_sync_runs (space_id, sf_org_id, mode, created_at desc);
+
 alter table public.crm_sf_connections add column if not exists generation int not null default 1;
 grant select (generation) on table public.crm_sf_connections to authenticated;
 
