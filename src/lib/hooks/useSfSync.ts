@@ -9,11 +9,11 @@ import { DEFAULT_STALE_TIME_MS } from '@/lib/query/constants'
 import { localTimestamp } from '@/lib/crm/time'
 import { SYNC_OBJECTS, type SyncObject } from '@/lib/crm/sf-sync/ids'
 import type { CatalogField } from '@/lib/crm/sf-sync/fields'
-import { defaultSettings, isRunStale, type FieldCatalogs, type SyncSettingsView } from '@/lib/crm/sf-sync/view'
+import { defaultSettings, isRunStale, toApproval, type FieldCatalogs, type SfApproval, type SyncSettingsView } from '@/lib/crm/sf-sync/view'
 
 /**
  * プロジェクト設定「営業」の Salesforce 同期（取り込み）の設定と予行。
- * 裁定: .claude/handoffs/crm/pr21-sf-import-decision.md（21a）
+ * 裁定: .claude/handoffs/crm/pr21-sf-import-decision.md（21a）・確定と同期は .claude/handoffs/crm/pr21b-apply-design.md（21b）
  *
  * - 設定・最後の予行は、列を指定して読む（authenticated には列ごとの select だけ grant している）
  * - 保存ボタンは無い。チェックを変えた瞬間に画面の値を変え、サーバーへは押した順に 1 本ずつ送る
@@ -31,7 +31,7 @@ export interface SfRunView {
   created_at: string
 }
 
-const SETTINGS_COLUMNS = 'direction, objects, field_map, conflict_winner, state'
+const SETTINGS_COLUMNS = 'direction, objects, field_map, conflict_winner, state, approved_run_id, approved_at, paused_at, sync_interval_minutes'
 const RUN_COLUMNS = 'id, mode, state, heartbeat_at, started_at, finished_at, counts, stop_reason, created_at'
 const POLL_MS = 3000
 const FIELDS_STALE_MS = 5 * 60 * 1000
@@ -70,6 +70,25 @@ export interface UseSfSyncResult {
   saveSettings: (next: SyncSettingsView) => Promise<void>
   /** 予行を始める。設定が未保存なら先に保存する。失敗は理由を例外で返す */
   startDryRun: () => Promise<void>
+  /** 確定の状態。設定が未保存なら null */
+  approval: SfApproval | null
+  /** 予行の結果で確定する。押した瞬間に確定済みにする。失敗は理由（ルートの列挙）を例外で返し、読み直す */
+  confirm: (runId: string) => Promise<void>
+  /** 最後の同期（書き込み）の記録 */
+  lastApply: SfRunView | null
+  /** 動いている同期がある（心拍が止まったものは含めない） */
+  applyRunning: boolean
+  /** 今すぐ同期する。失敗は理由（ルートの列挙）を例外で返す */
+  startSyncNow: () => Promise<void>
+}
+
+/** 設定の入れ物の中身。画面で変える値（view）と確定の状態（approval）を 1 回の読み込みで持つ */
+type SettingsData = { view: SyncSettingsView; approval: SfApproval }
+
+const UNCONFIRMED: SfApproval = toApproval({ state: 'unconfirmed' })
+
+function queuedRun(id: string, mode: SfRunView['mode']): SfRunView {
+  return { id, mode, state: 'queued', heartbeat_at: null, started_at: null, finished_at: null, counts: {}, stop_reason: null, created_at: localTimestamp() }
 }
 
 async function postJson(path: string, body: unknown): Promise<{ status: number; data: Record<string, unknown> }> {
@@ -117,35 +136,49 @@ export function useSfSync({ spaceId, sfOrgId, enabled = true }: UseSfSyncOptions
   const queryClient = useQueryClient()
   const settingsKey = crmQueryKeys.sfSyncSettings(spaceId)
   const runKey = crmQueryKeys.sfSyncLastRun(spaceId, sfOrgId)
+  const applyKey = crmQueryKeys.sfSyncLastApply(spaceId, sfOrgId)
 
   const settingsQuery = useQuery({
     queryKey: settingsKey,
     enabled,
     staleTime: DEFAULT_STALE_TIME_MS,
-    queryFn: async (): Promise<SyncSettingsView | null> => {
+    queryFn: async (): Promise<SettingsData | null> => {
       const { data, error } = await supabase.from('crm_sf_sync_settings').select(SETTINGS_COLUMNS).eq('space_id', spaceId).maybeSingle()
       if (error) throw error
-      return data ? toView(data as Record<string, unknown>) : null
+      if (!data) return null
+      const row = data as Record<string, unknown>
+      return { view: toView(row), approval: toApproval(row) }
     },
   })
+
+  // 最後の予行と最後の同期は、同じ形で mode だけ違う。並べて読む（待ち合わせない）
+  const lastRunOf = (mode: SfRunView['mode']) => async (): Promise<SfRunView | null> => {
+    const { data, error } = await supabase
+      .from('crm_sf_sync_runs')
+      .select(RUN_COLUMNS)
+      .eq('space_id', spaceId)
+      .eq('sf_org_id', sfOrgId)
+      .eq('mode', mode)
+      .order('created_at', { ascending: false })
+      .limit(1)
+    if (error) throw error
+    return ((data as SfRunView[] | null)?.[0] ?? null) as SfRunView | null
+  }
 
   const runQuery = useQuery({
     queryKey: runKey,
     enabled,
     staleTime: 0,
     refetchInterval: (query) => runPollInterval(query.state.data as SfRunView | null | undefined, Date.now()),
-    queryFn: async (): Promise<SfRunView | null> => {
-      const { data, error } = await supabase
-        .from('crm_sf_sync_runs')
-        .select(RUN_COLUMNS)
-        .eq('space_id', spaceId)
-        .eq('sf_org_id', sfOrgId)
-        .eq('mode', 'dry')
-        .order('created_at', { ascending: false })
-        .limit(1)
-      if (error) throw error
-      return ((data as SfRunView[] | null)?.[0] ?? null) as SfRunView | null
-    },
+    queryFn: lastRunOf('dry'),
+  })
+
+  const applyQuery = useQuery({
+    queryKey: applyKey,
+    enabled,
+    staleTime: 0,
+    refetchInterval: (query) => runPollInterval(query.state.data as SfRunView | null | undefined, Date.now()),
+    queryFn: lastRunOf('apply'),
   })
 
   const fieldsQuery = useQuery({
@@ -162,7 +195,8 @@ export function useSfSync({ spaceId, sfOrgId, enabled = true }: UseSfSyncOptions
   })
 
   const catalogs: FieldCatalogs | null = fieldsQuery.data ?? null
-  const settings = settingsQuery.data ?? null
+  const settings = settingsQuery.data?.view ?? null
+  const approval = settingsQuery.data?.approval ?? null
   const effective = useMemo(() => settings ?? defaultSettings(catalogs), [settings, catalogs])
 
   // 保存は押した順に 1 本ずつ（後に押したものが先に届いて、古い値で上書きされないように）
@@ -178,7 +212,8 @@ export function useSfSync({ spaceId, sfOrgId, enabled = true }: UseSfSyncOptions
 
   const saveSettings = useCallback(
     (next: SyncSettingsView): Promise<void> => {
-      queryClient.setQueryData(settingsKey, next)
+      // 設定が変われば DB は確定を外す（rpc_crm_sf_save_settings）。画面も押した瞬間に「未確定」にする
+      queryClient.setQueryData<SettingsData | null>(settingsKey, () => ({ view: next, approval: UNCONFIRMED }))
       setPendingSaves((n) => n + 1)
       const run = async () => {
         try {
@@ -217,18 +252,7 @@ export function useSfSync({ spaceId, sfOrgId, enabled = true }: UseSfSyncOptions
     const { status, data } = await postJson('/api/crm/salesforce/dry-run', { spaceId })
     if (status === 202 && typeof data.runId === 'string') {
       // 押した瞬間に「待っている」を出す（あとは 3 秒ごとに読み直す）
-      const queued: SfRunView = {
-        id: data.runId,
-        mode: 'dry',
-        state: 'queued',
-        heartbeat_at: null,
-        started_at: null,
-        finished_at: null,
-        counts: {},
-        stop_reason: null,
-        created_at: localTimestamp(),
-      }
-      queryClient.setQueryData(runKey, queued)
+      queryClient.setQueryData(runKey, queuedRun(data.runId, 'dry'))
       void queryClient.invalidateQueries({ queryKey: runKey })
       return
     }
@@ -237,17 +261,54 @@ export function useSfSync({ spaceId, sfOrgId, enabled = true }: UseSfSyncOptions
     throw new Error(errorCodeOf(data))
   }, [settings, effective, saveSettings, spaceId, queryClient, runKey])
 
+  const confirm = useCallback(
+    async (runId: string): Promise<void> => {
+      const { status, data } = await postJson('/api/crm/salesforce/confirm', { spaceId, runId })
+      if (status !== 200) {
+        void queryClient.invalidateQueries({ queryKey: settingsKey })
+        throw new Error(errorCodeOf(data))
+      }
+      // 押した瞬間に確定済みにする（時刻などは次の読み直しで DB の値になる）
+      queryClient.setQueryData<SettingsData | null>(settingsKey, (prev) =>
+        prev ? { ...prev, approval: { ...prev.approval, state: 'confirmed', approvedRunId: runId, approvedAt: localTimestamp(), pausedAt: null } } : prev,
+      )
+      void queryClient.invalidateQueries({ queryKey: settingsKey })
+    },
+    [spaceId, queryClient, settingsKey],
+  )
+
+  const startSyncNow = useCallback(async (): Promise<void> => {
+    const { status, data } = await postJson('/api/crm/salesforce/sync-now', { spaceId })
+    if (status === 202 && typeof data.runId === 'string') {
+      queryClient.setQueryData(applyKey, queuedRun(data.runId, 'apply'))
+      void queryClient.invalidateQueries({ queryKey: applyKey })
+      return
+    }
+    void queryClient.invalidateQueries({ queryKey: applyKey })
+    throw new Error(errorCodeOf(data))
+  }, [spaceId, queryClient, applyKey])
+
   const lastRun = runQuery.data ?? null
+  const lastApply = applyQuery.data ?? null
   const active = isActive(lastRun)
+  const applyActive = isActive(lastApply)
 
   // 動いているように見える間だけ、30 秒ごとに「止まったか」を判定し直す（心拍の行が変わらなくても画面を更新する）
   const [nowMs, setNowMs] = useState(() => Date.now())
   useEffect(() => {
-    if (!active) return
+    if (!active && !applyActive) return
     const timer = setInterval(() => setNowMs(Date.now()), 30_000)
     return () => clearInterval(timer)
-  }, [active])
+  }, [active, applyActive])
   const stale = lastRun !== null && isRunStale(lastRun, nowMs)
+  const applyStale = lastApply !== null && isRunStale(lastApply, nowMs)
+
+  // 同期が終わったら設定を読み直す（安全弁などで止まると、設定が paused になる）
+  const wasApplyActive = useRef(false)
+  useEffect(() => {
+    if (wasApplyActive.current && !applyActive) void queryClient.invalidateQueries({ queryKey: settingsKey })
+    wasApplyActive.current = applyActive
+  }, [applyActive, queryClient, settingsKey])
 
   return {
     settings,
@@ -265,5 +326,10 @@ export function useSfSync({ spaceId, sfOrgId, enabled = true }: UseSfSyncOptions
     saveError,
     saveSettings,
     startDryRun,
+    approval,
+    confirm,
+    lastApply,
+    applyRunning: applyActive && !applyStale,
+    startSyncNow,
   }
 }

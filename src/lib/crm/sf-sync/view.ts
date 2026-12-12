@@ -5,6 +5,7 @@
  */
 import type { CatalogField } from './fields'
 import { SYNC_OBJECTS, type SyncObject } from './ids'
+import { QUEUED_ABANDON_MS, STALE_MS } from './runs'
 
 export type SyncSettingsView = {
   direction: 'import'
@@ -196,8 +197,8 @@ export function stopReasonText(reason: string | null): string {
   return (reason && STOP_TEXT[reason]) || '予行が止まりました。もう一度実行してください。'
 }
 
-/** この時間、心拍が無い queued / running は止まったものとして扱う（サーバーが次の開始で abandoned にする時間と同じ） */
-export const RUN_STALE_MS = 10 * 60 * 1000
+/** この時間、心拍が無い running は止まったものとして扱う（サーバーが abandoned にする時間と同じ）。queued は cron が引き取るまで QUEUED_ABANDON_MS 待つ */
+export const RUN_STALE_MS = STALE_MS
 
 /** 心拍が止まったまま残っている実行か。終わった実行・心拍の時刻が無い（押した直後の仮の行）・読めない値は false */
 export function isRunStale(run: { state: string; heartbeat_at: string | null }, nowMs: number): boolean {
@@ -205,5 +206,117 @@ export function isRunStale(run: { state: string; heartbeat_at: string | null }, 
   if (!run.heartbeat_at) return false
   const t = Date.parse(run.heartbeat_at)
   if (!Number.isFinite(t)) return false
-  return nowMs - t > RUN_STALE_MS
+  return nowMs - t > (run.state === 'queued' ? QUEUED_ABANDON_MS : RUN_STALE_MS)
+}
+
+// ---------------------------------------------------------------------------
+// 確定と同期（PR21b）。設計: .claude/handoffs/crm/pr21b-apply-design.md の 3・6・7
+// ---------------------------------------------------------------------------
+
+/** 設定の確定の状態。confirmed の間だけ定期的に取り込む。paused は安全弁などで止まった状態（予行と確定のやり直しで戻る） */
+export type SfApproval = {
+  state: 'unconfirmed' | 'confirmed' | 'paused'
+  approvedRunId: string | null
+  approvedAt: string | null
+  pausedAt: string | null
+  intervalMinutes: number
+}
+
+const str = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null)
+
+/** crm_sf_sync_settings の行 → 確定の状態。知らない値は「未確定」にする */
+export function toApproval(row: Record<string, unknown>): SfApproval {
+  const state = row.state === 'confirmed' || row.state === 'paused' ? row.state : 'unconfirmed'
+  const n = row.sync_interval_minutes
+  return {
+    state,
+    approvedRunId: str(row.approved_run_id),
+    approvedAt: str(row.approved_at),
+    pausedAt: str(row.paused_at),
+    intervalMinutes: typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : 15,
+  }
+}
+
+/** 予行を作ってから確定できる時間（rpc_crm_sf_confirm と同じ 24 時間） */
+export const CONFIRM_WINDOW_MS = 24 * 60 * 60 * 1000
+
+/**
+ * この予行で確定できるか（画面にボタンを出すか）。最後の砦は rpc_crm_sf_confirm で、ここは出し分けだけ。
+ * 終わった予行・結果が読める・作ってから 24 時間以内・止まった時刻より後・まだこの予行で確定していない
+ */
+export function canConfirmRun(
+  run: { id: string; mode: string; state: string; created_at: string; counts: unknown } | null,
+  approval: SfApproval | null,
+  nowMs: number,
+): boolean {
+  if (!run || !approval) return false
+  if (run.mode !== 'dry' || run.state !== 'done' || parseDryCounts(run.counts) === null) return false
+  if (approval.approvedRunId === run.id) return false
+  const created = Date.parse(run.created_at)
+  if (!Number.isFinite(created) || nowMs - created > CONFIRM_WINDOW_MS) return false
+  if (approval.pausedAt !== null) {
+    const paused = Date.parse(approval.pausedAt)
+    if (Number.isFinite(paused) && created <= paused) return false
+  }
+  return true
+}
+
+export type ApplyCounts = {
+  created: number
+  updated: number
+  unchanged: number
+  stale: number
+  idConflict: number
+  otherOrg: number
+  invalid: number
+  pendingRefs: number
+  unconvertible: number
+}
+
+const count = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null)
+
+/** crm_sf_sync_runs.counts（同期）を画面の形にする。created・updated・unchanged が読めなければ null。ほかは無ければ 0 */
+export function parseApplyCounts(counts: unknown): ApplyCounts | null {
+  if (!isRecord(counts)) return null
+  const created = count(counts.created)
+  const updated = count(counts.updated)
+  const unchanged = count(counts.unchanged)
+  if (created === null || updated === null || unchanged === null) return null
+  return {
+    created,
+    updated,
+    unchanged,
+    stale: count(counts.stale) ?? 0,
+    idConflict: count(counts.id_conflict) ?? 0,
+    otherOrg: count(counts.other_org) ?? 0,
+    invalid: count(counts.invalid) ?? 0,
+    pendingRefs: count(counts.pending_refs) ?? 0,
+    unconvertible: count(counts.unconvertible) ?? 0,
+  }
+}
+
+const REDO = '予行を実行して、結果を確かめてから確定し直すと再開します。'
+
+const APPLY_STOP_TEXT: Record<string, string> = {
+  safety_valve: `一度に書き換える行が多すぎるため、同期を止めました。${REDO}`,
+  too_many_unmappable: `TaskApp に写せない行が多すぎるため、同期を止めました。${REDO}`,
+  approval_revoked: `確定した人の権限が外れたため、同期を止めました。${REDO}`,
+  custom_def_changed: `TaskApp のカスタム項目が確定したときから変わったため、同期を止めました。${REDO}`,
+  fingerprint_mismatch: `Salesforce か TaskApp の項目が確定したときから変わったため、同期を止めました。${REDO}`,
+  field_missing: `確定した項目が Salesforce か TaskApp で見つからないため、同期を止めました。${REDO}`,
+  not_confirmed: '確定が外れたため、同期しませんでした。予行を実行して、確定し直してください。',
+  needs_reauth: 'Salesforce への接続が切れているため、同期を止めました。つなぎ直してから、予行と確定をやり直してください。',
+  not_connected: 'Salesforce につながっていないため、同期を止めました。',
+  connection_changed: '同期の途中で Salesforce の接続が変わったため、書き込まずに止めました。予行と確定をやり直してください。',
+  sf_unavailable: 'Salesforce に一時的につながらず、同期を止めました。次の定期の同期で、もう一度読みます。',
+  sf_rate_limited: 'Salesforce の API の上限に達したため、同期を止めました。次の定期の同期で、もう一度読みます。',
+  sf_unauthorized: 'Salesforce に認証されず、同期を止めました。つなぎ直してください。',
+  sf_forbidden: 'Salesforce の権限が足りず、同期できませんでした。接続したユーザーの権限を確認してください。',
+  config_error: 'Salesforce との接続の設定に問題があり、同期を止めました。管理者に連絡してください。',
+  heartbeat_lost: '同期が途中で止まったため、打ち切りました。次の定期の同期で、続きから読みます。',
+}
+
+/** 同期（apply）が止まった理由 → 画面の文言。知らない値は一般の文言 */
+export function applyStopReasonText(reason: string | null): string {
+  return (reason && APPLY_STOP_TEXT[reason]) || '同期の途中で問題が起き、止まりました。次の定期の同期で、もう一度読みます。'
 }

@@ -599,12 +599,12 @@ select test.check('fp_authenticated_crm_functions', (
   select coalesce(string_agg(p.proname, ',' order by p.proname), '') from pg_proc p
    where p.pronamespace = 'public'::regnamespace and p.proname like '%crm%'
      and p.proname not like 'app\_can\_%'
-     and has_function_privilege('authenticated', p.oid, 'execute')), 'app_list_readable_crm_spaces,crm_check_custom_fields,crm_merge_custom_fields,crm_saved_view_filters_valid,crm_update_record,rpc_api_key_set_crm_enabled,rpc_crm_custom_field_def_create,rpc_crm_custom_field_def_delete,rpc_crm_custom_field_def_reorder,rpc_crm_custom_field_def_update,rpc_crm_enable_space,rpc_crm_import,rpc_crm_lead_convert,rpc_crm_lead_status_create,rpc_crm_lead_status_delete,rpc_crm_lead_status_reorder,rpc_crm_lead_status_update,rpc_crm_search,rpc_crm_stage_create,rpc_crm_stage_delete,rpc_crm_stage_reorder,rpc_crm_stage_update,rpc_crm_task_status_create,rpc_crm_task_status_delete,rpc_crm_task_status_reorder,rpc_crm_task_status_update');
+     and has_function_privilege('authenticated', p.oid, 'execute')), 'app_list_readable_crm_spaces,crm_check_custom_fields,crm_merge_custom_fields,crm_saved_view_filters_valid,crm_update_record,rpc_api_key_set_crm_enabled,rpc_crm_custom_field_def_create,rpc_crm_custom_field_def_delete,rpc_crm_custom_field_def_reorder,rpc_crm_custom_field_def_update,rpc_crm_enable_space,rpc_crm_import,rpc_crm_lead_convert,rpc_crm_lead_status_create,rpc_crm_lead_status_delete,rpc_crm_lead_status_reorder,rpc_crm_lead_status_update,rpc_crm_search,rpc_crm_sf_confirm,rpc_crm_sf_save_settings,rpc_crm_stage_create,rpc_crm_stage_delete,rpc_crm_stage_reorder,rpc_crm_stage_update,rpc_crm_task_status_create,rpc_crm_task_status_delete,rpc_crm_task_status_reorder,rpc_crm_task_status_update');
 select test.check('fp_service_role_crm_functions', (
   select coalesce(string_agg(p.proname, ',' order by p.proname), '') from pg_proc p
    where p.pronamespace = 'public'::regnamespace and p.proname like '%crm%'
      and p.proname not like 'app\_can\_%'
-     and has_function_privilege('service_role', p.oid, 'execute')), 'app_crm_notify_todos,crm_authorize,crm_check_custom_fields,crm_confirm_delete,crm_consume_write_quota,crm_dry_run_delete,crm_merge_custom_fields,crm_owner_eligible,crm_update_record,rpc_crm_import,rpc_crm_lead_convert_as');
+     and has_function_privilege('service_role', p.oid, 'execute')), 'app_crm_notify_todos,crm_authorize,crm_check_custom_fields,crm_confirm_delete,crm_consume_write_quota,crm_dry_run_delete,crm_merge_custom_fields,crm_owner_eligible,crm_sf_acquire_refresh_lock,crm_sf_apply,crm_sf_begin_refresh,crm_sf_claim_run,crm_sf_logic_version,crm_update_record,rpc_crm_import,rpc_crm_lead_convert_as');
 select test.check('fp_definer_three', (select string_agg(format('%s:%s:%s', p.proname, p.prosecdef, array_to_string(p.proconfig, ';')), ',' order by p.proname collate "C")
   from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname like '%crm_lead_convert%'),
   '_crm_lead_convert_impl:t:search_path=pg_catalog, pg_temp,rpc_crm_lead_convert:t:search_path=public,rpc_crm_lead_convert_as:t:search_path=public');
@@ -638,7 +638,7 @@ select test.check('tp_act_update_who_lead', test.col_priv('authenticated', 'publ
 select test.check('cat_crm_tables', (
   select coalesce(string_agg(relname, ',' order by relname), '') from pg_class
    where relnamespace = 'public'::regnamespace and relkind in ('r', 'p') and relname like 'crm\_%'),
-  'crm_account_projects,crm_accounts,crm_activities,crm_contacts,crm_custom_field_defs,crm_lead_statuses,crm_leads,crm_opportunities,crm_opportunity_contact_roles,crm_opportunity_stages,crm_saved_views,crm_space_access,crm_task_statuses');
+  'crm_account_projects,crm_accounts,crm_activities,crm_contacts,crm_custom_field_defs,crm_lead_statuses,crm_leads,crm_opportunities,crm_opportunity_contact_roles,crm_opportunity_stages,crm_saved_views,crm_sf_apply_ctx,crm_sf_connections,crm_sf_links,crm_sf_sync_runs,crm_sf_sync_settings,crm_sf_user_map,crm_space_access,crm_task_statuses');
 select test.check('cat_lead_policies', (select coalesce(string_agg(policyname || '/' || permissive, ',' order by policyname), '')
   from pg_policies where tablename = 'crm_leads'),
   'crm_leads_delete/PERMISSIVE,crm_leads_insert/PERMISSIVE,crm_leads_select/PERMISSIVE,crm_leads_update/PERMISSIVE,mfa_required_when_enrolled/RESTRICTIVE');

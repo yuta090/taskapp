@@ -56,6 +56,17 @@ describe('computeFingerprint', () => {
     expect(computeFingerprint({ ...base, addValues: { Account: { Industry: ['new'] } } })).not.toBe(fp)
   })
 
+  it('指紋の版は 2（対応表を材料に入れた）。対応表が変わると変わる', () => {
+    expect(FINGERPRINT_VERSION).toBe(2)
+    const map = { Account: { columns: ['name'], custom: [], refs: [], sf_fields: ['Name'] } }
+    const fp = computeFingerprint({ ...base, resolvedMap: map })
+    expect(fp).not.toBe(computeFingerprint(base))
+    expect(computeFingerprint({ ...base, resolvedMap: { Account: { ...map.Account, columns: ['name', 'phone'] } } })).not.toBe(fp)
+    const withDef = { Account: { ...map.Account, custom: [{ key: 'R__c', def_id: '99999999-9999-4999-8999-999999999999', type: 'text' }] } }
+    const otherDef = { Account: { ...map.Account, custom: [{ key: 'R__c', def_id: '88888888-8888-4888-8888-888888888888', type: 'text' }] } }
+    expect(computeFingerprint({ ...base, resolvedMap: withDef })).not.toBe(computeFingerprint({ ...base, resolvedMap: otherDef }))
+  })
+
   it('選んでいないオブジェクトの項目は指紋に入れない', () => {
     const only = { ...base, objects: ['Account' as const] }
     const withContactFields = computeFingerprint({ ...only, fieldMap: { Account: ['Name', 'Industry'], Contact: ['LastName'] } })

@@ -11,14 +11,13 @@
  */
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { mapWithConcurrency, EMAIL_LOOKUP_CONCURRENCY } from '@/lib/admin/concurrency'
-import type { CustomFieldDefShape } from '@/lib/crm/customFields'
 import type { AccessTokenResult } from '@/lib/crm/sf/tokenStore'
 import { localTimestamp } from '@/lib/crm/time'
 import { diffObject, sumDiffs, MAX_ROWS, type LocalRow, type ObjectDiff } from './diff'
-import { computeFingerprint } from './fingerprint'
-import { canonicalizePlans, planFields, type FieldPlan } from './fields'
+import { canonicalizePlans, planFields, type CustomFieldDefRow, type FieldPlan } from './fields'
 import { normalizeObjectSfId, SYNC_OBJECTS, type SyncObject } from './ids'
 import { countRecords, describeSobject, queryActiveUsers, queryRecords, SfRestError, type SfRestDeps } from './rest'
+import { resolveMapAndFingerprint, SF_LOGIC_VERSION } from './resolvedMap'
 import { autoMapUsers, type MemberEmail } from './userMap'
 
 export type SettingsRow = {
@@ -34,6 +33,10 @@ export type FinishPatch = {
   counts?: Record<string, unknown>
   fingerprint?: string
   sfOrgId?: string
+  /** 予行が解決した対応表（確定でそのまま approved_map になる） */
+  resolvedMap?: unknown
+  /** 予行の作りの版（SF_LOGIC_VERSION。DB の crm_sf_logic_version() と合わないと確定できない） */
+  logicVersion?: number
 }
 
 /** 予行が使う口。書けるのは run の行だけ */
@@ -49,8 +52,10 @@ export interface DryRunRepo {
   loadSettings(spaceId: string): Promise<SettingsRow | null>
   /** いまの接続（無ければ null）。固定した接続と同じかを確かめるために、何度も読む */
   readConnection(spaceId: string): Promise<{ connId: string; sfOrgId: string } | null>
-  loadCustomDefs(spaceId: string, sobject: SyncObject): Promise<CustomFieldDefShape[]>
+  loadCustomDefs(spaceId: string, sobject: SyncObject): Promise<CustomFieldDefRow[]>
   loadLocalRows(spaceId: string, sobject: SyncObject, columns: readonly string[]): Promise<LocalRow[]>
+  /** いまの組織で結ばれている（削除されていない）行の local_id。「CSV で入れた行」と区別するために読む */
+  loadLinkedLocalIds(spaceId: string, sfOrgId: string, sobject: SyncObject, opts?: { includeDeleted?: boolean }): Promise<Set<string>>
   /** 担当者の自動対応用。メールはメモリの中だけで使う */
   loadMemberEmails(spaceId: string): Promise<MemberEmail[]>
 }
@@ -74,14 +79,14 @@ class Stop extends Error {
   }
 }
 
-const TOKEN_STOP: Record<string, string> = {
+export const TOKEN_STOP: Record<string, string> = {
   not_connected: 'not_connected',
   needs_reauth: 'needs_reauth',
   temporary: 'sf_unavailable',
   config_error: 'config_error',
 }
 
-const REST_STOP: Record<string, string> = {
+export const REST_STOP: Record<string, string> = {
   unauthorized: 'sf_unauthorized',
   forbidden: 'sf_forbidden',
   rate_limited: 'sf_rate_limited',
@@ -195,6 +200,15 @@ async function execute(
     plansByObject[o] = canonicalizePlans(plansByObject[o] ?? [], describedNames)
   }
   if (Object.keys(missing).length > 0) throw new Stop('field_missing', { missingFields: missing })
+  // 対応表と指紋は、明細を読む前に作る（DB の一覧に無い列を選んでいたら、ここで止める）
+  const resolved = resolveMapAndFingerprint({
+    sfOrgId,
+    direction: settings.direction,
+    conflictWinner: settings.conflictWinner,
+    objects,
+    plansByObject,
+  })
+  if (!resolved.ok) throw new Stop(resolved.reason)
   await verifyConnection()
 
   // 担当者の自動対応（メールはメモリだけ）
@@ -203,16 +217,17 @@ async function execute(
   await verifyConnection()
   await beat()
 
-  // 参照の先になる取引先（責任者だけを選んでも、取引先の結びを調べるために読む）
+  // 参照の先になる取引先（責任者だけを選んでも、取引先の結びを調べるために読む）。
+  // 本番（crm_sf_apply）と同じ候補にする: 同じ SF 組織の crm_sf_links に結ばれた取引先（削除の印があっても）と、今回届く取引先だけ。
+  // CSV で sf_id を入れただけの未リンクの行は、届いたときに本番がその行に結ぶので、「今回届く取引先」の側で数える
   const localAccounts = await repo.loadLocalRows(spaceId, 'Account', localColumns(plansByObject.Account ?? []))
-  const accountIndex = new Map<string, string | null>()
-  for (const row of localAccounts) {
-    const id18 = normalizeObjectSfId('Account', row.sf_id)
-    if (!id18) continue
-    accountIndex.set(id18, accountIndex.has(id18) ? null : row.id)
-  }
+  const refLinkedIds = await repo.loadLinkedLocalIds(spaceId, sfOrgId, 'Account', { includeDeleted: true })
   const refsLocal = new Map<string, string>()
-  for (const [k, v] of accountIndex) if (v) refsLocal.set(k, v)
+  for (const row of localAccounts) {
+    if (!refLinkedIds.has(row.id)) continue
+    const id18 = normalizeObjectSfId('Account', row.sf_id)
+    if (id18) refsLocal.set(id18, row.id)
+  }
 
   const diffs: Partial<Record<SyncObject, ObjectDiff>> = {}
   let incomingAccounts = new Set<string>()
@@ -230,12 +245,13 @@ async function execute(
         ? await queryRecords(rest, conn, { sobject: o, fields: plans.map((p) => p.sf), limit: limits[i] })
         : { records: [], truncated: false }
     const localRows = o === 'Account' ? localAccounts : await repo.loadLocalRows(spaceId, o, localColumns(plans))
+    const linkedLocalIds = await repo.loadLinkedLocalIds(spaceId, sfOrgId, o)
     if (o === 'Account') {
       incomingAccounts = new Set(
         read.records
           .filter((r) => r.IsDeleted !== true)
           .map((r) => normalizeObjectSfId('Account', r.Id))
-          .filter((id): id is string => id !== null && !refsLocal.has(id) && !accountIndex.has(id)),
+          .filter((id): id is string => id !== null && !refsLocal.has(id)),
       )
     }
     diffs[o] = diffObject({
@@ -243,7 +259,7 @@ async function execute(
       plans,
       sfRecords: read.records,
       localRows,
-      linkedLocalIds: new Set(), // links の表は 21b。いまは sf_id のある行を全部「CSV で入れた行」として数える
+      linkedLocalIds, // links にある行は同期で結んだ行。sf_id だけある行を「CSV で入れた行」として数える
       ownerMap: users.map,
       refs: { local: refsLocal, incoming: incomingAccounts },
       sfTotal: total,
@@ -254,23 +270,16 @@ async function execute(
   }
 
   const summary = sumDiffs(diffs)
-  // 指紋は、解決できた対応から作る（保存した綴りでなく、実際に比べた項目の、describe の正規の API 名）
-  const resolvedFieldMap: Partial<Record<SyncObject, string[]>> = {}
-  for (const o of objects) resolvedFieldMap[o] = (plansByObject[o] ?? []).map((p) => p.sf)
-  const fingerprint = computeFingerprint({
-    sfOrgId,
-    direction: settings.direction,
-    objects,
-    fieldMap: resolvedFieldMap,
-    conflictWinner: settings.conflictWinner,
-  })
+  // 指紋は、解決できた対応から作る（保存した綴りでなく、実際に比べた項目の、describe の正規の API 名と、対応表）。同期（sync.ts）も同じ関数で作り直す
   // 完了の直前にもう一度。ここで違えば、旧組織の結果を新しい組織のものとして残さない
   await verifyConnection()
   await repo.finish(runId, {
     state: 'done',
     stopReason: null,
-    fingerprint,
+    fingerprint: resolved.fingerprint,
     sfOrgId,
+    resolvedMap: resolved.map,
+    logicVersion: SF_LOGIC_VERSION,
     counts: {
       mode: 'dry',
       ...summary,
@@ -312,6 +321,8 @@ export function supabaseDryRunRepo(db: SupabaseClient): DryRunRepo {
       if (patch.counts) row.counts = patch.counts
       if (patch.fingerprint) row.fingerprint = patch.fingerprint
       if (patch.sfOrgId) row.sf_org_id = patch.sfOrgId
+      if (patch.resolvedMap !== undefined) row.resolved_map = patch.resolvedMap
+      if (patch.logicVersion !== undefined) row.logic_version = patch.logicVersion
       // running の行だけに効かせる。心拍切れで abandoned にされたあとに、遅れて戻った処理が上書きしない
       await runs().update(row).eq('id', runId).eq('state', 'running')
     },
@@ -333,11 +344,24 @@ export function supabaseDryRunRepo(db: SupabaseClient): DryRunRepo {
     async loadCustomDefs(spaceId, sobject) {
       const { data, error } = await db
         .from('crm_custom_field_defs')
-        .select('api_name, label, data_type, picklist_values, sort_order')
+        .select('id, api_name, label, data_type, picklist_values, sort_order')
         .eq('space_id', spaceId)
         .eq('sobject', sobject)
       if (error) throw new Error('load_defs_failed')
-      return (data ?? []) as CustomFieldDefShape[]
+      return (data ?? []) as CustomFieldDefRow[]
+    },
+    async loadLinkedLocalIds(spaceId, sfOrgId, sobject, opts) {
+      const out = new Set<string>()
+      for (let from = 0; from < MAX_LOCAL_ROWS; from += PAGE) {
+        let q = db.from('crm_sf_links').select('local_id').eq('space_id', spaceId).eq('sf_org_id', sfOrgId).eq('sobject', sobject)
+        if (!opts?.includeDeleted) q = q.eq('sf_deleted', false)
+        const { data, error } = await q.order('local_id', { ascending: true }).range(from, from + PAGE - 1)
+        if (error) throw new Error('load_links_failed')
+        const rows = (data ?? []) as Array<{ local_id: string }>
+        for (const r of rows) out.add(r.local_id)
+        if (rows.length < PAGE) return out
+      }
+      throw new Stop('too_many_local_rows')
     },
     async loadLocalRows(spaceId, sobject, columns) {
       const table = sobject === 'Account' ? 'crm_accounts' : 'crm_contacts'

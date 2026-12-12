@@ -502,7 +502,7 @@ select test.check('cat_assert_fn_ok', test.pg('select public.crm_assert_catalog(
 select test.check('cat_crm_tables', (
   select coalesce(string_agg(relname, ',' order by relname), '') from pg_class
    where relnamespace = 'public'::regnamespace and relkind in ('r', 'p') and relname like 'crm\_%'),
-  'crm_account_projects,crm_accounts,crm_activities,crm_contacts,crm_custom_field_defs,crm_lead_statuses,crm_leads,crm_opportunities,crm_opportunity_contact_roles,crm_opportunity_stages,crm_saved_views,crm_space_access,crm_task_statuses');
+  'crm_account_projects,crm_accounts,crm_activities,crm_contacts,crm_custom_field_defs,crm_lead_statuses,crm_leads,crm_opportunities,crm_opportunity_contact_roles,crm_opportunity_stages,crm_saved_views,crm_sf_apply_ctx,crm_sf_connections,crm_sf_links,crm_sf_sync_runs,crm_sf_sync_settings,crm_sf_user_map,crm_space_access,crm_task_statuses');
 -- 外すポリシーは「付けられる人」を含まない（商談・取引先と違う）
 select test.check('cat_delete_policy_write_only', (select (pg_get_expr(polqual, polrelid) like '%app_can_write_crm%'
     and pg_get_expr(polqual, polrelid) not like '%app_can_manage_crm%')::text

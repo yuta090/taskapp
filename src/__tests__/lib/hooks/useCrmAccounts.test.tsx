@@ -21,6 +21,7 @@ import { resetRowUpdateQueuesForTest } from '@/lib/crm/rowUpdateQueue'
 // 前のテストで返事の来ない保存が、同じ行の待ち列を塞がないよう空にする
 beforeEach(() => resetRowUpdateQueuesForTest())
 import { CrmUpdateSkipped } from '@/lib/crm/bulkUpdate'
+import { SF_LOCKED_TEXT } from '@/lib/crm/sfLocked'
 
 const SPACE = 'space-1'
 const ORG = 'org-1'
@@ -317,6 +318,20 @@ describe('useCrmAccounts — 直す・アーカイブ・消す（楽観的）', 
       await expect(p).rejects.toThrow('forbidden')
     })
     await waitFor(() => expect(result.current.accounts.map((a) => a.id)).toEqual(['a', 'b', 'c']))
+  })
+
+  it('Salesforce から同期している行の書き換えを DB が断ったら、英語のまま出さず日本語の案内で返す', async () => {
+    setup((call) => {
+      if (hasOp(call, 'update')) return { data: null, error: { code: '42501', message: 'crm_sf_locked: this record is synced from Salesforce' } }
+      return { data: [account({ id: 'a', name: '元の名前' })], error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(() => useCrmAccounts({ spaceId: SPACE, orgId: ORG, meId: 'user-me' }), { wrapper: wrap(qc) })
+    await waitFor(() => expect(result.current.accounts).toHaveLength(1))
+    await act(async () => {
+      await expect(result.current.updateAccount('a', { name: '新しい名前' })).rejects.toThrow(SF_LOCKED_TEXT)
+    })
+    await waitFor(() => expect(result.current.accounts[0].name).toBe('元の名前'))
   })
 })
 

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createSfNotifier, resetSfConfigErrorThrottle, withSfNotifications } from '@/lib/crm/sf-sync/notify'
+import { createSfNotifier, createSyncStopNotifier, resetSfConfigErrorThrottle, withSfNotifications } from '@/lib/crm/sf-sync/notify'
 import type { SfConnRow, SfDeps } from '@/lib/crm/sf/tokenStore'
 import { ALL_NOTIFICATION_TYPES, getDeliveryPolicy } from '@/lib/notifications/delivery'
 import { NOTIFICATION_TYPE_META } from '@/lib/notifications/labels'
@@ -74,6 +74,70 @@ describe('通知の種類 crm_sf_needs_reauth', () => {
     expect(ALL_NOTIFICATION_TYPES).toContain('crm_sf_needs_reauth')
     expect(NOTIFICATION_TYPE_META.crm_sf_needs_reauth?.label).toBeTruthy()
     expect(getDeliveryPolicy('crm_sf_needs_reauth')).toEqual({ push: 'immediate', email: 'none' })
+  })
+})
+
+describe('通知の種類 crm_sf_sync_stopped', () => {
+  it('配達の方針とラベルがそろっている', () => {
+    expect(ALL_NOTIFICATION_TYPES).toContain('crm_sf_sync_stopped')
+    expect(NOTIFICATION_TYPE_META.crm_sf_sync_stopped?.label).toBeTruthy()
+    expect(getDeliveryPolicy('crm_sf_sync_stopped')).toEqual({ push: 'immediate', email: 'none' })
+  })
+})
+
+describe('createSyncStopNotifier（同期が止まったとき）', () => {
+  const RUN = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+  const notice = (over: Record<string, unknown> = {}) => ({ runId: RUN, spaceId: SPACE, orgId: ORG, reason: 'safety_valve', approvedBy: U_CONNECTOR, ...over })
+
+  it('許可者と、管理できて編集のチェックがある社内の人に 1 通ずつ入れる（相手先・編集だけの人には入れない）', async () => {
+    const a = fakeAdmin(tables())
+    await createSyncStopNotifier(a.client).notifyStopped(notice())
+    expect(a.upserts).toHaveLength(1)
+    const rows = a.upserts[0].rows
+    expect(rows.map((r) => r.to_user_id).sort()).toEqual([U_ADMIN, U_CONNECTOR, U_SPACE_ADMIN].sort())
+    expect(rows.every((r) => r.channel === 'in_app' && r.type === 'crm_sf_sync_stopped' && r.space_id === SPACE && r.org_id === ORG)).toBe(true)
+  })
+
+  it('dedupe_key は run の id。重複は無視する指定で入れる', async () => {
+    const a = fakeAdmin(tables())
+    await createSyncStopNotifier(a.client).notifyStopped(notice())
+    expect(new Set(a.upserts[0].rows.map((r) => r.dedupe_key))).toEqual(new Set([`crm_sf_sync_stopped:${RUN}`]))
+    expect(a.upserts[0].opts).toEqual({ onConflict: 'to_user_id,channel,dedupe_key', ignoreDuplicates: true })
+  })
+
+  it.each(['safety_valve', 'approval_revoked', 'too_many_unmappable', 'custom_def_changed', 'fingerprint_mismatch'])('%s: 文面があり、リンクは設定画面。理由コード・顧客の値を入れない', async (reason) => {
+    const a = fakeAdmin(tables())
+    await createSyncStopNotifier(a.client).notifyStopped(notice({ reason }))
+    const payload = a.upserts[0].rows[0].payload as Record<string, string>
+    expect(payload.title).toBeTruthy()
+    expect(payload.message).toBeTruthy()
+    expect(payload.link).toBe(`/${ORG}/project/${SPACE}/settings`)
+    expect(JSON.stringify(a.upserts)).not.toContain(reason)
+  })
+
+  it('理由ごとに文面が違う', async () => {
+    const a = fakeAdmin(tables())
+    const n = createSyncStopNotifier(a.client)
+    await n.notifyStopped(notice({ reason: 'safety_valve' }))
+    await n.notifyStopped(notice({ reason: 'approval_revoked' }))
+    const msgs = new Set(a.upserts.map((u) => (u.rows[0].payload as Record<string, string>).message))
+    expect(msgs.size).toBe(2)
+  })
+
+  it('許可者が（相手先になるなど）対象外なら入れない。宛先がいなければ書かない', async () => {
+    const a = fakeAdmin(tables())
+    await createSyncStopNotifier(a.client).notifyStopped(notice({ approvedBy: U_CLIENT }))
+    expect(a.upserts[0].rows.map((r) => r.to_user_id)).not.toContain(U_CLIENT)
+    const none = fakeAdmin({ crm_space_access: [], org_memberships: [], space_memberships: [] })
+    await createSyncStopNotifier(none.client).notifyStopped(notice({ approvedBy: null }))
+    expect(none.upserts).toHaveLength(0)
+  })
+
+  it('DB が失敗しても投げない', async () => {
+    const boom = { from: () => { throw new Error('db down') } } as never
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {})
+    await expect(createSyncStopNotifier(boom).notifyStopped(notice())).resolves.toBeUndefined()
+    err.mockRestore()
   })
 })
 

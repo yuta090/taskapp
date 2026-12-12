@@ -7,6 +7,7 @@
  */
 
 import { localTimestamp } from '@/lib/crm/time'
+import { sfLockedText } from './sfLocked'
 
 export const CUSTOM_FIELD_DATA_TYPES = [
   'text',
@@ -365,6 +366,8 @@ export function customFieldErrorMessage(error: unknown, fallback: string): strin
   if (error === null || typeof error !== 'object') return fallback
   const { code, message } = error as { code?: unknown; message?: unknown }
   const text = typeof message === 'string' ? message : ''
+  const locked = sfLockedText(error)
+  if (locked) return locked
   if (code === '42501') return 'この操作の権限がありません'
   if (code === '22023' || code === '23505') {
     if (text.startsWith(INVALID_PREFIX)) return text.slice(INVALID_PREFIX.length)

@@ -55,6 +55,8 @@ const POLICY: Readonly<Record<string, DeliveryPolicy>> = {
   crm_todo_due: PUSH_ONLY,
   // CRM の Salesforce 接続が切れた（再接続するまで取り込みが止まる）。気づくのが遅れるほど止まる時間が延びるので、プッシュはその場。メールのまとめには入れない
   crm_sf_needs_reauth: { push: 'immediate', email: 'none' },
+  // CRM の Salesforce 取り込みが止まった（安全弁・許可の失効など）。再確定するまで取り込みは動かないので、プッシュはその場。メールのまとめには入れない
+  crm_sf_sync_stopped: { push: 'immediate', email: 'none' },
   meeting_reminder: PUSH_ONLY,
   mention: PUSH_ONLY,
   comment_added: PUSH_ONLY,

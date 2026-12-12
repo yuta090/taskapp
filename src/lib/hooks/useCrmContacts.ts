@@ -13,6 +13,7 @@ import type { CrmContact, CrmContactInsert, CrmContactUpdate } from '@/types/dat
 import { CRM_ROW_MISSING_MESSAGE, CrmUpdateSkipped, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
 import { claimWrite, failWrite, pickFields, succeedWrite } from '@/lib/crm/pendingWrites'
 import { sendRowUpdate } from '@/lib/crm/rowUpdateQueue'
+import { sfLockedText } from '@/lib/crm/sfLocked'
 
 /**
  * 責任者を読む上限。10,000 件までを手元に持ち、検索・絞り込みは手元の全件に対して行う。
@@ -283,7 +284,7 @@ export function useCrmContacts({ spaceId, orgId, meId = null, enabled = true }: 
 
       if (err) {
         revert()
-        throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
+        throw err instanceof Error ? err : new Error(sfLockedText(err) ?? (err as { message?: string }).message ?? '保存できませんでした')
       }
       // 成功を入れる前に、通信中の一覧の取得を止める。DB に入る前に始まった読み直しが返事より後に届くと、
       // 古い値で一覧を戻してしまう（「古い」印は残るので、次に画面へ戻ったときに読み直す）
@@ -325,7 +326,7 @@ export function useCrmContacts({ spaceId, orgId, meId = null, enabled = true }: 
             return next
           })
         }
-        throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '削除できませんでした')
+        throw err instanceof Error ? err : new Error(sfLockedText(err) ?? (err as { message?: string }).message ?? '削除できませんでした')
       }
 
       // 活動は残り、責任者だけ外れる（DB の on delete set null）
