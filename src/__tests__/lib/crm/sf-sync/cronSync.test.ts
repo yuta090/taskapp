@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { MAX_SPACES_PER_CALL, runCronSync, type CronDeps } from '@/lib/crm/sf-sync/cronSync'
+import { QUEUED_ABANDON_MS } from '@/lib/crm/sf-sync/runs'
 import { localTimestamp } from '@/lib/crm/time'
 
 const NOW = Date.parse('2026-12-12T03:00:00.000Z')
@@ -89,21 +90,43 @@ function setup(s: Scenario = {}, over: Record<string, unknown> = {}) {
 const settingRow = (n: number, over: Record<string, unknown> = {}) => ({ space_id: sp(n), org_id: ORG, sync_interval_minutes: 15, approved_at: ago(60 * MIN), ...over })
 
 describe('runCronSync', () => {
-  it('(1) 心拍が 10 分止まった queued / running を abandoned（heartbeat_lost）にする。時刻の基準は 10 分前', async () => {
+  it('(1) 心拍が 10 分止まった running と、30 分たった queued を abandoned（heartbeat_lost）にする', async () => {
     const t = setup({ stale: [{ id: 'a' }, { id: 'b' }] })
     const out = await runCronSync(t.deps)
-    const call = t.calls.find((c) => c.table === 'crm_sf_sync_runs' && has(c, 'update'))!
-    expect(arg(call, 'update')?.[0]).toMatchObject({ state: 'abandoned', stop_reason: 'heartbeat_lost' })
-    expect(has(call, 'in', 'state', ['queued', 'running'])).toBe(true)
-    expect(has(call, 'lt', 'heartbeat_at', ago(10 * MIN))).toBe(true)
-    expect(out.abandoned).toBe(2)
+    const updates = t.calls.filter((c) => c.table === 'crm_sf_sync_runs' && has(c, 'update'))
+    expect(updates).toHaveLength(2)
+    const running = updates.find((c) => has(c, 'eq', 'state', 'running'))!
+    const queued = updates.find((c) => has(c, 'eq', 'state', 'queued'))!
+    expect(arg(running, 'update')?.[0]).toMatchObject({ state: 'abandoned', stop_reason: 'heartbeat_lost' })
+    expect(arg(queued, 'update')?.[0]).toMatchObject({ state: 'abandoned', stop_reason: 'heartbeat_lost' })
+    expect(has(running, 'lt', 'heartbeat_at', ago(10 * MIN))).toBe(true)
+    expect(has(queued, 'lt', 'created_at', ago(QUEUED_ABANDON_MS))).toBe(true)
+    expect(QUEUED_ABANDON_MS).toBe(30 * MIN)
+    expect(out.abandoned).toBe(4)
+  })
+
+  it('(1b) 12 分前に作られ、心拍も 12 分前の queued は abandoned にならず、cron が引き取って動かす', async () => {
+    const row = { state: 'queued', heartbeat_at: ago(12 * MIN), created_at: ago(12 * MIN) }
+    const t = setup({ queued: [{ id: 'r1', space_id: sp(1) }] })
+    const out = await runCronSync(t.deps)
+    // 記録した絞り込みを、この行に当てて確かめる（eq・lt だけを使っている）
+    const matches = (c: Call) =>
+      c.ops.every((o) => {
+        if (o.op === 'eq') return (row as Record<string, unknown>)[o.args[0] as string] === o.args[1]
+        if (o.op === 'lt') return ((row as Record<string, unknown>)[o.args[0] as string] as string) < (o.args[1] as string)
+        return true
+      })
+    const updates = t.calls.filter((c) => c.table === 'crm_sf_sync_runs' && has(c, 'update'))
+    expect(updates.some(matches)).toBe(false)
+    expect(t.runs).toEqual([{ runId: 'r1', spaceId: sp(1) }])
+    expect(out.queued).toBe(1)
   })
 
   it('(2) 2 分以上 queued の apply の run を runSync で動かす（dry の run は動かさない）', async () => {
     const t = setup({ queued: [{ id: 'r1', space_id: sp(1) }, { id: 'r2', space_id: sp(2) }] })
     const out = await runCronSync(t.deps)
     expect(t.runs).toEqual([{ runId: 'r1', spaceId: sp(1) }, { runId: 'r2', spaceId: sp(2) }])
-    const q = t.calls.find((c) => c.table === 'crm_sf_sync_runs' && has(c, 'eq', 'state', 'queued'))!
+    const q = t.calls.find((c) => c.table === 'crm_sf_sync_runs' && !has(c, 'update') && has(c, 'eq', 'state', 'queued'))!
     expect(has(q, 'eq', 'mode', 'apply')).toBe(true)
     expect(has(q, 'lt', 'created_at', ago(2 * MIN))).toBe(true)
     expect(out.queued).toBe(2)

@@ -14,18 +14,36 @@ export const STALE_MS = 10 * 60 * 1000
 /** この時間 queued のまま動いていない apply の run は、cron が引き取って動かす */
 export const QUEUED_PICKUP_MS = 2 * 60 * 1000
 
-/** 心拍が止まった実行を abandoned にする（spaceId を渡せばその space だけ）。件数を返す。失敗しても投げない（残っていれば作成が 23505 で止める） */
+/**
+ * queued の apply は、作られてからこの時間たつまで abandoned にしない（cron が 15 分ごとなので、次の cron が引き取れるよう 15 分に余裕を足す）。
+ * queued は心拍を打たないので、心拍ではなく作られた時刻で見る
+ */
+export const QUEUED_ABANDON_MS = 30 * 60 * 1000
+
+/**
+ * 止まった実行を abandoned にする（spaceId を渡せばその space だけ）。件数を返す。失敗しても投げない（残っていれば作成が 23505 で止める）。
+ * running は心拍が STALE_MS 止まったもの、queued は作られて QUEUED_ABANDON_MS たったもの（それまでは cron が引き取る）
+ */
 export async function abandonStaleRuns(db: SupabaseClient, opts: { spaceId?: string; nowMs?: number } = {}): Promise<number> {
   const now = opts.nowMs ?? Date.now()
-  let q = db
+  const stamp = { state: 'abandoned', stop_reason: 'heartbeat_lost', finished_at: localTimestamp(new Date(now)) }
+  let running = db
     .from('crm_sf_sync_runs')
-    .update({ state: 'abandoned', stop_reason: 'heartbeat_lost', finished_at: localTimestamp(new Date(now)) })
-    .in('state', ['queued', 'running'])
+    .update(stamp)
+    .eq('state', 'running')
     .lt('heartbeat_at', localTimestamp(new Date(now - STALE_MS)))
-  if (opts.spaceId) q = q.eq('space_id', opts.spaceId)
-  const { data, error } = await q.select('id')
-  if (error) return 0
-  return data?.length ?? 0
+  let queued = db
+    .from('crm_sf_sync_runs')
+    .update(stamp)
+    .eq('state', 'queued')
+    .lt('created_at', localTimestamp(new Date(now - QUEUED_ABANDON_MS)))
+  if (opts.spaceId) {
+    running = running.eq('space_id', opts.spaceId)
+    queued = queued.eq('space_id', opts.spaceId)
+  }
+  const r1 = await running.select('id')
+  const r2 = await queued.select('id')
+  return (r1.error ? 0 : r1.data?.length ?? 0) + (r2.error ? 0 : r2.data?.length ?? 0)
 }
 
 export type CreateRunResult = { ok: true; runId: string } | { ok: false; code: 'already_running' | 'failed' }
