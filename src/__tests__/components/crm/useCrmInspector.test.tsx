@@ -22,6 +22,7 @@ const h = vi.hoisted(() => ({
   accountById: vi.fn(),
   opportunities: vi.fn(),
   projects: vi.fn(),
+  activities: { current: null as Record<string, unknown> | null },
   inspectorProps: { current: null as Record<string, unknown> | null },
 }))
 
@@ -56,7 +57,9 @@ vi.mock('@/components/crm/OpportunityInspector', () => ({
 }))
 vi.mock('@/components/crm/ContactInspector', () => ({ ContactInspector: () => null }))
 vi.mock('@/components/crm/LeadInspector', () => ({ LeadInspector: () => null }))
-vi.mock('@/components/crm/ActivityInspector', () => ({ ActivityInspector: () => null }))
+vi.mock('@/components/crm/ActivityInspector', () => ({
+  ActivityInspector: (p: { activity: { subject: string } }) => <div data-testid="activity-inspector">{p.activity.subject}</div>,
+}))
 vi.mock('@/components/crm/offerNextTodo', () => ({ offerNextTodo: vi.fn() }))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 
@@ -102,6 +105,7 @@ vi.mock('@/lib/hooks/useCrmActivities', () => ({
     createEvent: h.noop,
     updateActivity: h.noop,
     deleteActivity: h.noop,
+    ...h.activities.current,
   }),
 }))
 vi.mock('@/lib/hooks/useCrmTaskStatuses', () => ({ useCrmTaskStatuses: () => ({ statuses: h.EMPTY, statusLabels: h.EMPTY_MAP }) }))
@@ -183,6 +187,7 @@ function renderHarness(selection: { kind: 'account' | 'opportunity'; id: string 
 beforeEach(() => {
   vi.clearAllMocks()
   h.inspectorProps.current = null
+  h.activities.current = null
   h.accounts.mockReturnValue(accountsResult([account({ id: 'acc1', name: '株式会社A' })]))
   h.accountById.mockReturnValue({ account: null, isPending: false })
   h.opportunities.mockReturnValue({
@@ -417,5 +422,32 @@ describe('useCrmInspector — 何も選んでいないとき', () => {
   it('何も出さない', async () => {
     renderHarness(null)
     await waitFor(() => expect(screen.getByTestId('pane')).toBeEmptyDOMElement())
+  })
+})
+
+describe('useCrmInspector — 作った活動を開く', () => {
+  const opp = { id: 'o1', name: '商談A', account_id: null } as never
+
+  beforeEach(() => {
+    h.opportunities.mockReturnValue({
+      opportunities: [opp],
+      createOpportunity: vi.fn(),
+      updateOpportunity: vi.fn(),
+      deleteOpportunity: vi.fn(),
+    })
+  })
+
+  it('保存できた行動は、一覧の取り直しが失敗して一覧に無くても、右のパネルに出したままにする', async () => {
+    const saved = { id: 'ev1', sobject: 'Event', subject: '打合せ', what_opportunity_id: 'o1', is_closed: false, custom_fields: {} }
+    const createEvent = vi.fn(async () => saved)
+    // 全件の一覧は読み込めず（取り直しも失敗）、未完了の一覧にも行動は入らない
+    h.activities.current = { createEvent, isPending: false, isLoadingError: true }
+    renderHarness({ kind: 'opportunity', id: 'o1' })
+    await screen.findByTestId('opportunity-inspector')
+    const section = (h.inspectorProps.current as { activitySection: { onCreateEvent: (s: string) => Promise<void> } }).activitySection
+    await act(async () => {
+      await section.onCreateEvent('打合せ')
+    })
+    expect(await screen.findByTestId('activity-inspector')).toHaveTextContent('打合せ')
   })
 })

@@ -33,7 +33,7 @@ import { linkableProjects, linkRejectedMessage, projectNameOf } from '@/lib/crm/
 import { useCrmOpportunities } from '@/lib/hooks/useCrmOpportunities'
 import { useCrmOpportunityStages } from '@/lib/hooks/useCrmOpportunityStages'
 import { useCrmOwners } from '@/lib/hooks/useCrmOwners'
-import type { CrmActivityUpdate, CrmAccountUpdate, CrmContactUpdate, CrmLeadUpdate, CrmOpportunityUpdate } from '@/types/database'
+import type { CrmActivity, CrmActivityUpdate, CrmAccountUpdate, CrmContactUpdate, CrmLeadUpdate, CrmOpportunityUpdate } from '@/types/database'
 
 export interface CrmRecordRef {
   kind: 'account' | 'contact' | 'opportunity' | 'activity' | 'lead'
@@ -193,6 +193,9 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     enabled: needActivities,
     withOpen: shownKinds.has('activity'),
   })
+  // 作った活動。全件の一覧が読めていない間（読み込み中・取り直しの失敗）は、一覧に無くてもこれで開く
+  // （作った直後に右のパネルが消えて、保存できたかが分からなくなるのを防ぐ）
+  const [createdActivity, setCreatedActivity] = useState<CrmActivity | null>(null)
   const { statuses: taskStatuses, statusLabels: taskStatusLabels } = useCrmTaskStatuses({ spaceId, enabled: needActivities })
   const { owners } = useCrmOwners({ spaceId, orgId, meId })
   // 「その他の項目」（カスタム項目）。Inspector を開いている間だけ定義を読む（一覧を開いただけでは読まない）
@@ -267,6 +270,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
       onCreate: async (subject) => {
         try {
           const created = await createTodo({ subject, owner_id: meId, ...relation })
+          setCreatedActivity(created)
           go({ kind: 'activity', id: created.id })
         } catch (err) {
           toast.error(errorText(err, 'ToDo を作れませんでした'))
@@ -276,6 +280,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
       onCreateEvent: async (subject) => {
         try {
           const created = await createEvent({ subject, owner_id: meId, ...defaultEventRange(), ...relation })
+          setCreatedActivity(created)
           go({ kind: 'activity', id: created.id })
         } catch (err) {
           toast.error(errorText(err, '行動を作れませんでした'))
@@ -516,7 +521,11 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     }
 
     if (current.kind === 'activity') {
-      const activity = activities.find((a) => a.id === current.id) ?? openActivities.find((a) => a.id === current.id)
+      const listUnreliable = activitiesPending || activitiesLoadingError
+      const activity =
+        activities.find((a) => a.id === current.id) ??
+        openActivities.find((a) => a.id === current.id) ??
+        (listUnreliable && createdActivity?.id === current.id ? createdActivity : undefined)
       if (!activity) {
         setInspector(null)
         return
@@ -545,6 +554,8 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
           onUpdate={async (patch: CrmActivityUpdate) => {
             try {
               await updateActivity(id, patch)
+              // 一覧に無い作った活動は、ここで直した中身を持つ（一覧が書き換わらないため）
+              setCreatedActivity((c) => (c?.id === id ? ({ ...c, ...patch } as CrmActivity) : c))
             } catch (err) {
               toast.error(errorText(err, '保存できませんでした'))
               return
@@ -558,7 +569,10 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
               openReady: !openPending && !openLoadingError && !openTruncated,
               onCreate: (relation) => {
                 createTodo({ subject: NEXT_TODO_SUBJECT, owner_id: meId, ...relation })
-                  .then((created) => go({ kind: 'activity', id: created.id }))
+                  .then((created) => {
+                    setCreatedActivity(created)
+                    go({ kind: 'activity', id: created.id })
+                  })
                   .catch((err) => toast.error(errorText(err, 'ToDo を作れませんでした')))
               },
             })
@@ -566,6 +580,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
           onDelete={async () => {
             try {
               await deleteActivity(id)
+              setCreatedActivity((c) => (c?.id === id ? null : c))
               afterDelete()
             } catch (err) {
               toast.error(errorText(err, '削除できませんでした'))
@@ -700,6 +715,7 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     activities,
     activitiesPending,
     activitiesLoadingError,
+    createdActivity,
     openActivities,
     openPending,
     openLoadingError,
