@@ -13,6 +13,7 @@ import type { CrmAccount, CrmAccountInsert, CrmAccountUpdate, CrmContact } from 
 import { CRM_ROW_MISSING_MESSAGE, CrmUpdateSkipped, type CrmUpdateOptions } from '@/lib/crm/bulkUpdate'
 import { claimWrite, failWrite, pickFields, succeedWrite } from '@/lib/crm/pendingWrites'
 import { sendRowUpdate } from '@/lib/crm/rowUpdateQueue'
+import { sfLockedText } from '@/lib/crm/sfLocked'
 
 /**
  * 取引先を読む上限。5,000 件までを手元に持ち、検索・絞り込みは手元の全件に対して行う。
@@ -307,7 +308,7 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
 
       if (err) {
         revert()
-        throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '保存できませんでした')
+        throw err instanceof Error ? err : new Error(sfLockedText(err) ?? (err as { message?: string }).message ?? '保存できませんでした')
       }
       // 成功を入れる前に、通信中の一覧の取得を止める。DB に入る前に始まった読み直しが返事より後に届くと、
       // 古い値で一覧を戻してしまう（「古い」印は残るので、次に画面へ戻ったときに読み直す）
@@ -356,7 +357,7 @@ export function useCrmAccounts({ spaceId, orgId, meId = null }: UseCrmAccountsOp
             return next
           })
         }
-        throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? '削除できませんでした')
+        throw err instanceof Error ? err : new Error(sfLockedText(err) ?? (err as { message?: string }).message ?? '削除できませんでした')
       }
 
       // DB は取引先を消すと責任者も一緒に消す（on delete cascade）。手元の責任者の全件からも外す

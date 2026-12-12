@@ -14,6 +14,7 @@ vi.mock('@/lib/supabase/client', () => ({
 
 import { useCrmContacts } from '@/lib/hooks/useCrmContacts'
 import { resetRowUpdateQueuesForTest } from '@/lib/crm/rowUpdateQueue'
+import { SF_LOCKED_TEXT } from '@/lib/crm/sfLocked'
 
 // 前のテストで返事の来ない保存が、同じ行の待ち列を塞がないよう空にする
 beforeEach(() => resetRowUpdateQueuesForTest())
@@ -306,6 +307,17 @@ describe('useCrmContacts — 直す・消す（楽観的）', () => {
     d.resolve({ data: null, error: new Error('forbidden') })
     await act(async () => { await expect(p).rejects.toThrow('forbidden') })
     await waitFor(() => expect(result.current.contacts.map((c) => c.id)).toEqual(['a', 'b', 'c']))
+  })
+
+  it('Salesforce から同期している行の削除を DB が断ったら、日本語の案内で返して行を戻す', async () => {
+    setup((call) => {
+      if (hasOp(call, 'delete')) return { data: null, error: { code: '42501', message: 'crm_sf_locked: this record is synced from Salesforce' } }
+      return { data: [contact({ id: 'a' }), contact({ id: 'b' })], error: null }
+    })
+    const { result } = render(newClient())
+    await waitFor(() => expect(result.current.contacts).toHaveLength(2))
+    await act(async () => { await expect(result.current.deleteContact('b')).rejects.toThrow(SF_LOCKED_TEXT) })
+    await waitFor(() => expect(result.current.contacts.map((c) => c.id)).toEqual(['a', 'b']))
   })
 })
 
