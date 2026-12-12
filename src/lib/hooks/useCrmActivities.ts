@@ -257,7 +257,9 @@ export function useCrmActivities({
 
   const patchList = useCallback(
     (updater: (rows: CrmActivity[]) => CrmActivity[]) => {
-      queryClient.setQueryData<CrmActivity[]>(queryKey, (old) => updater(old ?? EMPTY_ACTIVITIES))
+      // 読んでいないとき（キャッシュが無いとき）は作らない。書いた行だけの一覧が、読み込み済みの顔で
+      // 出たり残ったりしないように（読み込み前に書いたら、書き終えたあとで取り直す）
+      queryClient.setQueryData<CrmActivity[]>(queryKey, (old) => (old ? updater(old) : old))
     },
     // queryKey は spaceId から決まる
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -415,15 +417,9 @@ export function useCrmActivities({
 
       if (err) {
         patchOpen(id, null)
-        if (neverLoaded.all) {
-          // 最初の読み込みを止めていたら、全件を読み込む前に戻して取り直す（書いた行を外した空の一覧が、
-          // 読み込み済みの顔で残らないように。取り直しの間は読み込み中、失敗すれば読み込みの失敗になる）
-          void queryClient.resetQueries({ queryKey, exact: true })
-        } else {
-          // 一覧が無い（別の作成の失敗で、読み込む前に戻した）なら作らない。空の一覧を読み込み済みの顔で出さないため
-          queryClient.setQueryData<CrmActivity[]>(queryKey, (old) => (old ? old.filter((r) => r.id !== id) : old))
-        }
-        if (neverLoaded.open) void markListStale({ all: false, open: true })
+        patchList((rows) => rows.filter((r) => r.id !== id))
+        // 最初の読み込みを止めていたら、読み込みをやり直す
+        if (neverLoaded.all || neverLoaded.open) void markListStale(neverLoaded)
         const fallback = sobject === 'Task' ? 'ToDo を作れませんでした' : '行動を作れませんでした'
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? fallback)
       }
@@ -434,7 +430,7 @@ export function useCrmActivities({
       const adoptStatus = sobject === 'Task' && !chosenStatus && serverStatus !== undefined
       replaceRow(id, (r) => ({ ...r, ...serverOwned, ...(adoptStatus && r.status === optimistic.status ? { status: serverStatus } : {}) }))
       const saved: CrmActivity = { ...optimistic, ...serverOwned, ...(adoptStatus ? { status: serverStatus } : {}) }
-      // 保存した行が一覧に無い（別の作成の失敗で、最初の読み込みからやり直した）なら、その一覧も取り直す。
+      // 保存した行が一覧に無い（読み込む前に作った）なら、その一覧を取り直す。
       // 一覧がまだ無いときの取得は、通信中のものに相乗りする（その取得は保存の前に読んでいるかもしれない）ので、
       // 止めてから取り直す。未完了の一覧も同じ。
       // 一覧に行があっても、取得が通信中なら保存の前に読んだ結果で行を消すかもしれないので、同じく止めて取り直す

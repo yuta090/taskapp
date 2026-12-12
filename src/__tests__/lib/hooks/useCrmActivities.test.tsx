@@ -649,13 +649,14 @@ describe('useCrmActivities — 未完了の ToDo の別の読み込み', () => {
       a = result.current.createTodo({ subject: 'A' })
       a.catch(() => {})
     })
-    // A が手元の一覧に出てから B を作る（B から見ると、一覧はもう「ある」）
-    await waitFor(() => expect(result.current.activities.map((r) => r.subject)).toEqual(['A']))
+    // A の保存が始まってから B を作る（読み込む前の一覧には、作った行を仮に入れない）
+    await waitFor(() => expect(inserts).toBe(0))
+    expect(result.current.activities).toEqual([])
     act(() => {
       b = result.current.createTodo({ subject: 'B' })
       b.catch(() => {})
     })
-    await waitFor(() => expect(result.current.activities.map((r) => r.subject)).toEqual(['B', 'A']))
+    await waitFor(() => expect(inserts).toBe(1))
     aFail.resolve({ data: null, error: new Error('rls') })
     await act(async () => { await expect(a).rejects.toThrow('rls') })
     // A の失敗の取り直しは、B の保存より先に終わる（B はまだ DB に無い）
@@ -687,19 +688,19 @@ describe('useCrmActivities — 未完了の ToDo の別の読み込み', () => {
     return { state, aInsert, bInsert, refetch }
   }
 
-  async function startAThenB(result: { current: ReturnType<typeof useCrmActivities> }) {
+  async function startAThenB(result: { current: ReturnType<typeof useCrmActivities> }, state: { inserts: number }) {
     let a: Promise<CrmActivity> | undefined
     let b: Promise<CrmActivity> | undefined
     act(() => {
       a = result.current.createTodo({ subject: 'A' })
       a.catch(() => {})
     })
-    await waitFor(() => expect(result.current.activities.map((r) => r.subject)).toEqual(['A']))
+    await waitFor(() => expect(state.inserts).toBe(1))
     act(() => {
       b = result.current.createTodo({ subject: 'B' })
       b.catch(() => {})
     })
-    await waitFor(() => expect(result.current.activities.map((r) => r.subject)).toEqual(['B', 'A']))
+    await waitFor(() => expect(state.inserts).toBe(2))
     return { a: a!, b: b! }
   }
 
@@ -707,7 +708,7 @@ describe('useCrmActivities — 未完了の ToDo の別の読み込み', () => {
     const { state, aInsert, bInsert, refetch } = setupTwoCreatesDuringFirstLoad()
     const { result } = render(newClient())
     await waitFor(() => expect(state.listCalls).toBe(1))
-    const { a, b } = await startAThenB(result)
+    const { a, b } = await startAThenB(result, state)
 
     aInsert.resolve({ data: null, error: new Error('rls') })
     await act(async () => { await expect(a).rejects.toThrow('rls') })
@@ -739,7 +740,7 @@ describe('useCrmActivities — 未完了の ToDo の別の読み込み', () => {
     const { result } = renderWithOpen(newClient())
     await waitFor(() => expect(state.openCalls).toBe(1))
     await waitFor(() => expect(result.current.isPending).toBe(false))
-    const { a, b } = await startAThenB(result)
+    const { a, b } = await startAThenB(result, state)
 
     aInsert.resolve({ data: null, error: new Error('rls') })
     await act(async () => { await expect(a).rejects.toThrow('rls') })
@@ -749,6 +750,54 @@ describe('useCrmActivities — 未完了の ToDo の別の読み込み', () => {
     await act(async () => { await b })
     openRefetch.resolve({ data: [], error: null })
     await waitFor(() => expect(result.current.openActivities.map((r) => r.subject)).toContain('B'))
+  })
+
+  it('作成の待ち中に全件が読めたら、作成が失敗してその後の取り直しが失敗しても、読めた一覧を消さない', async () => {
+    const state = { listCalls: 0, inserted: false }
+    const aInsert = deferred()
+    setup((call) => {
+      if (hasOp(call, 'insert')) {
+        state.inserted = true
+        return aInsert.promise
+      }
+      if (isOpenQuery(call)) return { data: [], error: null }
+      state.listCalls += 1
+      if (state.listCalls === 1) return new Promise(() => {})
+      if (state.listCalls === 2) return { data: [act1({ id: 'x', subject: 'X' })], error: null }
+      return { data: null, error: new Error('network') }
+    })
+    const qc = newClient()
+    const { result } = render(qc)
+    await waitFor(() => expect(state.listCalls).toBe(1))
+    let a: Promise<CrmActivity> | undefined
+    act(() => {
+      a = result.current.createTodo({ subject: 'A' })
+      a.catch(() => {})
+    })
+    await waitFor(() => expect(state.inserted).toBe(true))
+    act(() => { void qc.invalidateQueries({ queryKey: crmQueryKeys.activities(SPACE), exact: true }) })
+    await waitFor(() => expect(result.current.activities.map((r) => r.subject)).toContain('X'))
+    aInsert.resolve({ data: null, error: new Error('rls') })
+    await act(async () => { await expect(a!).rejects.toThrow('rls') })
+    await waitFor(() => expect(state.listCalls).toBeGreaterThanOrEqual(3))
+    await waitFor(() => expect(qc.getQueryState(crmQueryKeys.activities(SPACE))?.fetchStatus).toBe('idle'))
+    expect(result.current.activities.map((r) => r.subject)).toEqual(['X'])
+    expect(result.current.isLoadingError).toBe(false)
+  })
+
+  it('全件を読まない画面（ダッシュボード）で作っても、作った行だけの全件の一覧を作らない', async () => {
+    setup((call) => {
+      if (hasOp(call, 'insert')) return { data: act1({ id: 'a', subject: 'A' }), error: null }
+      return { data: [], error: null }
+    })
+    const qc = newClient()
+    const { result } = renderHook(
+      () => useCrmActivities({ spaceId: SPACE, orgId: ORG, meId: 'user-me', withOpen: true, withAll: false }),
+      { wrapper: wrap(qc) }
+    )
+    await waitFor(() => expect(result.current.openPending).toBe(false))
+    await act(async () => { await result.current.createTodo({ subject: 'A' }) })
+    expect(qc.getQueryData(crmQueryKeys.activities(SPACE))).toBeUndefined()
   })
 
   it('一覧に仮に出ている B の保存中に、保存前を読む取り直しが走っていたら、B の保存後に取り直して B を残す', async () => {
@@ -796,7 +845,7 @@ describe('useCrmActivities — 未完了の ToDo の別の読み込み', () => {
     const { state, aInsert, bInsert, refetch } = setupTwoCreatesDuringFirstLoad()
     const { result } = render(newClient())
     await waitFor(() => expect(state.listCalls).toBe(1))
-    const { a, b } = await startAThenB(result)
+    const { a, b } = await startAThenB(result, state)
 
     aInsert.resolve({ data: null, error: new Error('rls') })
     await act(async () => { await expect(a).rejects.toThrow('rls') })
