@@ -720,6 +720,37 @@ describe('useCrmActivities — 未完了の ToDo の別の読み込み', () => {
     await waitFor(() => expect(result.current.activities.map((r) => r.subject)).toContain('B'))
   })
 
+  it('未完了の一覧も、A の失敗で始まった取り直しが B の保存前を読んでいたら、B の保存後に取り直して B を出す', async () => {
+    const state = { openCalls: 0, inserts: 0, bSaved: false }
+    const aInsert = deferred()
+    const bInsert = deferred()
+    const openRefetch = deferred()
+    setup((call) => {
+      if (hasOp(call, 'insert')) {
+        state.inserts += 1
+        return state.inserts === 1 ? aInsert.promise : bInsert.promise
+      }
+      if (!isOpenQuery(call)) return { data: [], error: null }
+      state.openCalls += 1
+      if (state.openCalls === 1) return new Promise(() => {})
+      if (state.openCalls === 2) return openRefetch.promise
+      return { data: state.bSaved ? [act1({ id: 'b', subject: 'B' })] : [], error: null }
+    })
+    const { result } = renderWithOpen(newClient())
+    await waitFor(() => expect(state.openCalls).toBe(1))
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    const { a, b } = await startAThenB(result)
+
+    aInsert.resolve({ data: null, error: new Error('rls') })
+    await act(async () => { await expect(a).rejects.toThrow('rls') })
+    await waitFor(() => expect(state.openCalls).toBe(2))
+    state.bSaved = true
+    bInsert.resolve({ data: act1({ id: 'b', subject: 'B' }), error: null })
+    await act(async () => { await b })
+    openRefetch.resolve({ data: [], error: null })
+    await waitFor(() => expect(result.current.openActivities.map((r) => r.subject)).toContain('B'))
+  })
+
   it('A の失敗で始まった取り直しの途中で B も失敗したら、読み込み中のまま（空の一覧を出さない）。取り直しが失敗したら読み込みの失敗', async () => {
     const { state, aInsert, bInsert, refetch } = setupTwoCreatesDuringFirstLoad()
     const { result } = render(newClient())

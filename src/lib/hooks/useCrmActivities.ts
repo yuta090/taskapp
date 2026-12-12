@@ -433,13 +433,20 @@ export function useCrmActivities({
       const serverStatus = (created as CrmActivity).status
       const adoptStatus = sobject === 'Task' && !chosenStatus && serverStatus !== undefined
       replaceRow(id, (r) => ({ ...r, ...serverOwned, ...(adoptStatus && r.status === optimistic.status ? { status: serverStatus } : {}) }))
-      // 保存した行が全件の一覧に無い（別の作成の失敗で、最初の読み込みからやり直した）なら、全件も取り直す
+      const saved: CrmActivity = { ...optimistic, ...serverOwned, ...(adoptStatus ? { status: serverStatus } : {}) }
+      // 保存した行が一覧に無い（別の作成の失敗で、最初の読み込みからやり直した）なら、その一覧も取り直す。
       // 一覧がまだ無いときの取得は、通信中のものに相乗りする（その取得は保存の前に読んでいるかもしれない）ので、
-      // 止めてから取り直す
+      // 止めてから取り直す。未完了の一覧も同じ
       const inAll = queryClient.getQueryData<CrmActivity[]>(queryKey)?.some((r) => r.id === id) ?? false
-      if (!inAll) await queryClient.cancelQueries({ queryKey, exact: true })
-      void markListStale(inAll ? neverLoaded : { ...neverLoaded, all: true })
-      return { ...optimistic, ...serverOwned, ...(adoptStatus ? { status: serverStatus } : {}) }
+      const inOpen =
+        !isOpenTask(saved) ||
+        (queryClient.getQueryData<OpenActivitiesData>(openKey)?.rows.some((r) => r.id === id) ?? false)
+      await Promise.all([
+        inAll ? undefined : queryClient.cancelQueries({ queryKey, exact: true }),
+        inOpen ? undefined : queryClient.cancelQueries({ queryKey: openKey, exact: true }),
+      ])
+      void markListStale({ all: neverLoaded.all || !inAll, open: neverLoaded.open || !inOpen })
+      return saved
     },
     // queryKey は spaceId から決まる
     // eslint-disable-next-line react-hooks/exhaustive-deps
