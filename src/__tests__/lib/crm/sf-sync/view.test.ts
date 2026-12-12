@@ -1,3 +1,4 @@
+import { QUEUED_ABANDON_MS } from '@/lib/crm/sf-sync/runs'
 import { describe, expect, it } from 'vitest'
 import {
   defaultSettings,
@@ -177,7 +178,11 @@ describe('isRunStale（心拍が止まったままの実行は、画面からや
 
   it('queued・running で、心拍が 10 分より前なら止まったもの', () => {
     expect(isRunStale({ state: 'running', heartbeat_at: beat(RUN_STALE_MS + 1000) }, NOW)).toBe(true)
-    expect(isRunStale({ state: 'queued', heartbeat_at: beat(RUN_STALE_MS + 1000) }, NOW)).toBe(true)
+  })
+
+  it('queued は cron が引き取るまで待つので、30 分を過ぎるまで止まったものにしない', () => {
+    expect(isRunStale({ state: 'queued', heartbeat_at: beat(RUN_STALE_MS + 1000) }, NOW)).toBe(false)
+    expect(isRunStale({ state: 'queued', heartbeat_at: beat(QUEUED_ABANDON_MS + 1000) }, NOW)).toBe(true)
   })
 
   it('心拍が 10 分以内なら動いているもの', () => {

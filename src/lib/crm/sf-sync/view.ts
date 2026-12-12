@@ -5,6 +5,7 @@
  */
 import type { CatalogField } from './fields'
 import { SYNC_OBJECTS, type SyncObject } from './ids'
+import { QUEUED_ABANDON_MS, STALE_MS } from './runs'
 
 export type SyncSettingsView = {
   direction: 'import'
@@ -196,8 +197,8 @@ export function stopReasonText(reason: string | null): string {
   return (reason && STOP_TEXT[reason]) || '予行が止まりました。もう一度実行してください。'
 }
 
-/** この時間、心拍が無い queued / running は止まったものとして扱う（サーバーが次の開始で abandoned にする時間と同じ） */
-export const RUN_STALE_MS = 10 * 60 * 1000
+/** この時間、心拍が無い running は止まったものとして扱う（サーバーが abandoned にする時間と同じ）。queued は cron が引き取るまで QUEUED_ABANDON_MS 待つ */
+export const RUN_STALE_MS = STALE_MS
 
 /** 心拍が止まったまま残っている実行か。終わった実行・心拍の時刻が無い（押した直後の仮の行）・読めない値は false */
 export function isRunStale(run: { state: string; heartbeat_at: string | null }, nowMs: number): boolean {
@@ -205,7 +206,7 @@ export function isRunStale(run: { state: string; heartbeat_at: string | null }, 
   if (!run.heartbeat_at) return false
   const t = Date.parse(run.heartbeat_at)
   if (!Number.isFinite(t)) return false
-  return nowMs - t > RUN_STALE_MS
+  return nowMs - t > (run.state === 'queued' ? QUEUED_ABANDON_MS : RUN_STALE_MS)
 }
 
 // ---------------------------------------------------------------------------
