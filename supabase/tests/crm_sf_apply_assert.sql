@@ -118,6 +118,21 @@ exception when others then
   return null;  -- 本 migration が無いとき（RED）は claim の関数が無い
 end $$;
 
+-- claim していない run を running にする（token は空のまま）
+create or replace function test.unclaimed_run() returns uuid language plpgsql as $$
+declare v uuid;
+begin
+  update public.crm_sf_sync_runs set state = 'failed' where state in ('queued', 'running');
+  insert into public.crm_sf_sync_runs (space_id, org_id, mode, state, requested_by, sf_org_id, conn_id)
+  select c.space_id, c.org_id, 'apply', 'queued', null, c.sf_org_id, c.conn_id
+    from public.crm_sf_connections c where c.space_id = 'b1000000-0000-0000-0000-000000000001'
+  returning id into v;
+  update public.crm_sf_sync_runs set state = 'running', started_at = now(), heartbeat_at = now() where id = v;
+  return v;
+exception when others then
+  return null;
+end $$;
+
 create or replace function test.payload(p_rows jsonb, p_extra jsonb default '{}') returns jsonb language sql as $$
   select jsonb_build_object('fingerprint', repeat('a', 64), 'sf_org_id', c.sf_org_id, 'conn_id', c.conn_id::text,
                             'cursors', jsonb_build_object('Account', '2026-01-01T00:00:00Z'), 'reread', '{}'::jsonb,
@@ -209,6 +224,11 @@ select test.check('idx_sf_id15', coalesce((select 'ok' from pg_indexes where ind
 select test.check('idx_sf_id15_dup', test.pg(format(
   'insert into public.crm_accounts (space_id, org_id, name, sf_id) values (%L,%L,''a'',''001000000000007X01''),(%L,%L,''b'',''001000000000007'')',
   :'S1', :'O1', :'S1', :'O1')), 'error:23505');
+-- 15・18 桁でない値（SF の ID ではない）は完全一致のまま（mcp_write の照合と同じ式）
+select test.check('idx_sf_id_other_len', test.pg(format(
+  'insert into public.crm_accounts (space_id, org_id, name, sf_id) values (%L,%L,''c'',''ABCDEFGHIJKLMNO12''),(%L,%L,''d'',''ABCDEFGHIJKLMNO34'')',
+  :'S1', :'O1', :'S1', :'O1')), 'rows:2');
+select test.check('idx_sf_id_other_len_cleanup', test.pg('delete from public.crm_accounts where sf_id in (''ABCDEFGHIJKLMNO12'', ''ABCDEFGHIJKLMNO34'')'), 'rows:2');
 -- run の revision・世代は DB が入れ、あとから変えられない
 select test.check('run_stamp', test.pg(format(
   'select (settings_revision::text || ''/'' || generation::text) from public.crm_sf_sync_runs where id = %L', test.dry_run(test.get('map')::jsonb))), '1/1');
@@ -304,6 +324,8 @@ select test.check('apply_created_by', test.pg(format(
 -- 送り直しでは二重に書かない
 select test.put('r1b', test.apply(test.get('run1')::uuid, test.get('p1')::jsonb));
 select test.check('apply_replay', test.cnt(test.get('r1b'), 'created') || '/' || coalesce(case when test.get('r1b') like 'error:%' then null else test.get('r1b')::jsonb ->> 'replayed' end, '-'), '3/true');
+-- 送り直しでも、書いた人と違う実行者には結果を返さない
+select test.check('apply_replay_other_actor', test.apply(test.get('run1')::uuid, test.get('p1')::jsonb, :'wr'), 'error:42501');
 select test.check('apply_replay_rows', test.pg(format('select count(*)::text from public.crm_accounts where space_id = %L and sf_id is not null', :'S1')), '2');
 
 -- 古い版は使わない・参照が解けなければ pending_refs に入れる
@@ -330,9 +352,42 @@ select test.check('apply3_retry_cleared', test.pg(format('select (retry_ids -> '
 select test.check('setup_local_sf15', test.pg(format(
   'insert into public.crm_accounts (id, space_id, org_id, name, sf_id) values (%L,%L,%L,''手元の 15 桁'',''001000000000004'')', 'e1000000-0000-0000-0000-000000000002', :'S1', :'O1')), 'rows:1');
 select test.put('run4', test.apply_run()::text);
-select test.put('r4', test.apply(test.get('run4')::uuid, test.payload(jsonb_build_array(test.acc('001000000000004XYZ', '15 桁の会社')))));
+select test.put('r4', test.apply(test.get('run4')::uuid, test.payload(jsonb_build_array(test.acc('001000000000004AAA', '15 桁の会社')))));
 select test.check('apply4_done', test.st(test.get('r4')), 'done');
-select test.check('apply4_linked_local', test.pg('select sf_id || '':'' || name from public.crm_accounts where id = ''e1000000-0000-0000-0000-000000000002'''), '001000000000004XYZ:15 桁の会社');
+select test.check('apply4_linked_local', test.pg('select sf_id || '':'' || name from public.crm_accounts where id = ''e1000000-0000-0000-0000-000000000002'''), '001000000000004AAA:15 桁の会社');
+
+-- links は manage の人だけが読める（CRM を読めるだけの人には見せない）
+select test.check('links_reader_hidden', test.as('authenticated', :'ro', 'select count(sf_id)::text from public.crm_sf_links'), '0');
+select test.check('links_manager_sees', test.as('authenticated', :'sadm', 'select (count(sf_id) > 0)::text from public.crm_sf_links'), 'true');
+
+-- 末尾 3 文字の合わない ID・参照、modstamp の無い行は断る
+select test.put('run4b', test.apply_run()::text);
+select test.check('apply_bad_checksum', test.apply(test.get('run4b')::uuid,
+  test.payload(jsonb_build_array(test.acc('001000000000005XYZ', 'x')))), 'error:22023');
+select test.check('apply_bad_ref_checksum', test.apply(test.get('run4b')::uuid,
+  test.payload(jsonb_build_array(test.acc('001000000000005AAA', 'x', '2026-01-01T00:00:00Z', '{"refs":{"parent_id":"001000000000001XYZ"}}'::jsonb)))), 'error:22023');
+select test.check('apply_no_modstamp', test.apply(test.get('run4b')::uuid,
+  test.payload(jsonb_build_array(test.acc('001000000000005AAA', 'x') - 'modstamp'))), 'error:22023');
+select test.check('apply_null_modstamp', test.apply(test.get('run4b')::uuid,
+  test.payload(jsonb_build_array(test.acc('001000000000005AAA', 'x', '2026-01-01T00:00:00Z', '{"modstamp":null}'::jsonb)))), 'error:22023');
+
+-- 値が変わらない行は数えない（custom の null は「無い」と同じ）
+select test.put('r4b', test.apply(test.get('run4b')::uuid, test.payload(jsonb_build_array(
+  test.acc('001000000000002AAA', '子会社', '2026-02-01T00:00:00Z', '{"custom":{"Rank__c":null},"refs":{"parent_id":"001000000000001AAA"}}'::jsonb)))));
+select test.check('apply_null_custom_unchanged', test.cnt(test.get('r4b'), 'updated') || '/' || test.cnt(test.get('r4b'), 'unchanged'), '0/1');
+
+-- 確定した対応表に無い参照は pending_refs から外す
+select test.check('setup_stale_pending', test.pg(
+  'update public.crm_sf_links set pending_refs = ''{"zzz":"001000000000001AAA"}'' where sf_id = ''001000000000001AAA'''), 'rows:1');
+select test.put('run4c', test.apply_run()::text);
+select test.check('apply4c_done', test.st(test.apply(test.get('run4c')::uuid, test.payload('[]'::jsonb))), 'done');
+select test.check('apply_pending_outside_map', test.pg('select pending_refs::text from public.crm_sf_links where sf_id = ''001000000000001AAA'''), '{}');
+
+-- claim されていない run（token が空）は書けない
+select test.put('run4d', test.unclaimed_run()::text);
+select test.check('apply_unclaimed', test.apply(test.get('run4d')::uuid,
+  test.payload(jsonb_build_array(test.acc('001000000000005AAA', 'x'))), :'sadm', 'connector', null), 'error:22023');
+select test.check('cleanup_run4d', test.pg(format('update public.crm_sf_sync_runs set state = ''failed'' where id = %L', test.get('run4d'))), 'rows:1');
 
 -- =============================================================================
 -- 7) 読むだけのトリガー
@@ -452,14 +507,19 @@ select test.check('other_org_locked_kept', test.pg(format(
   'select (locked_columns ? %L and locked_columns ? %L)::text from public.crm_sf_sync_settings where space_id = %L', :'SFO1', :'SFO2', :'S1')), 'true');
 
 -- =============================================================================
--- 10) 監査・space の削除・カタログ
+-- 11) 同時実行の準備（run_crm_sf_apply.sh が 2 つのセッションで確かめる）
 -- =============================================================================
-select test.check('audit_base_redacted', test.pg(
-  'select count(*)::text from public.change_log where table_name = ''crm_sf_links'' and (new_row ->> ''base'') is distinct from ''[redacted]'' and new_row ? ''base'''), '0');
-select test.check('audit_links_logged', test.pg(
-  'select (count(*) > 0)::text from public.change_log where table_name = ''crm_sf_links'''), 'true');
-select test.check('space_delete', test.pg(format('delete from public.spaces where id = %L', :'S1')), 'rows:1');
-select test.check('space_delete_links', test.pg(format('select count(*)::text from public.crm_sf_links where space_id = %L', :'S1')), '0');
-select test.check('catalog', test.pg('select public.crm_assert_catalog()::text'), '');
+-- c1: 手元の取引先（sf_id あり・未リンク）。書き込みが候補として読んだあと、別の人が sf_id を書き換える
+select test.check('conc_setup_e6', test.pg(format(
+  'insert into public.crm_accounts (id, space_id, org_id, name, sf_id) values (%L,%L,%L,''手元6'',''001000000000006AAA'')', 'e1000000-0000-0000-0000-000000000006', :'S1', :'O1')), 'rows:1');
+select test.put('run_c1', test.apply_run()::text);
+select test.put('p_c1', test.payload(jsonb_build_array(test.acc('001000000000006AAA', 'SF の名前')))::text);
+-- c2: 責任者の取引先を付け替えている最中に、その責任者へ活動を付ける
+select test.check('conc_setup_e7', test.pg(format(
+  'insert into public.crm_accounts (id, space_id, org_id, name) values (%L,%L,%L,''移る前''),(%L,%L,%L,''移った先'')',
+  'e1000000-0000-0000-0000-000000000007', :'S1', :'O1', 'e1000000-0000-0000-0000-000000000008', :'S1', :'O1')), 'rows:2');
+select test.check('conc_setup_f1', test.pg(format(
+  'insert into public.crm_contacts (id, space_id, org_id, last_name, account_id) values (%L,%L,%L,''移る人'',%L)',
+  'f1000000-0000-0000-0000-000000000001', :'S1', :'O1', 'e1000000-0000-0000-0000-000000000007')), 'rows:1');
 
 \echo CRM SF APPLY CHECKS DONE

@@ -46,13 +46,18 @@ end $$;
 --   15 桁と 18 桁で同じ SF のレコードを指す行を 2 行作れなくする（大文字小文字は区別したまま）。
 -- =============================================================================
 
+--   式は 20261206160000_crm_mcp_write.sql 節 6 の照合（crm_upsert・rpc_crm_import）と同じ:
+--   15・18 桁の値は先頭 15 桁、それ以外の値（SF の ID ではない）は値のまま比べる。
+--   同じ式の索引（*_space_sf_id15_idx）はこの一意キーに置き換わるので消す。
 create unique index if not exists crm_accounts_space_sf_id15_key
-  on public.crm_accounts (space_id, left(sf_id, 15)) where sf_id is not null;
+  on public.crm_accounts (space_id, (case when length(sf_id) in (15, 18) then left(sf_id, 15) else sf_id end)) where sf_id is not null;
 drop index if exists public.crm_accounts_space_sf_id_key;
+drop index if exists public.crm_accounts_space_sf_id15_idx;
 
 create unique index if not exists crm_contacts_space_sf_id15_key
-  on public.crm_contacts (space_id, left(sf_id, 15)) where sf_id is not null;
+  on public.crm_contacts (space_id, (case when length(sf_id) in (15, 18) then left(sf_id, 15) else sf_id end)) where sf_id is not null;
 drop index if exists public.crm_contacts_space_sf_id_key;
+drop index if exists public.crm_contacts_space_sf_id15_idx;
 
 
 -- =============================================================================
@@ -97,6 +102,10 @@ create index if not exists crm_sf_links_pending_idx on public.crm_sf_links (spac
   where pending_refs <> '{}'::jsonb;
 
 select public.crm_attach('public.crm_sf_links'::regclass, 'manage');
+-- 読み取りも manage の人だけ（標準の select は CRM を読める人全員）
+drop policy if exists crm_sf_links_select on public.crm_sf_links;
+create policy crm_sf_links_select on public.crm_sf_links for select to authenticated
+  using (public.app_can_read_crm(space_id, org_id) and public.app_can_manage_crm(space_id, org_id));
 
 revoke all on table public.crm_sf_links from public, anon, authenticated, service_role;
 grant select (space_id, org_id, sf_org_id, sobject, local_id, sf_id, sf_modstamp, sf_deleted, pending_refs,
@@ -280,6 +289,8 @@ alter table public.crm_sf_sync_runs add column if not exists logic_version int;
 alter table public.crm_sf_sync_runs add column if not exists claim_token uuid;
 alter table public.crm_sf_sync_runs add column if not exists resolved_map jsonb;
 alter table public.crm_sf_sync_runs add column if not exists generation int;
+-- 書き込みを終えた実行者（送り直しで結果を返すのは、この人にだけ）
+alter table public.crm_sf_sync_runs add column if not exists applied_by uuid;
 
 do $$
 begin
@@ -890,6 +901,118 @@ create or replace trigger zz_crm_sf_guard before update or delete on public.crm_
 
 
 -- =============================================================================
+-- 節 7b: 活動の取引先を責任者から引くときは、責任者の行を押さえる
+--   書き込み（や手での付け替え）が責任者の取引先を変えている最中に活動を足すと、変わる前の取引先が入ったまま残る
+--   （付け替えの側は、まだ見えない活動を動かせない）。足すとき・責任者を替えたときだけ、責任者の行を for share で
+--   押さえ、付け替えのコミットを待ってから取引先を読む。責任者が同じままの更新は押さえない（付け替えの側が直す。
+--   押さえると、付け替えがその活動を待つ間に、活動の側が責任者を待って行き詰まる）。
+--   本体は 20261206200500_crm_picklist_settings.sql の定義に、この押さえだけを足したもの。
+-- =============================================================================
+
+create or replace function public.crm_activities_derive()
+  returns trigger
+  language plpgsql
+  security definer
+  set search_path = pg_catalog, pg_temp
+as $$
+declare
+  v_account   uuid;
+  v_closed    boolean := false;
+  v_assigning boolean;
+begin
+  if tg_op = 'INSERT' then
+    perform public.crm_picklist_assign_guard(new.space_id, new.org_id, tg_table_name);
+  elsif new.space_id is distinct from old.space_id then
+    perform public.crm_picklist_assign_guard(new.space_id, new.org_id, tg_table_name);
+  end if;
+
+  if new.who_contact_id is not null and new.what_account_id is null and new.what_opportunity_id is null
+     and (tg_op = 'INSERT' or new.who_contact_id is distinct from old.who_contact_id) then
+    perform 1 from public.crm_contacts c where c.id = new.who_contact_id and c.space_id = new.space_id for share;
+  end if;
+
+  v_account := public.crm_activity_account(new.space_id, new.what_account_id, new.what_opportunity_id, new.who_contact_id);
+  if v_account is null and tg_op = 'UPDATE'
+     and old.who_contact_id is not null and new.who_contact_id is null
+     and new.what_account_id is null and new.what_opportunity_id is null then
+    v_account := old.account_id;
+  end if;
+  new.account_id := v_account;
+
+  if new.sobject = 'Task' then
+    if tg_op = 'INSERT' then
+      v_assigning := true;
+    else
+      v_assigning := new.status is distinct from old.status
+        and exists (select 1 from public.crm_task_statuses s
+                     where s.space_id = new.space_id and s.api_name = old.status);
+    end if;
+
+    if tg_op = 'INSERT' and new.status is null then
+      select s.api_name into new.status
+        from public.crm_task_statuses s
+       where s.space_id = new.space_id and s.is_default
+       limit 1
+         for share;
+    end if;
+    if new.status is not null then
+      if v_assigning then
+        select s.is_closed into v_closed
+          from public.crm_task_statuses s
+         where s.space_id = new.space_id and s.api_name = new.status
+           for share;
+      else
+        select s.is_closed into v_closed
+          from public.crm_task_statuses s
+         where s.space_id = new.space_id and s.api_name = new.status;
+      end if;
+      v_closed := coalesce(v_closed, false);
+    end if;
+  end if;
+
+  new.is_closed := v_closed;
+  if v_closed then
+    new.completed_at := coalesce(new.completed_at, now());
+  else
+    new.completed_at := null;
+  end if;
+
+  return new;
+end;
+$$;
+
+comment on function public.crm_activities_derive() is
+  'トリガー（crm_activities・before insert or update）: account_id を関連先から、is_closed・completed_at を状況の表から入れる。Task の既定の状況も入れる。状況を新しく付けるときは状況の行を FOR SHARE で押さえる。責任者から取引先を引く活動を足す・責任者を替えるときは、責任者の行を FOR SHARE で押さえる';
+
+revoke all on function public.crm_activities_derive() from public, anon, authenticated, service_role;
+
+
+-- =============================================================================
+-- 節 7c: SF の ID の検査（予行の normalizeSfId と同じ決まり）
+--   18 桁で、接頭辞が合い、末尾 3 文字が先頭 15 桁から計算した値と一致すること（書き込みは 18 桁だけを受ける）。
+-- =============================================================================
+
+create or replace function public.crm_sf_id_ok(p_id text, p_prefix text)
+  returns boolean
+  language sql
+  immutable
+  set search_path = pg_catalog
+as $$
+  select coalesce(p_id ~ ('^' || p_prefix || '[A-Za-z0-9]{' || (18 - length(p_prefix))::text || '}$')
+    and right(p_id, 3) = (
+      select string_agg(substr('ABCDEFGHIJKLMNOPQRSTUVWXYZ012345',
+               1 + (select coalesce(sum(case when ascii(substr(p_id, c * 5 + i + 1, 1)) between 65 and 90 then 1 << i else 0 end), 0)
+                      from generate_series(0, 4) i)::int, 1), '' order by c)
+        from generate_series(0, 2) c), false)
+$$;
+
+comment on function public.crm_sf_id_ok(text, text) is
+  'CRM の Salesforce 同期: 18 桁の SF の ID か（接頭辞・末尾 3 文字の検査）。crm_sf_apply の中だけで使う';
+
+revoke all on function public.crm_sf_id_ok(text, text) from public, anon, authenticated, service_role;
+
+
+-- =============================================================================
 -- 節 8: crm_sf_apply（書き込み）
 --   呼べるのは service_role で、見出しの経路が connector、実行者（x-agentpm-actor-id）が確定した人のときだけ。
 --   payload:
@@ -951,6 +1074,9 @@ begin
     raise exception 'crm_sf_apply: forbidden' using errcode = '42501';
   end if;
   v_actor := (v_headers ->> 'x-agentpm-actor-id')::uuid;
+  if p_token is null then
+    raise exception 'crm_sf_apply: run is not claimed' using errcode = '22023';
+  end if;
 
   if p_payload is null or jsonb_typeof(p_payload) <> 'object' or jsonb_typeof(p_payload -> 'rows') is distinct from 'array' then
     raise exception 'crm_sf_apply: payload_invalid' using errcode = '22023';
@@ -964,13 +1090,18 @@ begin
     raise exception 'crm_sf_apply: run not found' using errcode = 'P0002';
   end if;
 
-  -- 2) ロック（節 0 の順番）と run
+  -- 2) ロック（節 0 の順番）と run。space の行を先に押さえる（space の削除が連鎖で接続の行を待ち、
+  --    こちらが ctx の外部キーで space の行を待つ、という行き詰まりを避ける）
+  perform 1 from public.spaces sp where sp.id = v_run.space_id for key share;
   perform public.crm_sf_lock_space(v_run.space_id);
   select * into v_conn from public.crm_sf_connections c where c.space_id = v_run.space_id for update;
   select * into v_set from public.crm_sf_sync_settings s where s.space_id = v_run.space_id for update;
   select * into v_run from public.crm_sf_sync_runs r where r.id = p_run for update;
 
   if v_run.state = 'done' and v_run.mode = 'apply' and v_run.claim_token = p_token then
+    if v_run.applied_by is distinct from v_actor then
+      raise exception 'crm_sf_apply: forbidden' using errcode = '42501';
+    end if;
     return jsonb_build_object('status', 'done', 'counts', v_run.counts, 'replayed', true);
   end if;
   if v_run.mode <> 'apply' or v_run.state <> 'running' or v_run.claim_token is distinct from p_token then
@@ -1051,8 +1182,8 @@ begin
     v_obj := v_e ->> 'sobject';
     v_m := v_map -> v_obj;
     if v_m is null
-       or (v_e ->> 'sf_id') !~ ('^' || case v_obj when 'Account' then '001' else '003' end || '[A-Za-z0-9]{15}$')
-       or not pg_input_is_valid(v_e ->> 'modstamp', 'timestamptz')
+       or not public.crm_sf_id_ok(v_e ->> 'sf_id', case v_obj when 'Account' then '001' else '003' end)
+       or not coalesce(jsonb_typeof(v_e -> 'modstamp') = 'string' and pg_input_is_valid(v_e ->> 'modstamp', 'timestamptz'), false)
        or (v_e ? 'created' and v_e ->> 'created' is not null and not pg_input_is_valid(v_e ->> 'created', 'timestamptz'))
        or jsonb_typeof(coalesce(v_e -> 'values', '{}')) <> 'object'
        or jsonb_typeof(coalesce(v_e -> 'custom', '{}')) <> 'object'
@@ -1062,7 +1193,7 @@ begin
        or exists (select 1 from jsonb_object_keys(coalesce(v_e -> 'values', '{}')) k where not (v_m -> 'columns') ? k)
        or exists (select 1 from jsonb_object_keys(coalesce(v_e -> 'refs', '{}')) k where not (v_m -> 'refs') ? k)
        or exists (select 1 from jsonb_each(coalesce(v_e -> 'refs', '{}')) x
-                   where x.value <> 'null'::jsonb and (jsonb_typeof(x.value) <> 'string' or (x.value #>> '{}') !~ '^001[A-Za-z0-9]{15}$'))
+                   where x.value <> 'null'::jsonb and (jsonb_typeof(x.value) <> 'string' or not public.crm_sf_id_ok(x.value #>> '{}', '001')))
        or exists (select 1 from jsonb_object_keys(coalesce(v_e -> 'base', '{}')) k where not (v_m -> 'sf_fields') ? k)
        or exists (select 1 from jsonb_object_keys(coalesce(v_e -> 'custom', '{}')) k
                    where not exists (select 1 from jsonb_array_elements(v_m -> 'custom') c where c ->> 'key' = k)) then
@@ -1104,10 +1235,10 @@ begin
         v_local := v_lk.local_id;
         if v_r.sobject = 'Account' then
           select a.id into v_cand from public.crm_accounts a
-           where a.space_id = v_set.space_id and left(a.sf_id, 15) = left(v_r.sf_id, 15);
+           where a.space_id = v_set.space_id and (case when length(a.sf_id) in (15, 18) then left(a.sf_id, 15) else a.sf_id end) = left(v_r.sf_id, 15);
         else
           select c.id into v_cand from public.crm_contacts c
-           where c.space_id = v_set.space_id and left(c.sf_id, 15) = left(v_r.sf_id, 15);
+           where c.space_id = v_set.space_id and (case when length(c.sf_id) in (15, 18) then left(c.sf_id, 15) else c.sf_id end) = left(v_r.sf_id, 15);
         end if;
         if v_cand is not null and v_cand <> v_local then
           v_status := 'id_conflict';
@@ -1119,10 +1250,10 @@ begin
       v_lk := null;
       if v_r.sobject = 'Account' then
         select a.id into v_cand from public.crm_accounts a
-         where a.space_id = v_set.space_id and left(a.sf_id, 15) = left(v_r.sf_id, 15);
+         where a.space_id = v_set.space_id and (case when length(a.sf_id) in (15, 18) then left(a.sf_id, 15) else a.sf_id end) = left(v_r.sf_id, 15);
       else
         select c.id into v_cand from public.crm_contacts c
-         where c.space_id = v_set.space_id and left(c.sf_id, 15) = left(v_r.sf_id, 15);
+         where c.space_id = v_set.space_id and (case when length(c.sf_id) in (15, 18) then left(c.sf_id, 15) else c.sf_id end) = left(v_r.sf_id, 15);
       end if;
       if v_cand is not null then
         if exists (select 1 from public.crm_sf_links l
@@ -1142,12 +1273,20 @@ begin
       end if;
     end if;
 
-    -- 候補の行をロックする（計画を立ててからコミットまで、通常の編集を割り込ませない）
+    -- 候補の行をロックする（計画を立ててからコミットまで、通常の編集を割り込ませない）。
+    -- link の無い候補は sf_id の一致も条件に入れる: 読んだあと・ロックの前に別の人が sf_id を変えていたら、
+    -- ロックを待ったあとの行では一致しないので、その行には書かない（id_conflict。次の回に読み直す）
     if v_status = 'update' then
       if v_r.sobject = 'Account' then
-        perform 1 from public.crm_accounts a where a.id = v_local and a.space_id = v_set.space_id for update;
+        perform 1 from public.crm_accounts a where a.id = v_local and a.space_id = v_set.space_id
+           and (v_lk.space_id is not null
+                or (case when length(a.sf_id) in (15, 18) then left(a.sf_id, 15) else a.sf_id end) = left(v_r.sf_id, 15))
+           for update;
       else
-        perform 1 from public.crm_contacts c where c.id = v_local and c.space_id = v_set.space_id for update;
+        perform 1 from public.crm_contacts c where c.id = v_local and c.space_id = v_set.space_id
+           and (v_lk.space_id is not null
+                or (case when length(c.sf_id) in (15, 18) then left(c.sf_id, 15) else c.sf_id end) = left(v_r.sf_id, 15))
+           for update;
       end if;
       if not found then
         v_status := 'id_conflict';
@@ -1210,6 +1349,10 @@ begin
   -- pending から来た行は、解けなかった参照を残し、解けた参照だけを書く
   update crm_sf_plan set status = 'noop' where from_pending and status = 'update' and refs_res = '{}'::jsonb;
 
+  -- 保存する形にそろえる（description の null は ''。custom の null は「キーを消す」なので、無いキーと同じに比べる）
+  update crm_sf_plan set vals = jsonb_set(vals, '{description}', to_jsonb(coalesce(vals ->> 'description', '')))
+   where vals ? 'description';
+
   -- 変わるかどうか（値・custom・参照・削除の印）
   for v_r in select * from crm_sf_plan where status = 'update' loop
     if v_r.sobject = 'Account' then
@@ -1222,7 +1365,7 @@ begin
         (select c from public.crm_contacts c where c.id = v_r.local_id), v_r.vals) x;
     end if;
     v_changed := exists (select 1 from jsonb_object_keys(v_r.vals) k where (v_cur -> k) is distinct from (v_newrow -> k))
-              or exists (select 1 from jsonb_each(v_r.cust) x where (v_cur -> 'custom_fields' -> x.key) is distinct from x.value)
+              or exists (select 1 from jsonb_each(v_r.cust) x where coalesce(v_cur -> 'custom_fields' -> x.key, 'null'::jsonb) is distinct from x.value)
               or exists (select 1 from jsonb_each(v_r.refs_res) x where (v_cur -> x.key) is distinct from x.value)
               or (not v_r.from_pending and (v_cur ->> 'sf_id') is distinct from v_r.sf_id)
               or (v_r.has_link and not v_r.from_pending
@@ -1420,6 +1563,14 @@ begin
     from crm_sf_plan p
    where p.from_pending and p.status = 'update' and l.space_id = v_set.space_id and l.sobject = p.sobject and l.local_id = p.local_id;
 
+  -- 確定した対応表に無い参照は、pending_refs から外す（対応表から外した参照を、あとで古い値のまま結び直さない）
+  update public.crm_sf_links l
+     set pending_refs = coalesce((select jsonb_object_agg(x.key, x.value) from jsonb_each(l.pending_refs) x
+                                   where coalesce((v_map -> l.sobject -> 'refs') ? x.key, false)), '{}'::jsonb),
+         updated_by = v_actor
+   where l.space_id = v_set.space_id and l.sf_org_id = v_conn.sf_org_id and l.pending_refs <> '{}'::jsonb
+     and exists (select 1 from jsonb_object_keys(l.pending_refs) k where not coalesce((v_map -> l.sobject -> 'refs') ? k, false));
+
   -- 活動の付け替えが数えた数を超えていないか（超えていたら全部取り消す）
   select count(*) into v_act_after
     from public.crm_activities a join crm_sf_act s on s.id = a.id
@@ -1439,7 +1590,7 @@ begin
    where s.space_id = v_set.space_id;
 
   update public.crm_sf_sync_runs
-     set state = 'done', counts = v_counts, finished_at = now(), heartbeat_at = now()
+     set state = 'done', counts = v_counts, applied_by = v_actor, finished_at = now(), heartbeat_at = now()
    where id = p_run;
 
   return jsonb_build_object('status', 'done', 'counts', v_counts);
@@ -1525,4 +1676,7 @@ select public.crm_assert_catalog();
 --   drop trigger if exists crm_sf_links_drop_local on public.crm_accounts / public.crm_contacts;
 --   （change_log_redact は 20260926091821 の定義を流し直す）
 --   列（revision 等）は残してよい。一意インデックスは (space_id, sf_id) を作り直してから 15 桁の方を消す。
+--   *_space_sf_id15_idx は 20261206160000_crm_mcp_write.sql 節 6 の create index を流し直す。
+--   drop function if exists public.crm_sf_id_ok(text, text);
+--   （crm_activities_derive は 20261206200500_crm_picklist_settings.sql の定義を流し直す）
 -- =============================================================================
