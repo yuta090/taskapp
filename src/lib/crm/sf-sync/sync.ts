@@ -25,12 +25,14 @@ import { resolveMapAndFingerprint } from './resolvedMap'
 import {
   describeSobject,
   isSfDatetime,
+  MAX_WINDOW_ROWS,
   normalizeSfOffset,
   parseSyncCursor,
   formatSyncCursor,
   queryActiveUsers,
   queryByIds,
   queryDelta,
+  queryWindow,
   SfRestError,
   type SfRecord,
   type SfRestDeps,
@@ -344,6 +346,17 @@ async function execute(deps: SyncDeps, a: { runId: string; spaceId: string; toke
       }
     }
     if (last !== null) cursors[o] = last
+  }
+  // カーソルの手前も読み直す（SF 側でコミットが遅れ、カーソルより前の時刻で見えるようになった行を取りこぼさない）。
+  // 差分のあとに、残りの枠の中だけで読む。カーソルは動かさない。取り込み済みの行は書き込み側が書き換えず、安全弁にも数えない
+  for (const o of objects) {
+    const cursor = settings.cursors[o]
+    if (cursor === undefined) continue
+    const remaining = Math.min(MAX_WINDOW_ROWS, MAX_ROWS - records.size)
+    if (remaining <= 0) continue
+    const fields = (plansByObject[o] ?? []).map((p) => p.sf)
+    const out = await queryWindow(rest, conn, { sobject: o, fields, cursor, limit: remaining })
+    for (const r of out.records) keep(o, r)
   }
   await verifyConnection()
   await beat()

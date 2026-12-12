@@ -376,6 +376,29 @@ select test.put('r4b', test.apply(test.get('run4b')::uuid, test.payload(jsonb_bu
   test.acc('001000000000002AAA', '子会社', '2026-02-01T00:00:00Z', '{"custom":{"Rank__c":null},"refs":{"parent_id":"001000000000001AAA"}}'::jsonb)))));
 select test.check('apply_null_custom_unchanged', test.cnt(test.get('r4b'), 'updated') || '/' || test.cnt(test.get('r4b'), 'unchanged'), '0/1');
 
+-- 読み直した行（取り込み済み。modstamp が同じか古い）は、取引先の行を書き換えず、監査にも残さず、安全弁にも数えない
+-- （links の行は同じ中身で書き直される。updated_at だけが動く）
+create table if not exists test.snap (k text primary key, v text);
+create or replace function test.written() returns text language sql as $$
+  select concat_ws('/',
+    (select a.updated_at::text from public.crm_accounts a where a.sf_id = '001000000000001AAA'),
+    (select count(*)::text from public.change_log where table_name = 'crm_accounts'),
+    (select count(*)::text from public.change_log where table_name = 'crm_sf_links'))
+$$;
+select test.check('reread_snapshot', test.pg('insert into test.snap select ''w'', test.written()'), 'rows:1');
+select test.put('run4r', test.apply_run()::text);
+select test.put('r4r', test.apply(test.get('run4r')::uuid, test.payload(jsonb_build_array(
+  test.acc('001000000000001AAA', '親会社', '2026-01-01T00:00:00Z',
+           '{"custom":{"Rank__c":"A"},"values":{"name":"親会社","phone":"03-0000-0000"}}'::jsonb)))));
+select test.check('reread_done', test.st(test.get('r4r')), 'done');
+select test.check('reread_counts', test.cnt(test.get('r4r'), 'updated') || '/' || test.cnt(test.get('r4r'), 'created') || '/' || test.cnt(test.get('r4r'), 'counted'), '0/0/0');
+select test.check('reread_nothing_written', test.pg('select (test.written() = (select v from test.snap where k = ''w''))::text'), 'true');
+select test.put('run4s', test.apply_run()::text);
+select test.put('r4s', test.apply(test.get('run4s')::uuid, test.payload(jsonb_build_array(
+  test.acc('001000000000001AAA', '古い名前', '2025-12-31T23:55:00Z')))));
+select test.check('reread_older_counts', test.st(test.get('r4s')) || '/' || test.cnt(test.get('r4s'), 'stale') || '/' || test.cnt(test.get('r4s'), 'counted'), 'done/1/0');
+select test.check('reread_older_name_kept', test.pg('select name from public.crm_accounts where sf_id = ''001000000000001AAA'''), '親会社');
+
 -- 確定した対応表に無い参照は pending_refs から外す
 select test.check('setup_stale_pending', test.pg(
   'update public.crm_sf_links set pending_refs = ''{"zzz":"001000000000001AAA"}'' where sf_id = ''001000000000001AAA'''), 'rows:1');

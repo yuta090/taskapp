@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   buildByIdsSoql,
   buildDeltaSoql,
+  buildWindowSoql,
   buildSelectSoql,
   countRecords,
   describeSobject,
@@ -9,6 +10,7 @@ import {
   queryActiveUsers,
   queryByIds,
   queryDelta,
+  queryWindow,
   queryRecords,
   SfRestError,
   type SfRestDeps,
@@ -197,6 +199,32 @@ describe('isSfDatetime（SF が返した形の日時だけ）', () => {
   })
 })
 
+describe('buildWindowSoql（カーソルの手前の読み直し）', () => {
+  it('カーソルの時刻の 10 分前から、カーソルの時刻まで。新しい方から読む', () => {
+    const q = buildWindowSoql('Account', ['Name'], { cursor: '2026-12-11T01:02:03.000+0000|001000000000001AAA', limit: 200 })
+    expect(q).toBe(
+      'SELECT Id, IsDeleted, SystemModstamp, CreatedDate, Name FROM Account WHERE SystemModstamp >= 2026-12-11T00:52:03.000Z AND SystemModstamp <= 2026-12-11T01:02:03.000+00:00 ORDER BY SystemModstamp DESC, Id DESC LIMIT 200',
+    )
+  })
+  it('時差つきのカーソルでも、10 分前は UTC で組む（日付をまたいでも合う）', () => {
+    const q = buildWindowSoql('Contact', [], { cursor: '2026-12-11T00:05:00+09:00', limit: 10 })
+    expect(q).toContain('SystemModstamp >= 2026-12-10T14:55:00.000Z AND SystemModstamp <= 2026-12-11T00:05:00+09:00')
+  })
+  it('上限は 1〜200 に丸める', () => {
+    expect(buildWindowSoql('Account', [], { cursor: '2026-12-11T01:02:03.000Z', limit: 99999 })).toContain('LIMIT 200')
+    expect(buildWindowSoql('Account', [], { cursor: '2026-12-11T01:02:03.000Z', limit: 0 })).toContain('LIMIT 1')
+  })
+  it('形の違うカーソルは埋め込まず投げる', () => {
+    for (const bad of ["2026-12-11T01:02:03.000Z' OR Name != '", '2026-12-11T01:02:03.000Z|001', 'x', '']) {
+      expect(() => buildWindowSoql('Account', ['Name'], { cursor: bad, limit: 10 })).toThrow(SfRestError)
+    }
+  })
+  it('項目名・オブジェクト名の形も検査する', () => {
+    expect(() => buildWindowSoql('Account', ['Name FROM User--'], { cursor: '2026-12-11T01:02:03.000Z', limit: 1 })).toThrow(SfRestError)
+    expect(() => buildWindowSoql('Account; DROP', ['Name'], { cursor: '2026-12-11T01:02:03.000Z', limit: 1 })).toThrow(SfRestError)
+  })
+})
+
 describe('buildDeltaSoql（カーソル以降の差分）', () => {
   it('Id・SystemModstamp・CreatedDate・IsDeleted を必ず選び、カーソル以降を SystemModstamp, Id 順に読む', () => {
     const q = buildDeltaSoql('Account', ['Name'], { cursor: '2026-12-11T01:02:03.000+0000', limit: 500 })
@@ -262,6 +290,17 @@ describe('queryDelta / queryByIds', () => {
     expect(out.truncated).toBe(false)
     expect(d.calls[0].url).toContain('/services/data/v62.0/queryAll?q=')
     expect(decodeURIComponent(d.calls[0].url)).toContain('WHERE SystemModstamp >= 2026-12-11T01:02:03.000+00:00')
+  })
+  it('queryWindow は queryAll で、カーソルの手前の窓を 200 行を上限に読む。不正なカーソルなら SF を呼ばずに投げる', async () => {
+    const d = deps(() => res(200, { totalSize: 1, done: true, records: [{ Id: 'a' }] }))
+    const out = await queryWindow(d, conn, { sobject: 'Account', fields: ['Name'], cursor: '2026-12-11T01:02:03.000+0000', limit: 5000 })
+    expect(out.records.map((r) => r.Id)).toEqual(['a'])
+    const url = decodeURIComponent(d.calls[0].url)
+    expect(url).toContain('/services/data/v62.0/queryAll?q=')
+    expect(url).toContain('LIMIT 200')
+    const bad = deps(() => res(200, { records: [] }))
+    await expect(queryWindow(bad, conn, { sobject: 'Account', fields: ['Name'], cursor: "x' OR 1=1", limit: 5 })).rejects.toBeInstanceOf(SfRestError)
+    expect(bad.calls).toHaveLength(0)
   })
   it('queryDelta は上限を超える分を捨てて truncated にする', async () => {
     const d = deps(() => res(200, { totalSize: 9, done: true, records: [{ Id: 'a' }, { Id: 'b' }, { Id: 'c' }] }))

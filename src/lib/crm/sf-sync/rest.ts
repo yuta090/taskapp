@@ -201,6 +201,33 @@ export function buildDeltaSoql(sobject: string, fields: readonly string[], opts:
   return `SELECT ${list} FROM ${sobject}${where} ORDER BY SystemModstamp ASC, Id ASC LIMIT ${clampLimit(opts.limit)}`
 }
 
+/** カーソルの手前の読み直し（SF 側でコミットが遅れ、カーソルより前の時刻で見えるようになった行を拾う）の、時間の幅と 1 回の上限行数 */
+export const WINDOW_MS = 10 * 60 * 1000
+export const MAX_WINDOW_ROWS = 200
+
+/** SOQL の日時リテラル（UTC・Z つき）。toISOString() を使わず、UTC の各部分から組む */
+function formatSoqlUtc(ms: number): string {
+  const d = new Date(ms)
+  const pad = (n: number, width = 2) => String(n).padStart(width, '0')
+  return `${pad(d.getUTCFullYear(), 4)}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}.${pad(d.getUTCMilliseconds(), 3)}Z`
+}
+
+/**
+ * カーソルの手前を読み直す SOQL。カーソルの時刻の WINDOW_MS 前から、カーソルの時刻まで（新しい方から、上限 MAX_WINDOW_ROWS 行）。
+ * カーソルの検査は buildDeltaSoql と同じ（形の合わないカーソルは埋め込まず投げる）。カーソルそのものは動かさない
+ */
+export function buildWindowSoql(sobject: string, fields: readonly string[], opts: { cursor: string; limit: number }): string {
+  assertApiName(sobject)
+  const list = selectList(SYNC_REQUIRED, fields)
+  const cur = parseSyncCursor(opts.cursor)
+  if (cur === null) throw new SfRestError('bad_response')
+  const at = normalizeSfOffset(cur.modstamp)
+  const atMs = Date.parse(at)
+  if (!Number.isFinite(atMs)) throw new SfRestError('bad_response')
+  const limit = Math.min(MAX_WINDOW_ROWS, clampLimit(opts.limit))
+  return `SELECT ${list} FROM ${sobject} WHERE SystemModstamp >= ${formatSoqlUtc(atMs - WINDOW_MS)} AND SystemModstamp <= ${at} ORDER BY SystemModstamp DESC, Id DESC LIMIT ${limit}`
+}
+
 /** ID 指定の読み直し。Id は 15 / 18 桁の英数字だけ、1〜200 件 */
 export function buildByIdsSoql(sobject: string, fields: readonly string[], ids: readonly string[]): string {
   assertApiName(sobject)
@@ -268,6 +295,16 @@ export async function queryDelta(
 ): Promise<QueryResult> {
   const limit = clampLimit(args.limit)
   return readQueryAll(deps, conn, buildDeltaSoql(args.sobject, args.fields, { cursor: args.cursor, limit }), limit)
+}
+
+/** カーソルの手前の窓を読み直す（削除済みも含む。queryAll）。上限は MAX_WINDOW_ROWS 行 */
+export async function queryWindow(
+  deps: SfRestDeps,
+  conn: SfRestConn,
+  args: { sobject: string; fields: readonly string[]; cursor: string; limit: number },
+): Promise<QueryResult> {
+  const limit = Math.min(MAX_WINDOW_ROWS, clampLimit(args.limit))
+  return readQueryAll(deps, conn, buildWindowSoql(args.sobject, args.fields, { cursor: args.cursor, limit }), limit)
 }
 
 /** ID 指定で読み直す（削除済みも含む。queryAll）。0 件なら SF を呼ばない */

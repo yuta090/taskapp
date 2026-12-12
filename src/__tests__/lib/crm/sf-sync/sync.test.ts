@@ -343,6 +343,83 @@ describe('runSync: 読んで書き込みの関数に渡す', () => {
     expect(t.repo.apply).not.toHaveBeenCalled()
   })
 
+  describe('カーソルの手前の読み直し（SF 側でコミットが遅れた行を取りこぼさない）', () => {
+    const CUR = '2026-12-10T00:00:00.000+0000'
+    const LATE = '2026-12-09T23:55:00.000+0000'
+    const onlyAccount = (cursors: Record<string, string>) =>
+      settings({ objects: ['Account'], approvedFingerprint: fingerprintFor(FIELD_MAP, ['Account']), cursors })
+    const windowRoute = (records: unknown[]): [string, unknown] => ['SystemModstamp <=', page(records)]
+
+    it('カーソルがあれば、カーソルの 10 分前〜カーソルの時刻を、200 行を上限に読み直し、遅れてコミットされた行も渡す', async () => {
+      const routes: Routes = [windowRoute([acctRec(9, { SystemModstamp: LATE })]), ['FROM Account ', page([])], ...baseRoutes()]
+      const t = setup({ routes, repo: { loadSettings: vi.fn(async () => onlyAccount({ Account: CUR })) } })
+      await t.run()
+      const win = t.sf.calls.find((u) => u.includes('SystemModstamp <='))!
+      expect(win).toContain('SystemModstamp >= 2026-12-09T23:50:00.000Z AND SystemModstamp <= 2026-12-10T00:00:00.000+00:00')
+      expect(win).toContain('LIMIT 200')
+      expect(t.applied[0].payload.rows.map((r: Row) => r.sf_id)).toEqual([id18(a15(9), '001')])
+    })
+
+    it('カーソルは動かさない（読み直しの行では進めず、差分で読み終えた位置だけ）', async () => {
+      const routes: Routes = [windowRoute([acctRec(9, { SystemModstamp: LATE })]), ['FROM Account ', page([])], ...baseRoutes()]
+      const t = setup({ routes, repo: { loadSettings: vi.fn(async () => onlyAccount({ Account: CUR })) } })
+      await t.run()
+      expect(t.applied[0].payload.cursors).toEqual({})
+      const routes2: Routes = [windowRoute([acctRec(9, { SystemModstamp: LATE })]), ['FROM Account ', page([acctRec(1, { SystemModstamp: MOD })])], ...baseRoutes()]
+      const t2 = setup({ routes: routes2, repo: { loadSettings: vi.fn(async () => onlyAccount({ Account: CUR })) } })
+      await t2.run()
+      expect(t2.applied[0].payload.cursors).toEqual({ Account: `${MOD}|${a15(1)}` })
+    })
+
+    it('カーソルが無い初回は読み直さない', async () => {
+      const t = setup()
+      await t.run()
+      expect(t.sf.calls.some((u) => u.includes('SystemModstamp <='))).toBe(false)
+    })
+
+    it('差分と同じ行が来たら 1 行にする（新しい modstamp の方）', async () => {
+      const routes: Routes = [
+        windowRoute([acctRec(1, { SystemModstamp: LATE, Name: '古い' })]),
+        ['FROM Account ', page([acctRec(1, { SystemModstamp: MOD, Name: '新しい' })])],
+        ...baseRoutes(),
+      ]
+      const t = setup({ routes, repo: { loadSettings: vi.fn(async () => onlyAccount({ Account: CUR })) } })
+      await t.run()
+      const rows = t.applied[0].payload.rows
+      expect(rows).toHaveLength(1)
+      expect(rows[0].values.name).toBe('新しい')
+    })
+
+    it('1 回 2,000 行の内数。差分で枠が埋まれば読まず、残りが 200 より少なければ残りだけ読む', async () => {
+      const many = (n: number) => Array.from({ length: n }, (_, i) => acctRec(i + 1))
+      const full = setup({
+        routes: [windowRoute([]), ['FROM Account ', page(many(2000), 2500)], ...baseRoutes()],
+        repo: { loadSettings: vi.fn(async () => onlyAccount({ Account: CUR })) },
+      })
+      await full.run()
+      expect(full.sf.calls.some((u) => u.includes('SystemModstamp <='))).toBe(false)
+      expect(full.applied[0].payload.rows).toHaveLength(2000)
+
+      const part = setup({
+        routes: [windowRoute([]), ['FROM Account ', page(many(1900))], ...baseRoutes()],
+        repo: { loadSettings: vi.fn(async () => onlyAccount({ Account: CUR })) },
+      })
+      await part.run()
+      const win = part.sf.calls.find((u) => u.includes('SystemModstamp <='))!
+      expect(win).toContain('LIMIT 100')
+    })
+
+    it('責任者の差分の枠を先に確保する（読み直しは、すべての対象の差分のあと）', async () => {
+      const t = setup({
+        routes: [windowRoute([]), ...baseRoutes()],
+        repo: { loadSettings: vi.fn(async () => settings({ cursors: { Account: CUR, Contact: CUR } })) },
+      })
+      await t.run()
+      const order = t.sf.calls.filter((u) => u.includes('ORDER BY SystemModstamp')).map((u) => (u.includes('SystemModstamp <=') ? 'window' : u.includes('FROM Account') ? 'Account' : 'Contact'))
+      expect(order).toEqual(['Account', 'Contact', 'window', 'window'])
+    })
+  })
+
   it('retry_ids は ID 指定で読み直す。不正な ID は SOQL に入れず、reread には残す（DB 側で外す）', async () => {
     const retry = id18(a15(5), '001')
     const routes: Routes = [['FROM Account WHERE Id IN', page([acctRec(5)])], ...baseRoutes()]
