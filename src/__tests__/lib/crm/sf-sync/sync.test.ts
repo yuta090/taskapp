@@ -256,13 +256,13 @@ describe('runSync: 指紋', () => {
     expect(t.repo.apply).not.toHaveBeenCalled()
   })
 
-  it('DB の一覧に無い列を選んでいたら column_unsupported で止まる', async () => {
+  it('保存済みの設定にアーカイブ日時が残っていたら、使えない項目として field_missing で止まる', async () => {
     const fm = { Account: ['Name', 'ArchivedAt__c'], Contact: ['LastName'] }
     const routes = baseRoutes()
     routes[0] = ['sobjects/Account/describe', describeBody(['Id', 'Name', 'ArchivedAt__c'])]
     const t = setup({ routes, repo: { loadSettings: vi.fn(async () => settings({ fieldMap: fm })) } })
     await t.run()
-    expect(t.finished[0].patch).toMatchObject({ stopReason: 'column_unsupported' })
+    expect(t.finished[0].patch).toMatchObject({ stopReason: 'field_missing', counts: { missingFields: { Account: ['ArchivedAt__c'] } } })
     expect(t.repo.apply).not.toHaveBeenCalled()
   })
 

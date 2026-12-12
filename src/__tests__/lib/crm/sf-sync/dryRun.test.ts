@@ -125,14 +125,14 @@ describe('runDryRun', () => {
     )
   })
 
-  it('DB の一覧に無い列（アーカイブ日時）を選んでいたら column_unsupported で止まり、SF の明細は読まない', async () => {
+  it('保存済みの設定にアーカイブ日時が残っていたら、使えない項目として field_missing で止まり、SF の明細は読まない', async () => {
     const { repo, finished } = fakeRepo({
       loadSettings: vi.fn(async () => settings({ objects: ['Account'], fieldMap: { Account: ['Name', 'ArchivedAt__c'] } })),
     })
     const routes = { ...okRoutes, 'sobjects/Account/describe': describeBody(['Id', 'Name', 'ArchivedAt__c']) }
     const fetchSpy = vi.fn(sfFetch(routes))
     await runDryRun({ ...deps(repo, routes), rest: { fetch: fetchSpy as unknown as typeof fetch } }, { runId: RUN, spaceId: SPACE })
-    expect(finished[0]).toMatchObject({ state: 'stopped', stopReason: 'column_unsupported' })
+    expect(finished[0]).toMatchObject({ state: 'stopped', stopReason: 'field_missing', counts: { missingFields: { Account: ['ArchivedAt__c'] } } })
     expect(fetchSpy.mock.calls.some((c) => decodeURIComponent(String(c[0])).includes('ORDER BY'))).toBe(false)
   })
 

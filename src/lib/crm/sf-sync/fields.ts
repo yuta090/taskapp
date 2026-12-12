@@ -9,6 +9,7 @@
 import type { CustomFieldDefShape } from '@/lib/crm/customFields'
 import { SF_SCHEMAS, type SfFieldType } from '@/lib/crm/sf/schema'
 import type { SyncObject } from './ids'
+import { DB_REF_COLUMNS, DB_VALUE_COLUMNS } from './resolvedMap'
 
 export const REQUIRED_FIELDS: Readonly<Record<SyncObject, readonly string[]>> = {
   Account: ['Name'],
@@ -46,6 +47,10 @@ function standardIndex(sobject: SyncObject): Map<string, FieldPlan> {
   for (const f of SF_SCHEMAS[sobject].fields) {
     if (f.sf === 'Id' || f.sf.includes('.')) continue
     if (map.has(f.sf)) continue
+    // 書き込み（crm_sf_apply）が受け付ける列だけ（CSV・SF への書き出しにだけある列、例: アーカイブ日時は、同期の項目にしない）
+    const refColumn = REFS[sobject][f.sf]?.[0]
+    const accepted = refColumn ? DB_REF_COLUMNS[sobject].includes(refColumn) : DB_VALUE_COLUMNS[sobject].includes(f.column)
+    if (!accepted) continue
     if (f.column === 'owner_id') {
       map.set(f.sf, { sf: f.sf, kind: 'owner', column: 'owner_id', label: f.label, type: f.type })
       continue

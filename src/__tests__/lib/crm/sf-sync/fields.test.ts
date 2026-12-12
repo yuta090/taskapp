@@ -35,6 +35,10 @@ describe('planFields', () => {
     expect(plans[1]).toMatchObject({ customKey: 'Region2__c' })
   })
 
+  it('アーカイブ日時（ArchivedAt__c）は、書き込みが受け付ける列に無いので同期の項目にしない', () => {
+    expect(planFields('Account', ['Name', 'ArchivedAt__c'], []).map((p) => p.sf)).toEqual(['Name'])
+  })
+
   it('標準の __c（NameKana__c）は標準として扱う', () => {
     const plans = planFields('Account', ['NameKana__c'], [def('NameKana__c')])
     expect(plans[0]).toMatchObject({ kind: 'column', column: 'name_kana' })
@@ -56,6 +60,11 @@ describe('buildFieldCatalog', () => {
     expect(byName.Foo__c).toMatchObject({ selectable: false, mapping: null, defaultSelected: false })
     expect(byName.Id).toBeUndefined()
     expect(byName.ParentId).toMatchObject({ selectable: true, mapping: 'standard' })
+  })
+
+  it('アーカイブ日時（ArchivedAt__c）は SF にあっても選べない（mapping なし）', () => {
+    const out = buildFieldCatalog('Account', describeFields(['Id', 'Name', 'ArchivedAt__c']), [])
+    expect(out.find((f) => f.name === 'ArchivedAt__c')).toMatchObject({ selectable: false, mapping: null, defaultSelected: false })
   })
 
   it('日本語のラベルは SF のラベルを使い、種類（type）を返す', () => {

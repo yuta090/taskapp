@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { SF_SCHEMAS } from '@/lib/crm/sf/schema'
-import { planFields, canonicalizePlans } from '@/lib/crm/sf-sync/fields'
+import { planFields, canonicalizePlans, type FieldPlan } from '@/lib/crm/sf-sync/fields'
 import { computeFingerprint } from '@/lib/crm/sf-sync/fingerprint'
 import {
   buildResolvedMap,
@@ -13,6 +13,9 @@ import {
 const DEF_ID = '99999999-9999-4999-8999-999999999999'
 const def = { id: DEF_ID, api_name: 'Region__c', label: '地域', data_type: 'text', picklist_values: [], sort_order: 0 }
 const SF_ORG = '00D000000000062EAA'
+
+// DB の一覧に無い列を指す計画（planFields は作らない。buildResolvedMap の守りを確かめるために手で作る）
+const archivedPlan: FieldPlan = { sf: 'ArchivedAt__c', kind: 'column', column: 'archived_at', label: 'アーカイブ日時', type: 'datetime' }
 
 const accountPlans = () => planFields('Account', ['Name', 'Industry', 'OwnerId', 'ParentId', 'Region__c'], [def as never])
 const contactPlans = () => planFields('Contact', ['LastName', 'Email', 'OwnerId', 'AccountId'], [])
@@ -37,18 +40,13 @@ describe('DB の一覧との突き合わせ', () => {
     expect(DB_REF_COLUMNS).toEqual({ Account: ['parent_id'], Contact: ['account_id'] })
   })
 
-  it('標準の項目は、アーカイブ日時を除いて全部 DB の一覧に入っている（選べるのに必ず止まる項目を作らない）', () => {
+  it('同期で選べる標準の項目は、全部 DB の一覧に入っている（選べるのに必ず止まる項目を作らない）。アーカイブ日時は選べる項目に出さない', () => {
     for (const o of ['Account', 'Contact'] as const) {
       const names = SF_SCHEMAS[o].fields.filter((f) => f.sf !== 'Id' && !f.sf.includes('.')).map((f) => f.sf)
       const plans = planFields(o, names, [])
-      const out = buildResolvedMap([o], { [o]: plans })
-      if (o === 'Account') {
-        expect(out).toEqual({ ok: false, reason: 'column_unsupported' })
-        const without = planFields(o, names.filter((n) => n !== 'ArchivedAt__c'), [])
-        expect(buildResolvedMap([o], { [o]: without }).ok).toBe(true)
-      } else {
-        expect(out.ok).toBe(true)
-      }
+      expect(plans.map((p) => p.sf)).not.toContain('ArchivedAt__c')
+      expect(plans.length).toBe(names.filter((n) => n !== 'ArchivedAt__c').length)
+      expect(buildResolvedMap([o], { [o]: plans }).ok).toBe(true)
     }
   })
 })
@@ -77,7 +75,7 @@ describe('buildResolvedMap', () => {
   })
 
   it('DB の一覧に無い列（アーカイブ日時）が入ったら column_unsupported', () => {
-    const out = buildResolvedMap(['Account'], { Account: planFields('Account', ['Name', 'ArchivedAt__c'], []) })
+    const out = buildResolvedMap(['Account'], { Account: [...planFields('Account', ['Name'], []), archivedPlan] })
     expect(out).toEqual({ ok: false, reason: 'column_unsupported' })
   })
 
@@ -131,7 +129,7 @@ describe('resolveMapAndFingerprint（予行と同期で同じ関数）', () => {
   })
 
   it('column_unsupported は指紋を作らず理由を返す', () => {
-    const out = run({ plansByObject: { Account: planFields('Account', ['Name', 'ArchivedAt__c'], []) } })
+    const out = run({ plansByObject: { Account: [...planFields('Account', ['Name'], []), archivedPlan] } })
     expect(out).toEqual({ ok: false, reason: 'column_unsupported' })
   })
 })
