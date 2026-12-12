@@ -414,10 +414,15 @@ export function useCrmActivities({
         .single()
 
       if (err) {
-        patchList((rows) => rows.filter((r) => r.id !== id))
         patchOpen(id, null)
-        // 最初の読み込みを止めていたら取り直す（戻したあとの空の一覧が、読み込み済みの顔で残らないように）
-        if (neverLoaded.all || neverLoaded.open) void markListStale(neverLoaded)
+        if (neverLoaded.all) {
+          // 最初の読み込みを止めていたら、全件を読み込む前に戻して取り直す（書いた行を外した空の一覧が、
+          // 読み込み済みの顔で残らないように。取り直しの間は読み込み中、失敗すれば読み込みの失敗になる）
+          void queryClient.resetQueries({ queryKey, exact: true })
+        } else {
+          patchList((rows) => rows.filter((r) => r.id !== id))
+        }
+        if (neverLoaded.open) void markListStale({ all: false, open: true })
         const fallback = sobject === 'Task' ? 'ToDo を作れませんでした' : '行動を作れませんでした'
         throw err instanceof Error ? err : new Error((err as { message?: string }).message ?? fallback)
       }
@@ -427,10 +432,14 @@ export function useCrmActivities({
       const serverStatus = (created as CrmActivity).status
       const adoptStatus = sobject === 'Task' && !chosenStatus && serverStatus !== undefined
       replaceRow(id, (r) => ({ ...r, ...serverOwned, ...(adoptStatus && r.status === optimistic.status ? { status: serverStatus } : {}) }))
-      void markListStale(neverLoaded)
+      // 保存した行が全件の一覧に無い（別の作成の失敗で、最初の読み込みからやり直した）なら、全件も取り直す
+      const inAll = queryClient.getQueryData<CrmActivity[]>(queryKey)?.some((r) => r.id === id) ?? false
+      void markListStale(inAll ? neverLoaded : { ...neverLoaded, all: true })
       return { ...optimistic, ...serverOwned, ...(adoptStatus ? { status: serverStatus } : {}) }
     },
-    [spaceId, orgId, meId, supabase, statusesNow, accountOf, patchList, patchOpen, replaceRow, cancelInFlightList, markListStale]
+    // queryKey は spaceId から決まる
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [queryClient, spaceId, orgId, meId, supabase, statusesNow, accountOf, patchList, patchOpen, replaceRow, cancelInFlightList, markListStale]
   )
 
   const createTodo = useCallback((input: CreateTodoInput) => createActivity('Task', input), [createActivity])
