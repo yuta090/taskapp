@@ -1223,7 +1223,7 @@ begin
          l.local_id, true, true, null
     from public.crm_sf_links l
    where l.space_id = v_set.space_id and l.sf_org_id = v_conn.sf_org_id and l.pending_refs <> '{}'::jsonb
-     and v_map ? l.sobject
+     and not l.sf_deleted and v_map ? l.sobject
   on conflict (sobject, sf_id) do nothing;
 
   -- 6) 照合（取引先 → 責任者の順）
@@ -1555,9 +1555,10 @@ begin
         base = excluded.base,
         sf_modstamp = excluded.sf_modstamp,
         sf_deleted = excluded.sf_deleted,
-        pending_refs = (l.pending_refs - (select coalesce(array_agg(k), '{}') from jsonb_object_keys(
+        pending_refs = case when excluded.sf_deleted then '{}'::jsonb
+                       else (l.pending_refs - (select coalesce(array_agg(k), '{}') from jsonb_object_keys(
                           (select p2.refs from crm_sf_plan p2 where p2.sobject = excluded.sobject and p2.sf_id = excluded.sf_id)) k))
-                       || excluded.pending_refs,
+                       || excluded.pending_refs end,
         last_error = null,
         updated_by = excluded.updated_by;
 

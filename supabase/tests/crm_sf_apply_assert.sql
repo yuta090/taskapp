@@ -389,6 +389,26 @@ select test.check('apply_unclaimed', test.apply(test.get('run4d')::uuid,
   test.payload(jsonb_build_array(test.acc('001000000000005AAA', 'x'))), :'sadm', 'connector', null), 'error:22023');
 select test.check('cleanup_run4d', test.pg(format('update public.crm_sf_sync_runs set state = ''failed'' where id = %L', test.get('run4d'))), 'rows:1');
 
+-- SF 側で削除された責任者に、前回の解けなかった参照が残っていても、あとから参照先が届いて書き戻さない
+select test.put('run4e', test.apply_run()::text);
+select test.check('apply4e_done', test.st(test.apply(test.get('run4e')::uuid, test.payload(jsonb_build_array(
+  test.con('003000000000010AAA', '削除される人', '001000000000010AAA'))))), 'done');
+select test.check('apply4e_pending', test.pg('select pending_refs ->> ''account_id'' from public.crm_sf_links where sf_id = ''003000000000010AAA'''), '001000000000010AAA');
+select test.put('run4f', test.apply_run()::text);
+select test.check('apply4f_done', test.st(test.apply(test.get('run4f')::uuid, test.payload(jsonb_build_array(
+  test.con('003000000000010AAA', '削除される人', '001000000000010AAA', '2026-01-02T00:00:00Z') || '{"deleted":true,"refs":{}}'::jsonb)))), 'done');
+select test.check('apply4f_deleted_pending_cleared', test.pg('select sf_deleted::text || ''/'' || pending_refs::text from public.crm_sf_links where sf_id = ''003000000000010AAA'''), 'true/{}');
+select test.put('run4g', test.apply_run()::text);
+select test.check('apply4g_done', test.st(test.apply(test.get('run4g')::uuid, test.payload(jsonb_build_array(
+  test.acc('001000000000010AAA', '遅れて届いた会社')), '{"reread":{"Contact":["003000000000010AAA"]}}'::jsonb))), 'done');
+select test.check('apply4g_deleted_not_rewritten', test.pg('select coalesce(account_id::text, ''null'') from public.crm_contacts where sf_id = ''003000000000010AAA'''), 'null');
+-- 前の版が書いた古い pending_refs が削除済みの行に残っていても、解き直さない
+select test.check('setup_deleted_stale_pending', test.pg(
+  'update public.crm_sf_links set pending_refs = ''{"account_id":"001000000000010AAA"}'' where sf_id = ''003000000000010AAA'''), 'rows:1');
+select test.put('run4h', test.apply_run()::text);
+select test.check('apply4h_done', test.st(test.apply(test.get('run4h')::uuid, test.payload('[]'::jsonb))), 'done');
+select test.check('apply4h_deleted_not_resolved', test.pg('select coalesce(account_id::text, ''null'') from public.crm_contacts where sf_id = ''003000000000010AAA'''), 'null');
+
 -- =============================================================================
 -- 7) 読むだけのトリガー
 -- =============================================================================
