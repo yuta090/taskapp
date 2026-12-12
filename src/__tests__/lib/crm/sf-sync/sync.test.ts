@@ -286,7 +286,7 @@ describe('runSync: 読んで書き込みの関数に渡す', () => {
     expect(a.payload.fingerprint).toBe(settings().approvedFingerprint)
     expect(a.payload.sf_org_id).toBe(SF_ORG)
     expect(a.payload.conn_id).toBe(CONN)
-    expect(a.payload.cursors).toEqual({ Account: MOD, Contact: MOD2 })
+    expect(a.payload.cursors).toEqual({ Account: `${MOD}|${a15(1)}`, Contact: `${MOD2}|${c15(1)}` })
     expect(a.payload.reread).toEqual({ Account: [], Contact: [] })
     expect(a.payload.rows).toEqual([
       {
@@ -327,6 +327,14 @@ describe('runSync: 読んで書き込みの関数に渡す', () => {
     expect(contact).not.toContain('WHERE')
   })
 
+  it('カーソルが「更新時刻|Id」なら、同じ時刻の行は Id で続きから読む', async () => {
+    const cur = `2026-12-10T00:00:00.000+0000|${id18(a15(3), '001')}`
+    const t = setup({ repo: { loadSettings: vi.fn(async () => settings({ cursors: { Account: cur } })) } })
+    await t.run()
+    const delta = t.sf.calls.find((u) => u.includes('FROM Account ') && u.includes('SystemModstamp >'))
+    expect(delta).toContain(`(SystemModstamp > 2026-12-10T00:00:00.000+00:00 OR (SystemModstamp = 2026-12-10T00:00:00.000+00:00 AND Id > '${id18(a15(3), '001')}'))`)
+  })
+
   it('形の違うカーソルが入っていたら SOQL に入れずに止まる', async () => {
     const t = setup({ repo: { loadSettings: vi.fn(async () => settings({ cursors: { Account: "x' OR Name != '" } })) } })
     await t.run()
@@ -360,7 +368,7 @@ describe('runSync: 読んで書き込みの関数に渡す', () => {
     expect(rows[0].values.name).toBe('新しい')
   })
 
-  it('カーソルは、実際に読み終えた最後の SystemModstamp（行が無ければ送らない）', async () => {
+  it('カーソルは、実際に読み終えた最後の行の「SystemModstamp|Id」（行が無ければ送らない）', async () => {
     const routes: Routes = [
       ['FROM Account ', page([acctRec(1, { SystemModstamp: MOD }), acctRec(2, { SystemModstamp: MOD2 })])],
       ['FROM Contact ', page([])],
@@ -368,7 +376,7 @@ describe('runSync: 読んで書き込みの関数に渡す', () => {
     ]
     const t = setup({ routes })
     await t.run()
-    expect(t.applied[0].payload.cursors).toEqual({ Account: MOD2 })
+    expect(t.applied[0].payload.cursors).toEqual({ Account: `${MOD2}|${a15(2)}` })
   })
 
   it('1 回に渡す行は合計 2,000 まで。読み直しの分を引いた残りを差分の上限にする。枠が尽きた対象は読まない', async () => {
@@ -384,7 +392,8 @@ describe('runSync: 読んで書き込みの関数に渡す', () => {
     await t2.run()
     expect(t2.applied[0].payload.rows).toHaveLength(2000)
     expect(t2.sf.calls.some((u) => u.includes('FROM Contact '))).toBe(false)
-    expect(t2.applied[0].payload.cursors).toEqual({ Account: MOD })
+    // 2,000 行がすべて同じ時刻でも、Id つきなので次は続きから読める
+    expect(t2.applied[0].payload.cursors).toEqual({ Account: `${MOD}|${a15(2000)}` })
     expect(t2.applied[0].payload.reread).toEqual({ Account: [], Contact: [] })
   })
 
@@ -403,7 +412,7 @@ describe('runSync: 読んで書き込みの関数に渡す', () => {
     const t = setup({ repo: { loadSettings: vi.fn(async () => settings({ objects: ['Account'], approvedFingerprint: fingerprintFor(FIELD_MAP, ['Account']) })) } })
     await t.run()
     expect(t.sf.calls.some((u) => u.includes('FROM Contact'))).toBe(false)
-    expect(t.applied[0].payload.cursors).toEqual({ Account: MOD })
+    expect(t.applied[0].payload.cursors).toEqual({ Account: `${MOD}|${a15(1)}` })
   })
 
   it('担当者が対応できなければ、そのキーを入れない（空ならヌルを入れる）', async () => {

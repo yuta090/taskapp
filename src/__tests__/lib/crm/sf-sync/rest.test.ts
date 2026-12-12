@@ -204,6 +204,17 @@ describe('buildDeltaSoql（カーソル以降の差分）', () => {
       'SELECT Id, IsDeleted, SystemModstamp, CreatedDate, Name FROM Account WHERE SystemModstamp >= 2026-12-11T01:02:03.000+00:00 ORDER BY SystemModstamp ASC, Id ASC LIMIT 500',
     )
   })
+  it('カーソルが「更新時刻|Id」なら、同じ時刻の行は Id で続きから読む（同じ時刻の行が上限を超えても進む）', () => {
+    const q = buildDeltaSoql('Account', ['Name'], { cursor: '2026-12-11T01:02:03.000+0000|001000000000001AAA', limit: 500 })
+    expect(q).toBe(
+      "SELECT Id, IsDeleted, SystemModstamp, CreatedDate, Name FROM Account WHERE (SystemModstamp > 2026-12-11T01:02:03.000+00:00 OR (SystemModstamp = 2026-12-11T01:02:03.000+00:00 AND Id > '001000000000001AAA')) ORDER BY SystemModstamp ASC, Id ASC LIMIT 500",
+    )
+  })
+  it('「更新時刻|Id」の Id の形が違えば埋め込まず投げる', () => {
+    for (const bad of ["2026-12-11T01:02:03.000Z|001' OR Name != '", '2026-12-11T01:02:03.000Z|', '2026-12-11T01:02:03.000Z|001000000000001AAA|x', 'x|001000000000001AAA']) {
+      expect(() => buildDeltaSoql('Account', ['Name'], { cursor: bad, limit: 10 })).toThrow(SfRestError)
+    }
+  })
   it('カーソルが無ければ全件を SystemModstamp 順（WHERE なし）', () => {
     const q = buildDeltaSoql('Contact', ['LastName', 'Id', 'systemmodstamp'], { cursor: null, limit: 10 })
     expect(q).toBe('SELECT Id, IsDeleted, SystemModstamp, CreatedDate, LastName FROM Contact ORDER BY SystemModstamp ASC, Id ASC LIMIT 10')

@@ -26,6 +26,8 @@ import {
   describeSobject,
   isSfDatetime,
   normalizeSfOffset,
+  parseSyncCursor,
+  formatSyncCursor,
   queryActiveUsers,
   queryByIds,
   queryDelta,
@@ -304,7 +306,7 @@ async function execute(deps: SyncDeps, a: { runId: string; spaceId: string; toke
   // カーソルの形は、SOQL に入れる前に確かめる
   for (const o of objects) {
     const cursor = settings.cursors[o]
-    if (cursor !== undefined && !isSfDatetime(cursor)) throw new Stop('cursor_invalid')
+    if (cursor !== undefined && parseSyncCursor(cursor) === null) throw new Stop('cursor_invalid')
   }
 
   // 読む。1 回に合計 2,000 行まで（読み直しの分を先に確保し、残りを取引先 → 責任者の順に差分へ回す）
@@ -333,10 +335,13 @@ async function execute(deps: SyncDeps, a: { runId: string; spaceId: string; toke
     if (remaining <= 0) continue
     const fields = (plansByObject[o] ?? []).map((p) => p.sf)
     const out = await queryDelta(rest, conn, { sobject: o, fields, cursor: settings.cursors[o] ?? null, limit: remaining })
+    // SF は SystemModstamp, Id 順に返すので、形の正しい最後の行が読み終えた位置
     let last: string | null = null
     for (const r of out.records) {
       keep(o, r)
-      if (isSfDatetime(r.SystemModstamp) && (last === null || modMs(r.SystemModstamp) >= modMs(last))) last = r.SystemModstamp
+      if (isSfDatetime(r.SystemModstamp) && typeof r.Id === 'string' && parseSyncCursor(formatSyncCursor(r.SystemModstamp, r.Id)) !== null) {
+        last = formatSyncCursor(r.SystemModstamp, r.Id)
+      }
     }
     if (last !== null) cursors[o] = last
   }

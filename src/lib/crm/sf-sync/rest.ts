@@ -163,16 +163,40 @@ const SOQL_ID_RE = /^[A-Za-z0-9]{15}(?:[A-Za-z0-9]{3})?$/
 export const MAX_REREAD_IDS = 200
 
 /**
- * 差分の SOQL。カーソル以降（SystemModstamp >= カーソル）を SystemModstamp, Id 順に読む。カーソルが無ければ全件を同じ順で読む。
- * 削除済みも読む（queryAll で使う）。値の埋め込みはカーソルだけで、SF が返した日時の形を通ったものに限る
+ * 差分の読み取りの位置。「SystemModstamp|Id」（最後に読んだ行）。時刻だけの古い形も受ける。
+ * Id まで持つのは、同じ時刻の行が 1 回の上限を超えても続きから読めるようにするため（時刻だけだと同じ行を読み続ける）
+ */
+export type SyncCursor = { modstamp: string; id: string | null }
+
+export function parseSyncCursor(value: unknown): SyncCursor | null {
+  if (typeof value !== 'string') return null
+  const parts = value.split('|')
+  if (parts.length === 1) return isSfDatetime(parts[0]) ? { modstamp: parts[0], id: null } : null
+  if (parts.length !== 2 || !isSfDatetime(parts[0]) || !SOQL_ID_RE.test(parts[1])) return null
+  return { modstamp: parts[0], id: parts[1] }
+}
+
+export function formatSyncCursor(modstamp: string, id: string): string {
+  return `${modstamp}|${id}`
+}
+
+/**
+ * 差分の SOQL。カーソルの行より後を SystemModstamp, Id 順に読む。カーソルが無ければ全件を同じ順で読む。
+ * 時刻だけの古いカーソルは SystemModstamp >= カーソル で読む。
+ * 削除済みも読む（queryAll で使う）。値の埋め込みはカーソルだけで、SF が返した日時と Id の形を通ったものに限る
  */
 export function buildDeltaSoql(sobject: string, fields: readonly string[], opts: { cursor: string | null; limit: number }): string {
   assertApiName(sobject)
   const list = selectList(SYNC_REQUIRED, fields)
   let where = ''
   if (opts.cursor !== null) {
-    if (!isSfDatetime(opts.cursor)) throw new SfRestError('bad_response')
-    where = ` WHERE SystemModstamp >= ${normalizeSfOffset(opts.cursor)}`
+    const cur = parseSyncCursor(opts.cursor)
+    if (cur === null) throw new SfRestError('bad_response')
+    const at = normalizeSfOffset(cur.modstamp)
+    where =
+      cur.id === null
+        ? ` WHERE SystemModstamp >= ${at}`
+        : ` WHERE (SystemModstamp > ${at} OR (SystemModstamp = ${at} AND Id > '${cur.id}'))`
   }
   return `SELECT ${list} FROM ${sobject}${where} ORDER BY SystemModstamp ASC, Id ASC LIMIT ${clampLimit(opts.limit)}`
 }
