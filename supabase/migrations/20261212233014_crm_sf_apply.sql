@@ -268,6 +268,9 @@ alter table public.crm_sf_sync_settings add column if not exists approved_map js
 alter table public.crm_sf_sync_settings add column if not exists approved_generation int;
 alter table public.crm_sf_sync_settings add column if not exists paused_at timestamptz;
 alter table public.crm_sf_sync_settings add column if not exists retry_ids jsonb not null default '{}'::jsonb;
+-- 確定し直したあとの次の 1 回だけ、安全弁の判定を飛ばす（安全弁で止まった同期を、確定し直して再開できるように）。
+-- rpc_crm_sf_confirm が true にし、crm_sf_apply が done にしたとき false に戻す。画面には読ませず・書かせない（下の grant select に入れない）
+alter table public.crm_sf_sync_settings add column if not exists valve_bypass_once boolean not null default false;
 
 do $$
 begin
@@ -764,6 +767,7 @@ begin
          approved_map = v_run.resolved_map,
          locked_columns = s.locked_columns || jsonb_build_object(v_conn.sf_org_id, public.crm_sf_locked_from_map(v_run.resolved_map)),
          backfill_until = s.backfill_until || jsonb_build_object(v_conn.sf_org_id, v_bf),
+         valve_bypass_once = true,
          state = 'confirmed',
          updated_by = v_uid
    where s.space_id = p_space;
@@ -1453,7 +1457,7 @@ begin
     'counted', v_count,
     'limit', v_limit);
 
-  if v_count > v_limit then
+  if v_count > v_limit and not v_set.valve_bypass_once then
     update public.crm_sf_sync_runs set state = 'stopped', stop_reason = 'safety_valve', counts = v_counts,
            finished_at = now(), heartbeat_at = now() where id = p_run;
     update public.crm_sf_sync_settings set state = 'paused', paused_at = now() where space_id = v_set.space_id;
@@ -1590,6 +1594,7 @@ begin
   -- 9) retry_ids とカーソル、10) 完了
   update public.crm_sf_sync_settings s
      set retry_ids = v_retry,
+         valve_bypass_once = false,
          cursors = s.cursors || coalesce((select jsonb_object_agg(x.key, x.value) from jsonb_each(coalesce(p_payload -> 'cursors', '{}')) x
                                           where v_set.objects ? x.key and jsonb_typeof(x.value) = 'string'
                                             and length(x.value #>> '{}') <= 64), '{}')

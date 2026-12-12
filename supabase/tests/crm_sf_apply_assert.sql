@@ -469,6 +469,29 @@ select test.check('valve_old_dry', test.as('authenticated', :'sadm', format('sel
 -- backfill より前に作られた行なら数えない
 select test.put('dry4', test.dry_run(test.get('map')::jsonb)::text);
 select test.check('valve_reconfirm', test.as('authenticated', :'sadm', format('select public.rpc_crm_sf_confirm(%L,%L)::text', :'S1', test.get('dry4'))), '');
+-- 確定し直すと、次の 1 回だけ安全弁を飛ばす。画面（authenticated）からは読めも書けもしない
+select test.check('valve_bypass_set', test.pg(format('select valve_bypass_once::text from public.crm_sf_sync_settings where space_id = %L', :'S1')), 'true');
+select test.check('valve_bypass_auth_select', coalesce((select has_column_privilege('authenticated', to_regclass('public.crm_sf_sync_settings'), 'valve_bypass_once', 'select')::text), 'missing'), 'false');
+select test.check('valve_bypass_auth_update', coalesce((select has_column_privilege('authenticated', to_regclass('public.crm_sf_sync_settings'), 'valve_bypass_once', 'update')::text), 'missing'), 'false');
+select test.put('run5b', test.apply_run()::text);
+select test.put('r5b', test.apply(test.get('run5b')::uuid, test.payload((
+  select jsonb_agg(test.acc('001' || lpad((i + 100)::text, 12, '0') || 'AAA', '会社' || i, '2026-01-01T00:00:00Z',
+                            '{"created":"2099-01-01T00:00:00Z"}'::jsonb))
+    from generate_series(1, 101) i))));
+select test.check('valve_bypass_done', test.st(test.get('r5b')), 'done');
+select test.check('valve_bypass_written', test.pg(format('select count(*)::text from public.crm_accounts where space_id = %L and name like ''会社%%''', :'S1')), '101');
+select test.check('valve_bypass_cleared', test.pg(format('select valve_bypass_once::text from public.crm_sf_sync_settings where space_id = %L', :'S1')), 'false');
+-- その次の回は、また安全弁が効く
+select test.put('run5c', test.apply_run()::text);
+select test.put('r5c', test.apply(test.get('run5c')::uuid, test.payload((
+  select jsonb_agg(test.acc('001' || lpad((i + 300)::text, 12, '0') || 'AAA', '次の会社' || i, '2026-01-01T00:00:00Z',
+                            '{"created":"2099-01-01T00:00:00Z"}'::jsonb))
+    from generate_series(1, 101) i))));
+select test.check('valve_again_stopped', test.st(test.get('r5c')), 'stopped/safety_valve');
+select test.check('valve_again_nothing_written', test.pg(format('select count(*)::text from public.crm_accounts where space_id = %L and name like ''次の会社%%''', :'S1')), '0');
+select test.check('valve_again_flag_stays_false', test.pg(format('select valve_bypass_once::text from public.crm_sf_sync_settings where space_id = %L', :'S1')), 'false');
+select test.put('dry4b', test.dry_run(test.get('map')::jsonb)::text);
+select test.check('valve_reconfirm2', test.as('authenticated', :'sadm', format('select public.rpc_crm_sf_confirm(%L,%L)::text', :'S1', test.get('dry4b'))), '');
 select test.put('run6', test.apply_run()::text);
 select test.put('r6', test.apply(test.get('run6')::uuid, test.payload((
   select jsonb_agg(test.acc('001' || lpad((i + 100)::text, 12, '0') || 'AAA', '会社' || i))
