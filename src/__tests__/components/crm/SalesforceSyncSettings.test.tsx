@@ -46,6 +46,11 @@ function hook(over: Partial<UseSfSyncResult> = {}): UseSfSyncResult {
     saveError: null,
     saveSettings: vi.fn(async () => {}),
     startDryRun: vi.fn(async () => {}),
+    approval: null,
+    confirm: vi.fn(async () => {}),
+    lastApply: null,
+    applyRunning: false,
+    startSyncNow: vi.fn(async () => {}),
     ...over,
   }
 }
@@ -227,5 +232,126 @@ describe('予行', () => {
     mocks.hook = hook({ isError: true })
     rerender(<SalesforceSyncSettings spaceId="s" sfOrgId="00D000000000062EAA" />)
     expect(screen.getByTestId('crm-sf-sync-error')).toBeInTheDocument()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 確定と同期（PR21b）
+// ---------------------------------------------------------------------------
+
+const recent = () => new Date(Date.now() - 60 * 1000).toISOString()
+const freshDone = (over: Record<string, unknown> = {}) => ({ ...doneRun(), created_at: recent(), ...over })
+const approval = (over: Partial<NonNullable<UseSfSyncResult['approval']>> = {}): NonNullable<UseSfSyncResult['approval']> => ({
+  state: 'unconfirmed', approvedRunId: null, approvedAt: null, pausedAt: null, intervalMinutes: 15, ...over,
+})
+const applyRun = (over: Record<string, unknown> = {}) => ({
+  id: 'a1', mode: 'apply' as const, state: 'done' as const, heartbeat_at: null, started_at: null, finished_at: '2026-12-13T10:00:00+09:00', stop_reason: null, created_at: 'x',
+  counts: { created: 2, updated: 3, unchanged: 10, stale: 0, id_conflict: 0, other_org: 0, invalid: 0, pending_refs: 0 },
+  ...over,
+})
+
+describe('確定', () => {
+  it('終わった予行があり未確定なら、確定のボタンと「取り込んだ項目は TaskApp で書き換えられなくなる」旨を出す。押すとこの予行で確定する', async () => {
+    mocks.hook = hook({ lastRun: freshDone(), approval: approval() })
+    render(<SalesforceSyncSettings spaceId="s1" sfOrgId="o1" />)
+    const box = screen.getByTestId('crm-sf-confirm')
+    expect(box.textContent).toContain('15 分ごと')
+    expect(box.textContent).toContain('TaskApp では書き換えられなくなります')
+    fireEvent.click(within(box).getByRole('button', { name: '確定して同期を始める' }))
+    await waitFor(() => expect(mocks.hook.confirm).toHaveBeenCalledWith('r1'))
+  })
+
+  it('この予行で確定済みなら、確定のボタンは出さない', () => {
+    mocks.hook = hook({ lastRun: freshDone(), approval: approval({ state: 'confirmed', approvedRunId: 'r1' }) })
+    render(<SalesforceSyncSettings spaceId="s1" sfOrgId="o1" />)
+    expect(screen.queryByTestId('crm-sf-confirm')).toBeNull()
+  })
+
+  it('24 時間を過ぎた予行では確定のボタンを出さない', () => {
+    mocks.hook = hook({ lastRun: freshDone({ created_at: '2026-01-01T00:00:00+09:00' }), approval: approval() })
+    render(<SalesforceSyncSettings spaceId="s1" sfOrgId="o1" />)
+    expect(screen.queryByTestId('crm-sf-confirm')).toBeNull()
+  })
+
+  it('確定が断られたら理由を出す', async () => {
+    mocks.hook = hook({ lastRun: freshDone(), approval: approval(), confirm: vi.fn(async () => { throw new Error('not_confirmable') }) })
+    render(<SalesforceSyncSettings spaceId="s1" sfOrgId="o1" />)
+    fireEvent.click(screen.getByRole('button', { name: '確定して同期を始める' }))
+    expect((await screen.findByRole('alert')).textContent).toContain('予行をもう一度実行してください')
+  })
+
+  it('設定の保存中は確定できない', () => {
+    mocks.hook = hook({ lastRun: freshDone(), approval: approval(), saving: true })
+    render(<SalesforceSyncSettings spaceId="s1" sfOrgId="o1" />)
+    expect((screen.getByRole('button', { name: '確定して同期を始める' }) as HTMLButtonElement).disabled).toBe(true)
+  })
+})
+
+describe('同期の状態と今すぐ同期', () => {
+  it('未確定でまだ一度も確定していなければ、予行 → 確定の順を案内する', () => {
+    mocks.hook = hook({ approval: approval() })
+    render(<SalesforceSyncSettings spaceId="s1" sfOrgId="o1" />)
+    expect(screen.getByTestId('crm-sf-sync-state').textContent).toContain('まだ同期していません')
+    expect(screen.queryByRole('button', { name: '今すぐ同期' })).toBeNull()
+  })
+
+  it('確定済みなら間隔と「設定を変えると止まる」旨を出し、今すぐ同期を押せる', async () => {
+    mocks.hook = hook({ approval: approval({ state: 'confirmed', approvedRunId: 'r0', approvedAt: '2026-12-13T09:00:00+09:00', intervalMinutes: 30 }) })
+    render(<SalesforceSyncSettings spaceId="s1" sfOrgId="o1" />)
+    const state = screen.getByTestId('crm-sf-sync-state')
+    expect(state.textContent).toContain('30 分ごと')
+    expect(state.textContent).toContain('設定を変えると同期が止まります')
+    fireEvent.click(screen.getByRole('button', { name: '今すぐ同期' }))
+    await waitFor(() => expect(mocks.hook.startSyncNow).toHaveBeenCalled())
+  })
+
+  it('同期が動いている間は今すぐ同期を押せず、「取り込んでいます」を出す', () => {
+    mocks.hook = hook({ approval: approval({ state: 'confirmed', approvedRunId: 'r0' }), applyRunning: true, lastApply: applyRun({ state: 'running', counts: {} }) })
+    render(<SalesforceSyncSettings spaceId="s1" sfOrgId="o1" />)
+    expect((screen.getByRole('button', { name: '今すぐ同期' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.getByTestId('crm-sf-apply-running')).toBeTruthy()
+  })
+
+  it('今すぐ同期が実行中で断られたら、同期の言葉で伝える', async () => {
+    mocks.hook = hook({ approval: approval({ state: 'confirmed', approvedRunId: 'r0' }), startSyncNow: vi.fn(async () => { throw new Error('already_running') }) })
+    render(<SalesforceSyncSettings spaceId="s1" sfOrgId="o1" />)
+    fireEvent.click(screen.getByRole('button', { name: '今すぐ同期' }))
+    expect((await screen.findByRole('alert')).textContent).toContain('同期がすでに実行中です')
+  })
+
+  it('止まっている（paused）ときは、予行と確定のやり直しを案内し、今すぐ同期は出さない', () => {
+    mocks.hook = hook({ approval: approval({ state: 'paused', pausedAt: '2026-12-13T10:00:00+09:00' }), lastApply: applyRun({ state: 'stopped', stop_reason: 'safety_valve', counts: { counted: 900, limit: 500 } }) })
+    render(<SalesforceSyncSettings spaceId="s1" sfOrgId="o1" />)
+    expect(screen.getByTestId('crm-sf-sync-state').textContent).toContain('止まっています')
+    expect(screen.queryByRole('button', { name: '今すぐ同期' })).toBeNull()
+    expect(screen.getByTestId('crm-sf-apply-stopped').textContent).toContain('一度に書き換える行が多すぎる')
+  })
+})
+
+describe('最後の同期の結果', () => {
+  it('作った・書き換えた・変わらない件数を出す', () => {
+    mocks.hook = hook({ approval: approval({ state: 'confirmed', approvedRunId: 'r0' }), lastApply: applyRun() })
+    render(<SalesforceSyncSettings spaceId="s1" sfOrgId="o1" />)
+    const r = screen.getByTestId('crm-sf-apply-result')
+    expect(r.textContent).toContain('作った 2 件')
+    expect(r.textContent).toContain('書き換えた 3 件')
+    expect(r.textContent).toContain('変わらない 10 件')
+  })
+
+  it('次回に回した行・取り込めなかった行があれば件数を添える', () => {
+    mocks.hook = hook({
+      approval: approval({ state: 'confirmed', approvedRunId: 'r0' }),
+      lastApply: applyRun({ counts: { created: 0, updated: 0, unchanged: 0, stale: 1, id_conflict: 2, other_org: 0, invalid: 3, pending_refs: 4, unconvertible: 5 } }),
+    })
+    render(<SalesforceSyncSettings spaceId="s1" sfOrgId="o1" />)
+    const r = screen.getByTestId('crm-sf-apply-result')
+    expect(r.textContent).toContain('親の取引先を待っている 4 件')
+    expect(r.textContent).toContain('取り込めなかった 10 件')
+  })
+
+  it('打ち切られた同期（abandoned）は止まった理由として出す', () => {
+    mocks.hook = hook({ approval: approval({ state: 'confirmed', approvedRunId: 'r0' }), lastApply: applyRun({ state: 'abandoned', counts: {} }) })
+    render(<SalesforceSyncSettings spaceId="s1" sfOrgId="o1" />)
+    expect(screen.getByTestId('crm-sf-apply-stopped').textContent).toContain('打ち切りました')
   })
 })

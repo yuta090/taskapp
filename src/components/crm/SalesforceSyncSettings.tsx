@@ -4,6 +4,9 @@ import { useState } from 'react'
 import { useSfSync } from '@/lib/hooks/useSfSync'
 import type { SyncObject } from '@/lib/crm/sf-sync/ids'
 import {
+  applyStopReasonText,
+  canConfirmRun,
+  parseApplyCounts,
   parseDryCounts,
   parseMissingFields,
   stopReasonText,
@@ -13,6 +16,7 @@ import {
   type DryObjectCounts,
   type DryResult,
   type DrySample,
+  type SfApproval,
   type SyncSettingsView,
 } from '@/lib/crm/sf-sync/view'
 
@@ -35,6 +39,14 @@ const ERROR_TEXT: Record<string, string> = {
   temporary: 'Salesforce に一時的につながりません。少し待ってからお試しください。',
   config_error: 'Salesforce との接続の設定に問題があります。管理者に連絡してください。',
   sf_error: 'Salesforce から読み取れませんでした。少し待ってからお試しください。',
+  not_confirmable: 'この予行では確定できません。設定か接続が変わった可能性があります。予行をもう一度実行してください。',
+  not_found: '予行の記録が見つかりません。予行をもう一度実行してください。',
+  not_confirmed: '確定されていないため、同期できません。予行を実行して確定してください。',
+}
+
+/** 今すぐ同期の失敗だけ、予行ではなく同期の言葉にする */
+const SYNC_NOW_ERROR_TEXT: Record<string, string> = {
+  already_running: '同期がすでに実行中です。終わるまでお待ちください。',
 }
 
 function errorText(err: unknown, fallback: string): string {
@@ -76,6 +88,8 @@ export function SalesforceSyncSettings({ spaceId, sfOrgId }: Props) {
   const sync = useSfSync({ spaceId, sfOrgId })
   const [notice, setNotice] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
+  const [confirming, setConfirming] = useState(false)
+  const [syncStarting, setSyncStarting] = useState(false)
 
   const { effective, catalogs } = sync
 
@@ -86,6 +100,33 @@ export function SalesforceSyncSettings({ spaceId, sfOrgId }: Props) {
       await sync.saveSettings(next)
     } catch (err) {
       setNotice(errorText(err, '保存できませんでした。もう一度お試しください。'))
+    }
+  }
+
+  const runConfirm = async (runId: string) => {
+    if (confirming || sync.saving || sync.saveError) return
+    setConfirming(true)
+    setNotice(null)
+    try {
+      await sync.confirm(runId)
+    } catch (err) {
+      setNotice(errorText(err, '確定できませんでした。もう一度お試しください。'))
+    } finally {
+      setConfirming(false)
+    }
+  }
+
+  const runSyncNow = async () => {
+    if (syncStarting || sync.applyRunning) return
+    setSyncStarting(true)
+    setNotice(null)
+    try {
+      await sync.startSyncNow()
+    } catch (err) {
+      const code = err instanceof Error ? err.message : ''
+      setNotice(SYNC_NOW_ERROR_TEXT[code] ?? errorText(err, '同期を始められませんでした。もう一度お試しください。'))
+    } finally {
+      setSyncStarting(false)
     }
   }
 
@@ -216,7 +257,22 @@ export function SalesforceSyncSettings({ spaceId, sfOrgId }: Props) {
               </p>
             )}
             <DryRunStatus run={sync.lastRun} stale={sync.stale} />
+            {canConfirmRun(sync.lastRun, sync.approval, Date.now()) && sync.lastRun && (
+              <ConfirmBox
+                intervalMinutes={sync.approval?.intervalMinutes ?? 15}
+                disabled={confirming || sync.saving || sync.saveError !== null}
+                onConfirm={() => runConfirm(sync.lastRun!.id)}
+              />
+            )}
           </div>
+
+          <SyncStatus
+            approval={sync.approval}
+            lastApply={sync.lastApply}
+            applyRunning={sync.applyRunning}
+            starting={syncStarting}
+            onSyncNow={runSyncNow}
+          />
         </>
       )}
     </div>
@@ -300,6 +356,101 @@ function DryResultView({ result, finishedAt }: { result: DryResult; finishedAt: 
             ))}
           </ul>
         </details>
+      )}
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 確定と同期（PR21b）。設計: .claude/handoffs/crm/pr21b-apply-design.md の 3・6・7
+// ---------------------------------------------------------------------------
+
+function ConfirmBox({ intervalMinutes, disabled, onConfirm }: { intervalMinutes: number; disabled: boolean; onConfirm: () => void }) {
+  return (
+    <div data-testid="crm-sf-confirm" className="mt-3 rounded-md border border-indigo-200 bg-indigo-50 px-3 py-2">
+      <p className="text-xs text-gray-700">
+        この予行の内容で確定すると、{intervalMinutes} 分ごとに Salesforce から取り込みます。取り込んだ行の選んだ項目は、TaskApp
+        では書き換えられなくなります（Salesforce で直してください）。
+      </p>
+      <button type="button" disabled={disabled} onClick={onConfirm} className={`mt-2 ${PRIMARY_BUTTON_CLASS}`}>
+        確定して同期を始める
+      </button>
+    </div>
+  )
+}
+
+function SyncStatus({
+  approval,
+  lastApply,
+  applyRunning,
+  starting,
+  onSyncNow,
+}: {
+  approval: SfApproval | null
+  lastApply: ReturnType<typeof useSfSync>['lastApply']
+  applyRunning: boolean
+  starting: boolean
+  onSyncNow: () => void
+}) {
+  const state = approval?.state ?? 'unconfirmed'
+  return (
+    <div className="mt-4 border-t border-gray-100 pt-3">
+      <h4 className="text-xs font-medium text-gray-900">同期</h4>
+      <div data-testid="crm-sf-sync-state" className="mt-1">
+        {state === 'confirmed' ? (
+          <div className="flex items-center gap-3">
+            <p className="text-xs text-gray-700">
+              {approval!.intervalMinutes} 分ごとに取り込んでいます
+              {approval!.approvedAt ? `（${formatDateTime(approval!.approvedAt)} に確定）` : ''}。設定を変えると同期が止まります。
+            </p>
+            <button type="button" disabled={starting || applyRunning} onClick={onSyncNow} className={`shrink-0 ${SMALL_BUTTON_CLASS}`}>
+              今すぐ同期
+            </button>
+          </div>
+        ) : state === 'paused' ? (
+          <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-gray-700">
+            同期は止まっています。予行を実行して、結果を確かめてから確定し直すと再開します。
+          </p>
+        ) : (
+          <p className="text-xs text-gray-500">まだ同期していません。予行を実行して、結果を確かめてから確定してください。</p>
+        )}
+      </div>
+      <ApplyStatus run={lastApply} running={applyRunning} />
+    </div>
+  )
+}
+
+function ApplyStatus({ run, running }: { run: ReturnType<typeof useSfSync>['lastApply']; running: boolean }) {
+  if (!run) return null
+  if (running) {
+    return (
+      <p data-testid="crm-sf-apply-running" role="status" className="mt-2 rounded-md border border-gray-200 bg-gray-50 px-3 py-2 text-xs text-gray-700">
+        Salesforce から取り込んでいます。
+      </p>
+    )
+  }
+  const counts = run.state === 'done' ? parseApplyCounts(run.counts) : null
+  if (!counts) {
+    const reason = run.state === 'abandoned' || run.state === 'queued' || run.state === 'running' ? 'heartbeat_lost' : run.stop_reason
+    return (
+      <p data-testid="crm-sf-apply-stopped" className="mt-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-gray-700">
+        {run.state === 'done' ? '前回の同期の結果を読み取れませんでした。' : applyStopReasonText(reason)}
+      </p>
+    )
+  }
+  const skipped = counts.idConflict + counts.otherOrg + counts.invalid + counts.unconvertible
+  return (
+    <div data-testid="crm-sf-apply-result" className="mt-2 rounded-md border border-gray-200 px-3 py-2">
+      <p className="text-xs text-gray-500">前回の同期{run.finished_at ? `（${formatDateTime(run.finished_at)}）` : ''}</p>
+      <p className="text-xs text-gray-700">
+        作った {num(counts.created)} 件・書き換えた {num(counts.updated)} 件・変わらない {num(counts.unchanged)} 件
+      </p>
+      {(counts.pendingRefs > 0 || skipped > 0) && (
+        <p className="text-xs text-gray-500">
+          {counts.pendingRefs > 0 ? `親の取引先を待っている ${num(counts.pendingRefs)} 件（次回以降につなぎます）` : ''}
+          {counts.pendingRefs > 0 && skipped > 0 ? '・' : ''}
+          {skipped > 0 ? `取り込めなかった ${num(skipped)} 件（Salesforce で値を直すと、次の同期で取り込みます）` : ''}
+        </p>
       )}
     </div>
   )

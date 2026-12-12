@@ -23,12 +23,16 @@ const catalogResponse = {
   },
 }
 
-type Db = { settings: Record<string, unknown> | null; run: Record<string, unknown> | null }
+type Db = { settings: Record<string, unknown> | null; run: Record<string, unknown> | null; apply?: Record<string, unknown> | null }
 
 function setup(db: Db, fetchImpl: (path: string, body: Record<string, unknown>) => { status: number; json: unknown }) {
   const mock = makeSupabaseMock((call: RecordedCall) => {
     if (call.table === 'crm_sf_sync_settings') return { data: db.settings, error: null }
-    if (call.table === 'crm_sf_sync_runs') return { data: db.run ? [db.run] : [], error: null }
+    if (call.table === 'crm_sf_sync_runs') {
+      const mode = call.ops.find((o) => o.op === 'eq' && o.args[0] === 'mode')?.args[1]
+      const row = mode === 'apply' ? db.apply ?? null : db.run
+      return { data: row ? [row] : [], error: null }
+    }
     return { data: null, error: { code: 'unexpected' } }
   })
   mocks.client = mock.client
@@ -52,6 +56,8 @@ const okFetch = (path: string) => {
   if (path.endsWith('/fields')) return { status: 200, json: catalogResponse }
   if (path.endsWith('/sync-settings')) return { status: 200, json: { ok: true, reset: false } }
   if (path.endsWith('/dry-run')) return { status: 202, json: { runId: 'run-1' } }
+  if (path.endsWith('/confirm')) return { status: 200, json: { ok: true } }
+  if (path.endsWith('/sync-now')) return { status: 202, json: { runId: 'apply-1' } }
   return { status: 404, json: {} }
 }
 
@@ -99,7 +105,7 @@ describe('useSfSync の保存（保存ボタンなし・すぐ反映）', () => 
     await act(async () => {
       void result.current.saveSettings(next)
     })
-    expect(qc.getQueryData(crmQueryKeys.sfSyncSettings(SPACE))).toEqual(next)
+    expect(qc.getQueryData<{ view: unknown }>(crmQueryKeys.sfSyncSettings(SPACE))?.view).toEqual(next)
     await waitFor(() => expect(calls.some((c) => c.path.endsWith('/sync-settings'))).toBe(true))
     const sent = calls.find((c) => c.path.endsWith('/sync-settings'))!.body
     expect(sent).toMatchObject({ spaceId: SPACE, direction: 'import', objects: ['Account'] })
@@ -286,5 +292,126 @@ describe('useSfSync の予行', () => {
     const spy = vi.spyOn(qc, 'invalidateQueries')
     await expect(act(async () => result.current.startDryRun())).rejects.toThrow('already_running')
     expect(spy).toHaveBeenCalledWith({ queryKey: crmQueryKeys.sfSyncLastRun(SPACE, SF_ORG) })
+  })
+})
+
+const SAVED = { direction: 'import', objects: ['Account'], field_map: { Account: ['Name'] }, conflict_winner: 'salesforce' }
+const doneDry = (over: Record<string, unknown> = {}) => ({
+  id: 'dry-9', mode: 'dry', state: 'done', heartbeat_at: null, started_at: null, finished_at: null, stop_reason: null,
+  created_at: new Date().toISOString(),
+  counts: { sfTotal: 1, checked: 1, truncated: false, create: 1, rewrite: 0, csvRewrite: 0, same: 0, deleted: 0, unmappable: 0, ownerUnmapped: 0, unresolvedRefs: 0 },
+  ...over,
+})
+
+describe('useSfSync の確定の状態（PR21b）', () => {
+  it('設定の行から確定の状態を読む（確定した予行・時刻・止まった時刻・間隔）', async () => {
+    const { result, mock } = setup(
+      { settings: { ...SAVED, state: 'confirmed', approved_run_id: 'dry-1', approved_at: '2026-12-13T10:00:00+09:00', paused_at: null, sync_interval_minutes: 15 }, run: null },
+      okFetch,
+    )
+    await waitFor(() => expect(result.current.approval).not.toBeNull())
+    expect(result.current.approval).toMatchObject({ state: 'confirmed', approvedRunId: 'dry-1', intervalMinutes: 15 })
+    const settingsCall = mock.calls.find((c) => c.table === 'crm_sf_sync_settings')!
+    expect(String(opArgs(settingsCall, 'select')?.[0])).toContain('approved_run_id')
+  })
+
+  it('設定が未保存なら approval は null', async () => {
+    const { result } = setup({ settings: null, run: null }, okFetch)
+    await waitFor(() => expect(result.current.isPending).toBe(false))
+    expect(result.current.approval).toBeNull()
+  })
+
+  it('設定を変えた瞬間に「未確定」にする（サーバーも変えたら確定を外す）', async () => {
+    const { result } = setup({ settings: { ...SAVED, state: 'confirmed', approved_run_id: 'dry-1' }, run: null }, okFetch)
+    await waitFor(() => expect(result.current.approval?.state).toBe('confirmed'))
+    await act(async () => {
+      await result.current.saveSettings({ ...result.current.effective, fieldMap: { Account: ['Name', 'Phone'] } })
+    })
+    expect(result.current.approval).toMatchObject({ state: 'unconfirmed', approvedRunId: null })
+  })
+})
+
+describe('useSfSync の確定（PR21b）', () => {
+  it('予行の id を送って確定し、押した瞬間に「確定済み」にする', async () => {
+    // 本物ではサーバーが確定してから 200 を返す。読み直しで戻らないよう、確定後の行を真似る
+    const db: Db = { settings: { ...SAVED, state: 'unconfirmed' }, run: doneDry() }
+    const { result, calls } = setup(db, (p) => {
+      if (p.endsWith('/confirm')) db.settings = { ...SAVED, state: 'confirmed', approved_run_id: 'dry-9', approved_at: '2026-12-13T12:00:00+09:00' }
+      return okFetch(p)
+    })
+    await waitFor(() => expect(result.current.lastRun?.id).toBe('dry-9'))
+    await waitFor(() => expect(result.current.approval?.state).toBe('unconfirmed'))
+    await act(async () => {
+      await result.current.confirm('dry-9')
+    })
+    expect(calls.find((c) => c.path === '/api/crm/salesforce/confirm')?.body).toEqual({ spaceId: SPACE, runId: 'dry-9' })
+    await waitFor(() => expect(result.current.approval).toMatchObject({ state: 'confirmed', approvedRunId: 'dry-9' }))
+  })
+
+  it('断られたら理由を例外で返し、設定を読み直す', async () => {
+    const { result, qc } = setup({ settings: { ...SAVED, state: 'unconfirmed' }, run: doneDry() }, (p) =>
+      p.endsWith('/confirm') ? { status: 409, json: { error: 'not_confirmable' } } : okFetch(p),
+    )
+    await waitFor(() => expect(result.current.approval).not.toBeNull())
+    const spy = vi.spyOn(qc, 'invalidateQueries')
+    await expect(act(async () => result.current.confirm('dry-9'))).rejects.toThrow('not_confirmable')
+    expect(spy).toHaveBeenCalledWith({ queryKey: crmQueryKeys.sfSyncSettings(SPACE) })
+  })
+})
+
+describe('useSfSync の今すぐ同期と最後の同期（PR21b）', () => {
+  it('最後の同期は mode=apply を、いまの組織で絞って読む', async () => {
+    const apply = { id: 'a1', mode: 'apply', state: 'done', heartbeat_at: null, started_at: null, finished_at: null, counts: { created: 1, updated: 0, unchanged: 0 }, stop_reason: null, created_at: 'x' }
+    const { result, mock } = setup({ settings: { ...SAVED, state: 'confirmed' }, run: doneDry(), apply }, okFetch)
+    await waitFor(() => expect(result.current.lastApply?.id).toBe('a1'))
+    expect(result.current.lastRun?.id).toBe('dry-9')
+    const applyCall = mock.calls.find((c) => c.table === 'crm_sf_sync_runs' && c.ops.some((o) => o.op === 'eq' && o.args[1] === 'apply'))!
+    const eqs = applyCall.ops.filter((o) => o.op === 'eq').map((o) => o.args)
+    expect(eqs).toContainEqual(['sf_org_id', SF_ORG])
+    expect(eqs).toContainEqual(['space_id', SPACE])
+  })
+
+  it('押すと sync-now を呼び、押した瞬間に「待っている」を出す', async () => {
+    const db: Db = { settings: { ...SAVED, state: 'confirmed' }, run: null, apply: null }
+    const { result, calls, qc } = setup(db, (p) => {
+      if (p.endsWith('/sync-now')) db.apply = { id: 'apply-1', mode: 'apply', state: 'queued', counts: {}, stop_reason: null, created_at: 'x', started_at: null, finished_at: null, heartbeat_at: null }
+      return okFetch(p)
+    })
+    await waitFor(() => expect(result.current.approval?.state).toBe('confirmed'))
+    await act(async () => {
+      await result.current.startSyncNow()
+    })
+    expect(calls.find((c) => c.path === '/api/crm/salesforce/sync-now')?.body).toEqual({ spaceId: SPACE })
+    expect(qc.getQueryData<{ id: string; state: string }>(crmQueryKeys.sfSyncLastApply(SPACE, SF_ORG))).toMatchObject({ id: 'apply-1', state: 'queued' })
+    await waitFor(() => expect(result.current.applyRunning).toBe(true))
+  })
+
+  it('すでに実行中（409）は例外で返し、最後の同期を読み直す', async () => {
+    const { result, qc } = setup({ settings: { ...SAVED, state: 'confirmed' }, run: null }, (p) =>
+      p.endsWith('/sync-now') ? { status: 409, json: { error: 'already_running' } } : okFetch(p),
+    )
+    await waitFor(() => expect(result.current.approval).not.toBeNull())
+    const spy = vi.spyOn(qc, 'invalidateQueries')
+    await expect(act(async () => result.current.startSyncNow())).rejects.toThrow('already_running')
+    expect(spy).toHaveBeenCalledWith({ queryKey: crmQueryKeys.sfSyncLastApply(SPACE, SF_ORG) })
+  })
+
+  it('同期が動いている間に終わったら、設定（止まったかどうか）を読み直す', async () => {
+    const db: Db = {
+      settings: { ...SAVED, state: 'confirmed' },
+      run: null,
+      apply: { id: 'a1', mode: 'apply', state: 'running', heartbeat_at: new Date().toISOString(), counts: {}, stop_reason: null, created_at: 'x', started_at: null, finished_at: null },
+    }
+    const { result, qc } = setup(db, okFetch)
+    await waitFor(() => expect(result.current.applyRunning).toBe(true))
+    const spy = vi.spyOn(qc, 'invalidateQueries')
+    db.apply = { ...db.apply!, state: 'stopped', stop_reason: 'safety_valve' }
+    db.settings = { ...SAVED, state: 'paused', paused_at: '2026-12-13T10:00:00+09:00' }
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: crmQueryKeys.sfSyncLastApply(SPACE, SF_ORG) })
+    })
+    await waitFor(() => expect(result.current.applyRunning).toBe(false))
+    await waitFor(() => expect(spy).toHaveBeenCalledWith({ queryKey: crmQueryKeys.sfSyncSettings(SPACE) }))
+    await waitFor(() => expect(result.current.approval?.state).toBe('paused'))
   })
 })

@@ -133,9 +133,11 @@ export const crmQueryKeys = {
   /** space の Salesforce 接続（秘密でない列だけ。無ければ null）。形が変わったら末尾の版を上げる */
   sfConnection: (spaceId: string) => ['crm', 'sf-connection', spaceId, 'v1'] as const,
   /** space の Salesforce 同期の設定（無ければ null）。形が変わったら末尾の版を上げる */
-  sfSyncSettings: (spaceId: string) => ['crm', 'sf-sync-settings', spaceId, 'v1'] as const,
+  sfSyncSettings: (spaceId: string) => ['crm', 'sf-sync-settings', spaceId, 'v2'] as const,
   /** space の最後の予行の記録（無ければ null）。いまの接続の組織（sf_org_id）で絞るので、組織ごとに別の入れ物にする */
   sfSyncLastRun: (spaceId: string, sfOrgId: string) => ['crm', 'sf-sync-last-run', spaceId, sfOrgId, 'v1'] as const,
+  /** space の最後の同期（書き込み）の記録（無ければ null）。予行と同じく組織ごとに別の入れ物にする */
+  sfSyncLastApply: (spaceId: string, sfOrgId: string) => ['crm', 'sf-sync-last-apply', spaceId, sfOrgId, 'v1'] as const,
   /** Salesforce の項目一覧（API ルートの結果）。つなぎ直して組織（sf_org_id）が変わったら別の入れ物にする */
   sfFields: (spaceId: string, sfOrgId: string) => ['crm', 'sf-fields', spaceId, sfOrgId, 'v1'] as const,
   /** space のリード（すべて）のキーの先頭。未変換と取引開始済みの両方をまとめて無効にするときに使う */
