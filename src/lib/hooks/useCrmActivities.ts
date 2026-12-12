@@ -420,7 +420,8 @@ export function useCrmActivities({
           // 読み込み済みの顔で残らないように。取り直しの間は読み込み中、失敗すれば読み込みの失敗になる）
           void queryClient.resetQueries({ queryKey, exact: true })
         } else {
-          patchList((rows) => rows.filter((r) => r.id !== id))
+          // 一覧が無い（別の作成の失敗で、読み込む前に戻した）なら作らない。空の一覧を読み込み済みの顔で出さないため
+          queryClient.setQueryData<CrmActivity[]>(queryKey, (old) => (old ? old.filter((r) => r.id !== id) : old))
         }
         if (neverLoaded.open) void markListStale({ all: false, open: true })
         const fallback = sobject === 'Task' ? 'ToDo を作れませんでした' : '行動を作れませんでした'
@@ -433,7 +434,10 @@ export function useCrmActivities({
       const adoptStatus = sobject === 'Task' && !chosenStatus && serverStatus !== undefined
       replaceRow(id, (r) => ({ ...r, ...serverOwned, ...(adoptStatus && r.status === optimistic.status ? { status: serverStatus } : {}) }))
       // 保存した行が全件の一覧に無い（別の作成の失敗で、最初の読み込みからやり直した）なら、全件も取り直す
+      // 一覧がまだ無いときの取得は、通信中のものに相乗りする（その取得は保存の前に読んでいるかもしれない）ので、
+      // 止めてから取り直す
       const inAll = queryClient.getQueryData<CrmActivity[]>(queryKey)?.some((r) => r.id === id) ?? false
+      if (!inAll) await queryClient.cancelQueries({ queryKey, exact: true })
       void markListStale(inAll ? neverLoaded : { ...neverLoaded, all: true })
       return { ...optimistic, ...serverOwned, ...(adoptStatus ? { status: serverStatus } : {}) }
     },

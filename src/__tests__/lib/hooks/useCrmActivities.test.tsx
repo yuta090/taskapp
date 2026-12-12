@@ -666,6 +666,76 @@ describe('useCrmActivities — 未完了の ToDo の別の読み込み', () => {
     await waitFor(() => expect(result.current.activities.map((a) => a.subject)).toContain('B'))
   })
 
+  // A・B を続けて作り、A の失敗で始まった取り直しの途中で B を終わらせる。
+  // insert の 1 件目（A）・2 件目（B）と、全件の取得の 2 回目（取り直し）を、それぞれ待たせる
+  function setupTwoCreatesDuringFirstLoad() {
+    const state = { listCalls: 0, inserts: 0, bSaved: false }
+    const aInsert = deferred()
+    const bInsert = deferred()
+    const refetch = deferred()
+    setup((call) => {
+      if (hasOp(call, 'insert')) {
+        state.inserts += 1
+        return state.inserts === 1 ? aInsert.promise : bInsert.promise
+      }
+      if (isOpenQuery(call)) return { data: [], error: null }
+      state.listCalls += 1
+      if (state.listCalls === 1) return new Promise(() => {})
+      if (state.listCalls === 2) return refetch.promise
+      return { data: state.bSaved ? [act1({ id: 'b', subject: 'B' })] : [], error: null }
+    })
+    return { state, aInsert, bInsert, refetch }
+  }
+
+  async function startAThenB(result: { current: ReturnType<typeof useCrmActivities> }) {
+    let a: Promise<CrmActivity> | undefined
+    let b: Promise<CrmActivity> | undefined
+    act(() => {
+      a = result.current.createTodo({ subject: 'A' })
+      a.catch(() => {})
+    })
+    await waitFor(() => expect(result.current.activities.map((r) => r.subject)).toEqual(['A']))
+    act(() => {
+      b = result.current.createTodo({ subject: 'B' })
+      b.catch(() => {})
+    })
+    await waitFor(() => expect(result.current.activities.map((r) => r.subject)).toEqual(['B', 'A']))
+    return { a: a!, b: b! }
+  }
+
+  it('A の失敗で始まった取り直しが B の保存前の一覧を読んでいても、B が保存できたら取り直して一覧に出す', async () => {
+    const { state, aInsert, bInsert, refetch } = setupTwoCreatesDuringFirstLoad()
+    const { result } = render(newClient())
+    await waitFor(() => expect(state.listCalls).toBe(1))
+    const { a, b } = await startAThenB(result)
+
+    aInsert.resolve({ data: null, error: new Error('rls') })
+    await act(async () => { await expect(a).rejects.toThrow('rls') })
+    await waitFor(() => expect(state.listCalls).toBe(2))
+    // 取り直しは B の保存前に一覧を読んだ。その返事が来る前に B が保存できる
+    state.bSaved = true
+    bInsert.resolve({ data: act1({ id: 'b', subject: 'B' }), error: null })
+    await act(async () => { await b })
+    refetch.resolve({ data: [], error: null })
+    await waitFor(() => expect(result.current.activities.map((r) => r.subject)).toContain('B'))
+  })
+
+  it('A の失敗で始まった取り直しの途中で B も失敗したら、読み込み中のまま（空の一覧を出さない）。取り直しが失敗したら読み込みの失敗', async () => {
+    const { state, aInsert, bInsert, refetch } = setupTwoCreatesDuringFirstLoad()
+    const { result } = render(newClient())
+    await waitFor(() => expect(state.listCalls).toBe(1))
+    const { a, b } = await startAThenB(result)
+
+    aInsert.resolve({ data: null, error: new Error('rls') })
+    await act(async () => { await expect(a).rejects.toThrow('rls') })
+    await waitFor(() => expect(state.listCalls).toBe(2))
+    bInsert.resolve({ data: null, error: new Error('rls') })
+    await act(async () => { await expect(b).rejects.toThrow('rls') })
+    expect(result.current.isPending).toBe(true)
+    refetch.resolve({ data: null, error: new Error('network') })
+    await waitFor(() => expect(result.current.isLoadingError).toBe(true))
+  })
+
   it('完了にすると未完了の一覧から外れ、失敗したら戻る。完了から戻すと未完了の一覧へ入る', async () => {
     const d = deferred()
     setup((call) => {
