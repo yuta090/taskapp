@@ -751,6 +751,47 @@ describe('useCrmActivities — 未完了の ToDo の別の読み込み', () => {
     await waitFor(() => expect(result.current.openActivities.map((r) => r.subject)).toContain('B'))
   })
 
+  it('一覧に仮に出ている B の保存中に、保存前を読む取り直しが走っていたら、B の保存後に取り直して B を残す', async () => {
+    const state = { openCalls: 0, listCalls: 0, bSaved: false }
+    const bInsert = deferred()
+    const openRefetch = deferred()
+    const listRefetch = deferred()
+    setup((call) => {
+      if (hasOp(call, 'insert')) return bInsert.promise
+      const saved = state.bSaved ? [act1({ id: 'b', subject: 'B' })] : []
+      if (isOpenQuery(call)) {
+        state.openCalls += 1
+        return state.openCalls === 2 ? openRefetch.promise : { data: saved, error: null }
+      }
+      state.listCalls += 1
+      return state.listCalls === 2 ? listRefetch.promise : { data: saved, error: null }
+    })
+    const qc = newClient()
+    const { result } = renderWithOpen(qc)
+    await waitFor(() => expect(result.current.isPending || result.current.openPending).toBe(false))
+    let b: Promise<CrmActivity> | undefined
+    act(() => {
+      b = result.current.createTodo({ subject: 'B' })
+      b.catch(() => {})
+    })
+    await waitFor(() => expect(result.current.openActivities.map((r) => r.subject)).toEqual(['B']))
+    // B の保存前に、両方の一覧の取り直しが始まる（別の作成の失敗・画面へ戻ったときなど）
+    act(() => {
+      void qc.invalidateQueries({ queryKey: crmQueryKeys.openActivities(SPACE) })
+      void qc.invalidateQueries({ queryKey: crmQueryKeys.activities(SPACE), exact: true })
+    })
+    await waitFor(() => expect(state.openCalls).toBe(2))
+    await waitFor(() => expect(state.listCalls).toBe(2))
+    state.bSaved = true
+    bInsert.resolve({ data: act1({ id: 'b', subject: 'B' }), error: null })
+    await act(async () => { await b })
+    openRefetch.resolve({ data: [], error: null })
+    listRefetch.resolve({ data: [], error: null })
+    await waitFor(() => expect(state.openCalls).toBeGreaterThanOrEqual(3))
+    await waitFor(() => expect(result.current.openActivities.map((r) => r.subject)).toEqual(['B']))
+    await waitFor(() => expect(result.current.activities.map((r) => r.subject)).toEqual(['B']))
+  })
+
   it('A の失敗で始まった取り直しの途中で B も失敗したら、読み込み中のまま（空の一覧を出さない）。取り直しが失敗したら読み込みの失敗', async () => {
     const { state, aInsert, bInsert, refetch } = setupTwoCreatesDuringFirstLoad()
     const { result } = render(newClient())

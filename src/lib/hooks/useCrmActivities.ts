@@ -436,16 +436,20 @@ export function useCrmActivities({
       const saved: CrmActivity = { ...optimistic, ...serverOwned, ...(adoptStatus ? { status: serverStatus } : {}) }
       // 保存した行が一覧に無い（別の作成の失敗で、最初の読み込みからやり直した）なら、その一覧も取り直す。
       // 一覧がまだ無いときの取得は、通信中のものに相乗りする（その取得は保存の前に読んでいるかもしれない）ので、
-      // 止めてから取り直す。未完了の一覧も同じ
-      const inAll = queryClient.getQueryData<CrmActivity[]>(queryKey)?.some((r) => r.id === id) ?? false
-      const inOpen =
-        !isOpenTask(saved) ||
-        (queryClient.getQueryData<OpenActivitiesData>(openKey)?.rows.some((r) => r.id === id) ?? false)
+      // 止めてから取り直す。未完了の一覧も同じ。
+      // 一覧に行があっても、取得が通信中なら保存の前に読んだ結果で行を消すかもしれないので、同じく止めて取り直す
+      const fetching = (key: readonly unknown[]) => queryClient.getQueryState(key)?.fetchStatus === 'fetching'
+      const redoAll =
+        fetching(queryKey) || !(queryClient.getQueryData<CrmActivity[]>(queryKey)?.some((r) => r.id === id) ?? false)
+      const redoOpen =
+        isOpenTask(saved) &&
+        (fetching(openKey) ||
+          !(queryClient.getQueryData<OpenActivitiesData>(openKey)?.rows.some((r) => r.id === id) ?? false))
       await Promise.all([
-        inAll ? undefined : queryClient.cancelQueries({ queryKey, exact: true }),
-        inOpen ? undefined : queryClient.cancelQueries({ queryKey: openKey, exact: true }),
+        redoAll ? queryClient.cancelQueries({ queryKey, exact: true }) : undefined,
+        redoOpen ? queryClient.cancelQueries({ queryKey: openKey, exact: true }) : undefined,
       ])
-      void markListStale({ all: neverLoaded.all || !inAll, open: neverLoaded.open || !inOpen })
+      void markListStale({ all: neverLoaded.all || redoAll, open: neverLoaded.open || redoOpen })
       return saved
     },
     // queryKey は spaceId から決まる
