@@ -144,6 +144,45 @@ describe('runDryRun', () => {
     expect(repo.loadLinkedLocalIds).toHaveBeenCalledWith(SPACE, SF_ORG, 'Contact')
   })
 
+  describe('参照先の取引先の候補は、本番（crm_sf_apply）と同じ', () => {
+    // 責任者だけを予行する。取引先 la1 は SF の取引先 acct(2) と同じ sf_id を持つ（CSV で入れた行）
+    const contactOnly = { loadSettings: vi.fn(async () => settings({ objects: ['Contact'] })) }
+    const localAcct2 = vi.fn(async (_s: string, sobject: string) =>
+      sobject === 'Account' ? [{ id: 'la1', sf_id: acct(2), custom_fields: {}, name: 'CSV の会社', industry: null, owner_id: null }] : [],
+    )
+
+    it('links に結ばれていない取引先（CSV で sf_id を入れただけ）は、参照先に使わない（未解決として数える）', async () => {
+      const { repo, finished } = fakeRepo({ ...contactOnly, loadLocalRows: localAcct2 })
+      await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+      expect(finished[0].counts).toMatchObject({ unresolvedRefs: 1 })
+    })
+
+    it('同じ SF 組織の links に結ばれた取引先は、参照先に使う', async () => {
+      const { repo, finished } = fakeRepo({ ...contactOnly, loadLocalRows: localAcct2, loadLinkedLocalIds: vi.fn(async () => new Set(['la1'])) })
+      await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+      expect(finished[0].counts).toMatchObject({ unresolvedRefs: 0 })
+    })
+
+    it('SF 側で削除された印のある links の取引先も、本番と同じく参照先に使う（参照の候補は includeDeleted で読む）', async () => {
+      const loadLinkedLocalIds = vi.fn(async (_s: string, _o: string, _x: string, opts?: { includeDeleted?: boolean }) =>
+        opts?.includeDeleted ? new Set(['la1']) : new Set<string>(),
+      )
+      const { repo, finished } = fakeRepo({ ...contactOnly, loadLocalRows: localAcct2, loadLinkedLocalIds })
+      await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+      expect(finished[0].counts).toMatchObject({ unresolvedRefs: 0 })
+      expect(loadLinkedLocalIds).toHaveBeenCalledWith(SPACE, SF_ORG, 'Account', { includeDeleted: true })
+    })
+
+    it('今回届く取引先は、同じ sf_id の未リンク行があっても参照先に使う（本番はその行に結んで書く）', async () => {
+      const { repo, finished } = fakeRepo({
+        loadSettings: vi.fn(async () => settings()),
+        loadLocalRows: localAcct2,
+      })
+      await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+      expect(finished[0].counts).toMatchObject({ unresolvedRefs: 0 })
+    })
+  })
+
   it('links に無い（CSV で入れた）行は csvRewrite に数える', async () => {
     const { repo, finished } = fakeRepo()
     await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
@@ -554,6 +593,15 @@ describe('supabaseDryRunRepo', () => {
     expect(eqs).toContainEqual(['sf_org_id', SF_ORG])
     expect(eqs).toContainEqual(['sobject', 'Contact'])
     expect(eqs).toContainEqual(['sf_deleted', false])
+  })
+
+  it('includeDeleted を付けると、削除の印のある links も読む（sf_deleted で絞らない）', async () => {
+    const { db, ops } = spyDb({ crm_sf_links: [{ local_id: 'l1' }] })
+    const out = await supabaseDryRunRepo(db as never).loadLinkedLocalIds(SPACE, SF_ORG, 'Account', { includeDeleted: true })
+    expect([...out]).toEqual(['l1'])
+    const eqs = ops.filter((o) => o.table === 'crm_sf_links' && o.op === 'eq').map((o) => o.args)
+    expect(eqs).toContainEqual(['sobject', 'Account'])
+    expect(eqs.some((a) => a[0] === 'sf_deleted')).toBe(false)
   })
 
   it('完了のとき resolved_map と logic_version も run の update に入れる', async () => {

@@ -55,7 +55,7 @@ export interface DryRunRepo {
   loadCustomDefs(spaceId: string, sobject: SyncObject): Promise<CustomFieldDefRow[]>
   loadLocalRows(spaceId: string, sobject: SyncObject, columns: readonly string[]): Promise<LocalRow[]>
   /** いまの組織で結ばれている（削除されていない）行の local_id。「CSV で入れた行」と区別するために読む */
-  loadLinkedLocalIds(spaceId: string, sfOrgId: string, sobject: SyncObject): Promise<Set<string>>
+  loadLinkedLocalIds(spaceId: string, sfOrgId: string, sobject: SyncObject, opts?: { includeDeleted?: boolean }): Promise<Set<string>>
   /** 担当者の自動対応用。メールはメモリの中だけで使う */
   loadMemberEmails(spaceId: string): Promise<MemberEmail[]>
 }
@@ -217,16 +217,17 @@ async function execute(
   await verifyConnection()
   await beat()
 
-  // 参照の先になる取引先（責任者だけを選んでも、取引先の結びを調べるために読む）
+  // 参照の先になる取引先（責任者だけを選んでも、取引先の結びを調べるために読む）。
+  // 本番（crm_sf_apply）と同じ候補にする: 同じ SF 組織の crm_sf_links に結ばれた取引先（削除の印があっても）と、今回届く取引先だけ。
+  // CSV で sf_id を入れただけの未リンクの行は、届いたときに本番がその行に結ぶので、「今回届く取引先」の側で数える
   const localAccounts = await repo.loadLocalRows(spaceId, 'Account', localColumns(plansByObject.Account ?? []))
-  const accountIndex = new Map<string, string | null>()
-  for (const row of localAccounts) {
-    const id18 = normalizeObjectSfId('Account', row.sf_id)
-    if (!id18) continue
-    accountIndex.set(id18, accountIndex.has(id18) ? null : row.id)
-  }
+  const refLinkedIds = await repo.loadLinkedLocalIds(spaceId, sfOrgId, 'Account', { includeDeleted: true })
   const refsLocal = new Map<string, string>()
-  for (const [k, v] of accountIndex) if (v) refsLocal.set(k, v)
+  for (const row of localAccounts) {
+    if (!refLinkedIds.has(row.id)) continue
+    const id18 = normalizeObjectSfId('Account', row.sf_id)
+    if (id18) refsLocal.set(id18, row.id)
+  }
 
   const diffs: Partial<Record<SyncObject, ObjectDiff>> = {}
   let incomingAccounts = new Set<string>()
@@ -250,7 +251,7 @@ async function execute(
         read.records
           .filter((r) => r.IsDeleted !== true)
           .map((r) => normalizeObjectSfId('Account', r.Id))
-          .filter((id): id is string => id !== null && !refsLocal.has(id) && !accountIndex.has(id)),
+          .filter((id): id is string => id !== null && !refsLocal.has(id)),
       )
     }
     diffs[o] = diffObject({
@@ -349,18 +350,12 @@ export function supabaseDryRunRepo(db: SupabaseClient): DryRunRepo {
       if (error) throw new Error('load_defs_failed')
       return (data ?? []) as CustomFieldDefRow[]
     },
-    async loadLinkedLocalIds(spaceId, sfOrgId, sobject) {
+    async loadLinkedLocalIds(spaceId, sfOrgId, sobject, opts) {
       const out = new Set<string>()
       for (let from = 0; from < MAX_LOCAL_ROWS; from += PAGE) {
-        const { data, error } = await db
-          .from('crm_sf_links')
-          .select('local_id')
-          .eq('space_id', spaceId)
-          .eq('sf_org_id', sfOrgId)
-          .eq('sobject', sobject)
-          .eq('sf_deleted', false)
-          .order('local_id', { ascending: true })
-          .range(from, from + PAGE - 1)
+        let q = db.from('crm_sf_links').select('local_id').eq('space_id', spaceId).eq('sf_org_id', sfOrgId).eq('sobject', sobject)
+        if (!opts?.includeDeleted) q = q.eq('sf_deleted', false)
+        const { data, error } = await q.order('local_id', { ascending: true }).range(from, from + PAGE - 1)
         if (error) throw new Error('load_links_failed')
         const rows = (data ?? []) as Array<{ local_id: string }>
         for (const r of rows) out.add(r.local_id)
