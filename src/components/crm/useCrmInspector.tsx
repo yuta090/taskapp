@@ -194,7 +194,8 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
     withOpen: shownKinds.has('activity'),
   })
   // 作った活動。全件の一覧が読めていない間（読み込み中・取り直しの失敗）は、一覧に無くてもこれで開く
-  // （作った直後に右のパネルが消えて、保存できたかが分からなくなるのを防ぐ）
+  // （作った直後に右のパネルが消えて、保存できたかが分からなくなるのを防ぐ）。
+  // 直す・消すは一覧の行を元に書くので、このときは読むだけにする
   const [createdActivity, setCreatedActivity] = useState<CrmActivity | null>(null)
   const { statuses: taskStatuses, statusLabels: taskStatusLabels } = useCrmTaskStatuses({ spaceId, enabled: needActivities })
   const { owners } = useCrmOwners({ spaceId, orgId, meId })
@@ -522,10 +523,9 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
 
     if (current.kind === 'activity') {
       const listUnreliable = activitiesPending || activitiesLoadingError
-      const activity =
-        activities.find((a) => a.id === current.id) ??
-        openActivities.find((a) => a.id === current.id) ??
-        (listUnreliable && createdActivity?.id === current.id ? createdActivity : undefined)
+      const listed = activities.find((a) => a.id === current.id) ?? openActivities.find((a) => a.id === current.id)
+      const activity = listed ?? (listUnreliable && createdActivity?.id === current.id ? createdActivity : undefined)
+      const canEditActivity = canWrite && listed !== undefined
       if (!activity) {
         setInspector(null)
         return
@@ -547,15 +547,13 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
           owners={owners}
           related={related}
           customFieldsSection={activity.sobject === 'Task' ? customFieldsSectionFor('Task', id, activity.custom_fields) : undefined}
-          canEdit={canWrite}
-          canDelete={canWrite}
+          canEdit={canEditActivity}
+          canDelete={canEditActivity}
           back={backProp}
           onOpenRelated={(target) => go(target)}
           onUpdate={async (patch: CrmActivityUpdate) => {
             try {
               await updateActivity(id, patch)
-              // 一覧に無い作った活動は、ここで直した中身を持つ（一覧が書き換わらないため）
-              setCreatedActivity((c) => (c?.id === id ? ({ ...c, ...patch } as CrmActivity) : c))
             } catch (err) {
               toast.error(errorText(err, '保存できませんでした'))
               return
@@ -580,7 +578,6 @@ export function useCrmInspector({ orgId, spaceId, selection: selectionProp, onCl
           onDelete={async () => {
             try {
               await deleteActivity(id)
-              setCreatedActivity((c) => (c?.id === id ? null : c))
               afterDelete()
             } catch (err) {
               toast.error(errorText(err, '削除できませんでした'))

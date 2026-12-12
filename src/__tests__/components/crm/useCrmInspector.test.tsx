@@ -58,7 +58,11 @@ vi.mock('@/components/crm/OpportunityInspector', () => ({
 vi.mock('@/components/crm/ContactInspector', () => ({ ContactInspector: () => null }))
 vi.mock('@/components/crm/LeadInspector', () => ({ LeadInspector: () => null }))
 vi.mock('@/components/crm/ActivityInspector', () => ({
-  ActivityInspector: (p: { activity: { subject: string } }) => <div data-testid="activity-inspector">{p.activity.subject}</div>,
+  ActivityInspector: (p: { activity: { subject: string }; canEdit: boolean; canDelete: boolean }) => (
+    <div data-testid="activity-inspector" data-can-edit={String(p.canEdit)} data-can-delete={String(p.canDelete)}>
+      {p.activity.subject}
+    </div>
+  ),
 }))
 vi.mock('@/components/crm/offerNextTodo', () => ({ offerNextTodo: vi.fn() }))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
@@ -448,6 +452,10 @@ describe('useCrmInspector — 作った活動を開く', () => {
     await act(async () => {
       await section.onCreateEvent('打合せ')
     })
-    expect(await screen.findByTestId('activity-inspector')).toHaveTextContent('打合せ')
+    const pane = await screen.findByTestId('activity-inspector')
+    expect(pane).toHaveTextContent('打合せ')
+    // 一覧に無い行は直しても DB へ送られない（updateActivity は一覧の行を元に書く）ので、読むだけにする
+    expect(pane).toHaveAttribute('data-can-edit', 'false')
+    expect(pane).toHaveAttribute('data-can-delete', 'false')
   })
 })
