@@ -12,7 +12,7 @@ import { createClient } from '@/lib/supabase/server'
 import { mfaGuardResponse } from '@/lib/auth/apiMfaGuard'
 import { checkSfPermission, isSameOrigin, readSfConfig, type SfConfig } from '@/lib/crm/sf/routeConfig'
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /** 応答は常に no-store（接続の状態・設定を共有キャッシュに残さない） */
 export function sfJson(body: unknown, status = 200): NextResponse {

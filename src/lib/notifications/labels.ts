@@ -93,6 +93,10 @@ export const NOTIFICATION_TYPE_META: Readonly<Record<string, NotificationTypeMet
     label: 'Salesforce の再接続',
     description: 'Salesforce との接続が切れ、再接続が必要になった通知',
   },
+  crm_sf_sync_stopped: {
+    label: 'Salesforce の取り込み停止',
+    description: 'Salesforce からの取り込みが止まり、予行のやり直しと再確定が必要になった通知',
+  },
   file_uploaded: {
     label: 'ファイル',
     description: 'タスクにファイルが追加された通知',

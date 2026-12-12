@@ -73,7 +73,8 @@ export type ObjectDiff = {
   samples: DiffSample[]
 }
 
-type Converted = { ok: true; skip?: boolean; value: unknown } | { ok: false; reason: SampleReason }
+/** 値の変換結果。同期（sync.ts）の書き込みの行も、予行の比べ方と同じ変換を使う */
+export type Converted = { ok: true; skip?: boolean; value: unknown } | { ok: false; reason: SampleReason }
 
 const TEXT_LIMITS: Readonly<Record<string, number>> = { name: 255, last_name: 80, description: 32000 }
 const REQUIRED_COLUMNS = new Set(['name', 'last_name'])
@@ -85,7 +86,7 @@ function toText(v: unknown): string | null {
   return typeof v === 'string' ? v : String(v)
 }
 
-function convertColumn(plan: FieldPlan, raw: unknown): Converted {
+export function convertColumn(plan: FieldPlan, raw: unknown): Converted {
   if (isEmpty(raw)) return REQUIRED_COLUMNS.has(plan.column) ? { ok: false, reason: 'required_empty' } : { ok: true, value: null }
   switch (plan.type) {
     case 'number': {
@@ -112,7 +113,7 @@ function convertColumn(plan: FieldPlan, raw: unknown): Converted {
   }
 }
 
-function convertCustom(plan: FieldPlan, raw: unknown): Converted {
+export function convertCustom(plan: FieldPlan, raw: unknown): Converted {
   const def = plan.def
   if (!def) return { ok: false, reason: 'invalid_value' }
   if (isEmpty(raw)) return { ok: true, value: null }

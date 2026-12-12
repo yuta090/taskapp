@@ -3,7 +3,8 @@
  *
  * - 接続先は `parseInstanceUrl` で SF のホストの形を確かめてから使う（トークンを他所へ送らない）。
  * - 3xx は追わない（redirect: 'manual'）。時間切れ・キャッシュ無し。
- * - SOQL は、API 名の形（英数字と _）と確かめた名前だけで組む。値の埋め込みはしない。
+ * - SOQL は、API 名の形（英数字と _）と確かめた名前だけで組む。値の埋め込みは、同期の読み取りの 2 つだけ
+ *   （カーソルの日時 = SF が返した形を通ったもの・ID = 15 / 18 桁の英数字）。
  * - トークンはヘッダーにだけ入れ、URL・エラー文・ログに出さない。
  */
 import { parseInstanceUrl } from '@/lib/crm/sf/loginHost'
@@ -119,20 +120,70 @@ export async function countRecords(deps: SfRestDeps, conn: SfRestConn, sobject: 
   return body.totalSize
 }
 
-/** SOQL を組む。名前は API 名の形だけ。Id・IsDeleted・SystemModstamp は常に読み、IsDeleted = false で絞る */
-export function buildSelectSoql(sobject: string, fields: readonly string[], opts: { limit: number }): string {
-  assertApiName(sobject)
+/** SELECT の項目の並び。名前は API 名の形だけ。必ず読む項目を先に置き、大文字小文字を除いた重複を落とす */
+function selectList(required: readonly string[], fields: readonly string[]): string {
   const seen = new Set<string>()
   const list: string[] = []
-  for (const name of ['Id', 'IsDeleted', 'SystemModstamp', ...fields]) {
+  for (const name of [...required, ...fields]) {
     assertApiName(name)
     const key = name.toLowerCase()
     if (seen.has(key)) continue
     seen.add(key)
     list.push(key === 'id' ? 'Id' : name)
   }
-  const limit = Math.min(MAX_LIMIT, Math.max(1, Math.floor(opts.limit)))
-  return `SELECT ${list.join(', ')} FROM ${sobject} ${NOT_DELETED} ORDER BY SystemModstamp ASC, Id ASC LIMIT ${limit}`
+  return list.join(', ')
+}
+
+const clampLimit = (n: number) => Math.min(MAX_LIMIT, Math.max(1, Math.floor(n)))
+
+/** SOQL を組む。名前は API 名の形だけ。Id・IsDeleted・SystemModstamp は常に読み、IsDeleted = false で絞る */
+export function buildSelectSoql(sobject: string, fields: readonly string[], opts: { limit: number }): string {
+  assertApiName(sobject)
+  const list = selectList(['Id', 'IsDeleted', 'SystemModstamp'], fields)
+  return `SELECT ${list} FROM ${sobject} ${NOT_DELETED} ORDER BY SystemModstamp ASC, Id ASC LIMIT ${clampLimit(opts.limit)}`
+}
+
+/** 同期（書き込み）が必ず読む項目。Id・IsDeleted・SystemModstamp・CreatedDate */
+const SYNC_REQUIRED = ['Id', 'IsDeleted', 'SystemModstamp', 'CreatedDate'] as const
+
+/** SF が JSON で返す日時の形（2026-12-11T01:02:03.000+0000 / ...Z / +09:00）。SOQL に値を埋め込んでよいのは、この形を通ったものだけ */
+const SF_DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:?\d{2})$/
+
+export function isSfDatetime(value: unknown): value is string {
+  return typeof value === 'string' && SF_DATETIME_RE.test(value)
+}
+
+/** SOQL の日時リテラル・日時の比べ方に使う形にする。SF の値のまま使い、+0000 だけ +00:00 にする（Date は通さない） */
+export function normalizeSfOffset(value: string): string {
+  return value.replace(/([+-]\d{2})(\d{2})$/, '$1:$2')
+}
+
+/** SOQL の Id に入れてよいのは、15 / 18 桁の英数字だけ */
+const SOQL_ID_RE = /^[A-Za-z0-9]{15}(?:[A-Za-z0-9]{3})?$/
+export const MAX_REREAD_IDS = 200
+
+/**
+ * 差分の SOQL。カーソル以降（SystemModstamp >= カーソル）を SystemModstamp, Id 順に読む。カーソルが無ければ全件を同じ順で読む。
+ * 削除済みも読む（queryAll で使う）。値の埋め込みはカーソルだけで、SF が返した日時の形を通ったものに限る
+ */
+export function buildDeltaSoql(sobject: string, fields: readonly string[], opts: { cursor: string | null; limit: number }): string {
+  assertApiName(sobject)
+  const list = selectList(SYNC_REQUIRED, fields)
+  let where = ''
+  if (opts.cursor !== null) {
+    if (!isSfDatetime(opts.cursor)) throw new SfRestError('bad_response')
+    where = ` WHERE SystemModstamp >= ${normalizeSfOffset(opts.cursor)}`
+  }
+  return `SELECT ${list} FROM ${sobject}${where} ORDER BY SystemModstamp ASC, Id ASC LIMIT ${clampLimit(opts.limit)}`
+}
+
+/** ID 指定の読み直し。Id は 15 / 18 桁の英数字だけ、1〜200 件 */
+export function buildByIdsSoql(sobject: string, fields: readonly string[], ids: readonly string[]): string {
+  assertApiName(sobject)
+  const list = selectList(SYNC_REQUIRED, fields)
+  if (ids.length < 1 || ids.length > MAX_REREAD_IDS) throw new SfRestError('bad_response')
+  for (const id of ids) if (typeof id !== 'string' || !SOQL_ID_RE.test(id)) throw new SfRestError('bad_response')
+  return `SELECT ${list} FROM ${sobject} WHERE Id IN (${ids.map((id) => `'${id}'`).join(', ')})`
 }
 
 export type QueryResult = {
@@ -143,15 +194,9 @@ export type QueryResult = {
   truncated: boolean
 }
 
-/** 削除済みを除いて読む（WHERE IsDeleted = false。queryAll の口を使うが、削除の取り込みは 21b）。続きの URL は SF のパスだけをたどり、上限で止める */
-export async function queryRecords(
-  deps: SfRestDeps,
-  conn: SfRestConn,
-  args: { sobject: string; fields: readonly string[]; limit: number },
-): Promise<QueryResult> {
+/** queryAll を読む。続きの URL は SF のパスだけをたどり、上限で止める */
+async function readQueryAll(deps: SfRestDeps, conn: SfRestConn, soql: string, limit: number): Promise<QueryResult> {
   const base = baseOf(conn)
-  const limit = Math.min(MAX_LIMIT, Math.max(1, Math.floor(args.limit)))
-  const soql = buildSelectSoql(args.sobject, args.fields, { limit })
   let path = `/services/data/${SF_API_VERSION}/queryAll?q=${encodeURIComponent(soql)}`
   const records: SfRecord[] = []
   let totalSize = 0
@@ -179,6 +224,38 @@ export async function queryRecords(
     more = true
   }
   return { records, totalSize, truncated: more || totalSize > records.length }
+}
+
+/** 削除済みを除いて読む（WHERE IsDeleted = false。queryAll の口を使うが、削除の取り込みは同期の読み取り queryDelta がする） */
+export async function queryRecords(
+  deps: SfRestDeps,
+  conn: SfRestConn,
+  args: { sobject: string; fields: readonly string[]; limit: number },
+): Promise<QueryResult> {
+  const limit = clampLimit(args.limit)
+  return readQueryAll(deps, conn, buildSelectSoql(args.sobject, args.fields, { limit }), limit)
+}
+
+/** カーソル以降の差分を読む（削除済みも含む。queryAll）。カーソルが無ければ全件を SystemModstamp 順に読む */
+export async function queryDelta(
+  deps: SfRestDeps,
+  conn: SfRestConn,
+  args: { sobject: string; fields: readonly string[]; cursor: string | null; limit: number },
+): Promise<QueryResult> {
+  const limit = clampLimit(args.limit)
+  return readQueryAll(deps, conn, buildDeltaSoql(args.sobject, args.fields, { cursor: args.cursor, limit }), limit)
+}
+
+/** ID 指定で読み直す（削除済みも含む。queryAll）。0 件なら SF を呼ばない */
+export async function queryByIds(
+  deps: SfRestDeps,
+  conn: SfRestConn,
+  args: { sobject: string; fields: readonly string[]; ids: readonly string[] },
+): Promise<{ records: SfRecord[] }> {
+  if (args.ids.length === 0) return { records: [] }
+  const soql = buildByIdsSoql(args.sobject, args.fields, args.ids)
+  const out = await readQueryAll(deps, conn, soql, MAX_REREAD_IDS)
+  return { records: out.records }
 }
 
 export type SfUserRow = { id: string; email: string | null }

@@ -15,6 +15,9 @@ export const REQUIRED_FIELDS: Readonly<Record<SyncObject, readonly string[]>> = 
   Contact: ['LastName'],
 }
 
+/** 定義の行。id は承認した対応表（resolved_map）に入れる定義の id（読み込み側が付ける） */
+export type CustomFieldDefRow = CustomFieldDefShape & { id?: string }
+
 export type FieldPlan = {
   /** SF の API 名（選ばれたときの綴り） */
   sf: string
@@ -28,6 +31,8 @@ export type FieldPlan = {
   /** custom のとき、custom_fields の鍵（定義の API 名） */
   customKey?: string
   def?: CustomFieldDefShape
+  /** custom のとき、TaskApp のカスタム項目の定義 id */
+  defId?: string
 }
 
 /** 参照の列。SF の項目名 → [TaskApp の列, 参照先] */
@@ -58,7 +63,7 @@ function standardIndex(sobject: SyncObject): Map<string, FieldPlan> {
 function customPlan(name: string, defs: readonly CustomFieldDefShape[]): FieldPlan | null {
   const def = defs.find((d) => d.api_name.toLowerCase() === name.toLowerCase())
   if (!def) return null
-  return { sf: name, kind: 'custom', column: def.api_name, label: def.label, type: 'text', customKey: def.api_name, def }
+  return { sf: name, kind: 'custom', column: def.api_name, label: def.label, type: 'text', customKey: def.api_name, def, defId: (def as CustomFieldDefRow).id }
 }
 
 /**

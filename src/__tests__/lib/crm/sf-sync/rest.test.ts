@@ -1,5 +1,18 @@
 import { describe, expect, it, vi } from 'vitest'
-import { buildSelectSoql, countRecords, describeSobject, queryActiveUsers, queryRecords, SfRestError, type SfRestDeps } from '@/lib/crm/sf-sync/rest'
+import {
+  buildByIdsSoql,
+  buildDeltaSoql,
+  buildSelectSoql,
+  countRecords,
+  describeSobject,
+  isSfDatetime,
+  queryActiveUsers,
+  queryByIds,
+  queryDelta,
+  queryRecords,
+  SfRestError,
+  type SfRestDeps,
+} from '@/lib/crm/sf-sync/rest'
 
 const conn = { instanceUrl: 'https://example.my.salesforce.com', accessToken: 'TOKEN-SECRET' }
 
@@ -163,5 +176,100 @@ describe('queryActiveUsers', () => {
     const out = await queryActiveUsers(d, conn)
     expect(out).toEqual([{ id: '005000000000001', email: 'a@x.com' }])
     expect(decodeURIComponent(d.calls[0].url)).toContain('/query?q=SELECT Id, Email FROM User WHERE IsActive = true')
+  })
+})
+
+describe('isSfDatetime（SF が返した形の日時だけ）', () => {
+  it.each(['2026-12-11T01:02:03.000+0000', '2026-12-11T01:02:03.000Z', '2026-12-11T01:02:03Z', '2026-12-11T10:02:03+09:00'])('%s は通す', (v) => {
+    expect(isSfDatetime(v)).toBe(true)
+  })
+  it.each([
+    "2026-12-11T01:02:03.000Z' OR Name != '",
+    '2026-12-11',
+    '2026-12-11T01:02:03.000Z AND IsDeleted = true',
+    '2026-12-11 01:02:03Z',
+    '2026-12-11T01:02:03.000Z\n',
+    '',
+    null,
+    123,
+  ])('%j は通さない', (v) => {
+    expect(isSfDatetime(v)).toBe(false)
+  })
+})
+
+describe('buildDeltaSoql（カーソル以降の差分）', () => {
+  it('Id・SystemModstamp・CreatedDate・IsDeleted を必ず選び、カーソル以降を SystemModstamp, Id 順に読む', () => {
+    const q = buildDeltaSoql('Account', ['Name'], { cursor: '2026-12-11T01:02:03.000+0000', limit: 500 })
+    expect(q).toBe(
+      'SELECT Id, IsDeleted, SystemModstamp, CreatedDate, Name FROM Account WHERE SystemModstamp >= 2026-12-11T01:02:03.000+00:00 ORDER BY SystemModstamp ASC, Id ASC LIMIT 500',
+    )
+  })
+  it('カーソルが無ければ全件を SystemModstamp 順（WHERE なし）', () => {
+    const q = buildDeltaSoql('Contact', ['LastName', 'Id', 'systemmodstamp'], { cursor: null, limit: 10 })
+    expect(q).toBe('SELECT Id, IsDeleted, SystemModstamp, CreatedDate, LastName FROM Contact ORDER BY SystemModstamp ASC, Id ASC LIMIT 10')
+  })
+  it('上限は 1〜2000 に丸める', () => {
+    expect(buildDeltaSoql('Account', [], { cursor: null, limit: 99999 })).toContain('LIMIT 2000')
+    expect(buildDeltaSoql('Account', [], { cursor: null, limit: 0 })).toContain('LIMIT 1')
+  })
+  it('形の違うカーソル（SOQL の部品を混ぜたもの）は埋め込まず投げる', () => {
+    for (const bad of ["2026-12-11T01:02:03.000Z' OR Name != '", '2026-12-11T01:02:03.000Z OR Id != null', 'x']) {
+      expect(() => buildDeltaSoql('Account', ['Name'], { cursor: bad, limit: 10 })).toThrow(SfRestError)
+    }
+  })
+  it('項目名・オブジェクト名の形も検査する', () => {
+    expect(() => buildDeltaSoql('Account', ['Name FROM User--'], { cursor: null, limit: 1 })).toThrow(SfRestError)
+    expect(() => buildDeltaSoql('Account; DROP', ['Name'], { cursor: null, limit: 1 })).toThrow(SfRestError)
+  })
+})
+
+describe('buildByIdsSoql（ID 指定の読み直し）', () => {
+  const A = '001000000000001AAA'
+  it('15 / 18 桁の英数字だけを IN に入れ、必ず選ぶ項目を足す', () => {
+    const q = buildByIdsSoql('Account', ['Name'], ['001000000000001', A])
+    expect(q).toBe(`SELECT Id, IsDeleted, SystemModstamp, CreatedDate, Name FROM Account WHERE Id IN ('001000000000001', '${A}')`)
+  })
+  it.each([["001000000000001' OR Name != '"], ['001 000000000001'], ['00100000000000'], ['001000000000001AAAA'], ['001-00000000001A'], [''], ['001000000000001\n']])(
+    '不正な ID %j は埋め込まず投げる',
+    (bad) => {
+      expect(() => buildByIdsSoql('Account', ['Name'], [A, bad])).toThrow(SfRestError)
+    },
+  )
+  it('200 件まで。0 件・201 件は投げる', () => {
+    const ids = (n: number) => Array.from({ length: n }, (_, i) => `001${String(i).padStart(12, '0')}`)
+    expect(() => buildByIdsSoql('Account', ['Name'], ids(200))).not.toThrow()
+    expect(() => buildByIdsSoql('Account', ['Name'], ids(201))).toThrow(SfRestError)
+    expect(() => buildByIdsSoql('Account', ['Name'], [])).toThrow(SfRestError)
+  })
+})
+
+describe('queryDelta / queryByIds', () => {
+  it('queryDelta は queryAll（削除済みも読む）で、続きをたどって上限で止める', async () => {
+    const d = deps(() => res(200, { totalSize: 2, done: true, records: [{ Id: 'a' }, { Id: 'b' }] }))
+    const out = await queryDelta(d, conn, { sobject: 'Account', fields: ['Name'], cursor: '2026-12-11T01:02:03.000+0000', limit: 5 })
+    expect(out.records.map((r) => r.Id)).toEqual(['a', 'b'])
+    expect(out.truncated).toBe(false)
+    expect(d.calls[0].url).toContain('/services/data/v62.0/queryAll?q=')
+    expect(decodeURIComponent(d.calls[0].url)).toContain('WHERE SystemModstamp >= 2026-12-11T01:02:03.000+00:00')
+  })
+  it('queryDelta は上限を超える分を捨てて truncated にする', async () => {
+    const d = deps(() => res(200, { totalSize: 9, done: true, records: [{ Id: 'a' }, { Id: 'b' }, { Id: 'c' }] }))
+    const out = await queryDelta(d, conn, { sobject: 'Account', fields: ['Name'], cursor: null, limit: 2 })
+    expect(out.records).toHaveLength(2)
+    expect(out.truncated).toBe(true)
+  })
+  it('不正なカーソルなら SF を呼ばずに投げる', async () => {
+    const d = deps(() => res(200, { records: [] }))
+    await expect(queryDelta(d, conn, { sobject: 'Account', fields: ['Name'], cursor: "x' OR 1=1", limit: 5 })).rejects.toBeInstanceOf(SfRestError)
+    expect(d.calls).toHaveLength(0)
+  })
+  it('queryByIds は queryAll で読む。ID が 0 件なら SF を呼ばない。不正な ID なら SF を呼ばずに投げる', async () => {
+    const d = deps(() => res(200, { totalSize: 1, done: true, records: [{ Id: '001000000000001AAA' }] }))
+    expect((await queryByIds(d, conn, { sobject: 'Account', fields: ['Name'], ids: ['001000000000001AAA'] })).records).toHaveLength(1)
+    expect(d.calls[0].url).toContain('/queryAll?q=')
+    expect(await queryByIds(d, conn, { sobject: 'Account', fields: ['Name'], ids: [] })).toEqual({ records: [] })
+    expect(d.calls).toHaveLength(1)
+    await expect(queryByIds(d, conn, { sobject: 'Account', fields: ['Name'], ids: ["x') OR (Id != null"] })).rejects.toBeInstanceOf(SfRestError)
+    expect(d.calls).toHaveLength(1)
   })
 })

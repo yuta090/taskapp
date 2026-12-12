@@ -38,6 +38,9 @@ const ALLOWED = [
   'app/api/crm/salesforce/disconnect/route.ts',
   'app/api/crm/salesforce/dry-run/route.ts',
   'app/api/crm/salesforce/fields/route.ts',
+  // 今すぐ同期（Cookie のルート）と定期の同期（cron。CRON_SECRET で確かめる）。書くのは crm_sf_apply だけ（PR21b）
+  'app/api/crm/salesforce/sync-now/route.ts',
+  'app/api/cron/crm-sf-sync/route.ts',
   // APIキー・MCP の OAuth: 営業機能の許可の付け外しに触れる（社内メンバー専用）
   'app/api/keys/user/route.ts',
   'lib/mcp/oauth/store.ts',
@@ -69,8 +72,14 @@ describe('CRM の表に触れる service role の入口', () => {
   })
 
   it('許可リストの crm のルートは Cookie の入口（routeGuard か接続のルートの順番）を通る', () => {
-    for (const p of ['app/api/crm/salesforce/dry-run/route.ts', 'app/api/crm/salesforce/fields/route.ts']) {
+    for (const p of ['app/api/crm/salesforce/dry-run/route.ts', 'app/api/crm/salesforce/fields/route.ts', 'app/api/crm/salesforce/sync-now/route.ts']) {
       expect(files.find((f) => f.path === p)?.text).toContain('authorizeSfSyncRequest')
     }
+  })
+
+  it('cron の入口は CRON_SECRET で確かめてから admin クライアントを作る', () => {
+    const text = files.find((f) => f.path === 'app/api/cron/crm-sf-sync/route.ts')?.text ?? ''
+    expect(text).toContain('process.env.CRON_SECRET')
+    expect(text.indexOf('process.env.CRON_SECRET')).toBeLessThan(text.indexOf('createAdminClient({'))
   })
 })

@@ -1,12 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
 import { runDryRun, supabaseDryRunRepo, type DryRunRepo, type FinishPatch, type SettingsRow } from '@/lib/crm/sf-sync/dryRun'
 import { computeFingerprint } from '@/lib/crm/sf-sync/fingerprint'
+import { SF_LOGIC_VERSION } from '@/lib/crm/sf-sync/resolvedMap'
 import { normalizeSfId } from '@/lib/crm/sf/loginHost'
 
 const SPACE = '11111111-1111-4111-8111-111111111111'
 const RUN = '22222222-2222-4222-8222-222222222222'
 const SF_ORG = '00D000000000062EAA'
 const CONN = '33333333-3333-4333-8333-333333333333'
+const DEF_ID = '99999999-9999-4999-8999-999999999999'
 const conn = { instanceUrl: 'https://example.my.salesforce.com', accessToken: 'TOKEN-SECRET' }
 
 const acct = (n: number) => `001${String(n).padStart(12, '0')}`
@@ -32,6 +34,7 @@ function fakeRepo(over: Partial<DryRunRepo> = {}) {
     loadLocalRows: vi.fn(async (_s, sobject) =>
       sobject === 'Account' ? [{ id: 'la1', sf_id: acct(1), custom_fields: {}, name: '旧名', industry: null, owner_id: null }] : [],
     ),
+    loadLinkedLocalIds: vi.fn(async () => new Set<string>()),
     loadMemberEmails: vi.fn(async () => [{ userId: 'u1', email: 'taro@example.com' }]),
     ...over,
   }
@@ -95,6 +98,56 @@ describe('runDryRun', () => {
       rewrite: 1,
       users: { matched: 1 },
     })
+  })
+
+  it('完了のとき、予行が解決した対応表（resolvedMap）と照合の版（logicVersion）も run に書く', async () => {
+    const { repo, finished } = fakeRepo()
+    await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+    expect(finished[0].logicVersion).toBe(SF_LOGIC_VERSION)
+    expect(finished[0].resolvedMap).toEqual({
+      Account: { columns: ['industry', 'name', 'owner_id'], custom: [], refs: [], sf_fields: ['Industry', 'Name', 'OwnerId'] },
+      Contact: { columns: ['email', 'last_name'], custom: [], refs: ['account_id'], sf_fields: ['AccountId', 'Email', 'LastName'] },
+    })
+  })
+
+  it('指紋は resolvedMap を材料に入れる（同じ関数で作る）', async () => {
+    const { repo, finished } = fakeRepo()
+    await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+    expect(finished[0].fingerprint).toBe(
+      computeFingerprint({
+        sfOrgId: SF_ORG,
+        direction: 'import',
+        objects: ['Account', 'Contact'],
+        fieldMap: { Account: ['Name', 'Industry', 'OwnerId'], Contact: ['LastName', 'Email', 'AccountId'] },
+        resolvedMap: finished[0].resolvedMap,
+        conflictWinner: 'salesforce',
+      }),
+    )
+  })
+
+  it('DB の一覧に無い列（アーカイブ日時）を選んでいたら column_unsupported で止まり、SF の明細は読まない', async () => {
+    const { repo, finished } = fakeRepo({
+      loadSettings: vi.fn(async () => settings({ objects: ['Account'], fieldMap: { Account: ['Name', 'ArchivedAt__c'] } })),
+    })
+    const routes = { ...okRoutes, 'sobjects/Account/describe': describeBody(['Id', 'Name', 'ArchivedAt__c']) }
+    const fetchSpy = vi.fn(sfFetch(routes))
+    await runDryRun({ ...deps(repo, routes), rest: { fetch: fetchSpy as unknown as typeof fetch } }, { runId: RUN, spaceId: SPACE })
+    expect(finished[0]).toMatchObject({ state: 'stopped', stopReason: 'column_unsupported' })
+    expect(fetchSpy.mock.calls.some((c) => decodeURIComponent(String(c[0])).includes('ORDER BY'))).toBe(false)
+  })
+
+  it('links（いまの組織・削除されていない）にある行は「CSV で入れた行」に数えない', async () => {
+    const { repo, finished } = fakeRepo({ loadLinkedLocalIds: vi.fn(async () => new Set(['la1'])) })
+    await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+    expect(finished[0].counts).toMatchObject({ rewrite: 1, csvRewrite: 0 })
+    expect(repo.loadLinkedLocalIds).toHaveBeenCalledWith(SPACE, SF_ORG, 'Account')
+    expect(repo.loadLinkedLocalIds).toHaveBeenCalledWith(SPACE, SF_ORG, 'Contact')
+  })
+
+  it('links に無い（CSV で入れた）行は csvRewrite に数える', async () => {
+    const { repo, finished } = fakeRepo()
+    await runDryRun(deps(repo), { runId: RUN, spaceId: SPACE })
+    expect(finished[0].counts).toMatchObject({ rewrite: 1, csvRewrite: 1 })
   })
 
   it('担当者の自動対応を使って差を出す（SF の担当と TaskApp の担当が合えば同じ）', async () => {
@@ -200,7 +253,7 @@ describe('保存した項目が解決できないときは止まる（field_miss
   })
 
   it('指紋は、解決できた対応（describe の正規名）から作る。綴りの大文字小文字が違っても同じ', async () => {
-    const def = { api_name: 'My__c', label: '私', data_type: 'text', picklist_values: null, sort_order: 0 }
+    const def = { id: DEF_ID, api_name: 'My__c', label: '私', data_type: 'text', picklist_values: null, sort_order: 0 }
     const run = async (name: string) => {
       const { repo, finished } = fakeRepo({
         loadSettings: vi.fn(async () => settings({ objects: ['Account'], fieldMap: { Account: ['Name', name] } })),
@@ -214,12 +267,21 @@ describe('保存した項目が解決できないときは止まる（field_miss
     const b = await run('my__c')
     expect(a.state).toBe('done')
     expect(a.fingerprint).toBe(b.fingerprint)
-    expect(a.fingerprint).toBe(computeFingerprint({ sfOrgId: SF_ORG, direction: 'import', objects: ['Account'], fieldMap: { Account: ['Name', 'My__c'] }, conflictWinner: 'salesforce' }))
+    expect(a.fingerprint).toBe(
+      computeFingerprint({
+        sfOrgId: SF_ORG,
+        direction: 'import',
+        objects: ['Account'],
+        fieldMap: { Account: ['Name', 'My__c'] },
+        resolvedMap: { Account: { columns: ['name'], custom: [{ key: 'My__c', def_id: DEF_ID, type: 'text' }], refs: [], sf_fields: ['My__c', 'Name'] } },
+        conflictWinner: 'salesforce',
+      }),
+    )
   })
 })
 
 describe('項目名は describe が返した正規の API 名で揃える（保存時の綴りで JSON キーを引かない）', () => {
-  const def = { api_name: 'My__c', label: '私', data_type: 'text', picklist_values: null, sort_order: 0 }
+  const def = { id: DEF_ID, api_name: 'My__c', label: '私', data_type: 'text', picklist_values: null, sort_order: 0 }
   const routes = {
     ...okRoutes,
     'sobjects/Account/describe': describeBody(['Id', 'Name', 'My__c']),
@@ -475,11 +537,38 @@ describe('supabaseDryRunRepo', () => {
     await repo.readConnection(SPACE)
     await repo.loadCustomDefs(SPACE, 'Account')
     await repo.loadLocalRows(SPACE, 'Account', ['name'])
+    await repo.loadLinkedLocalIds(SPACE, SF_ORG, 'Account')
     await repo.loadMemberEmails(SPACE)
     const writes = ops.filter((o) => ['insert', 'update', 'upsert', 'delete'].includes(o.op))
     expect(writes.length).toBeGreaterThan(0)
     expect(writes.every((w) => w.table === 'crm_sf_sync_runs' && w.op === 'update')).toBe(true)
     expect(rpcs).toEqual([])
+  })
+
+  it('links の読み取りは、いまの組織・削除されていない行だけ（local_id の集合を返す）', async () => {
+    const { db, ops } = spyDb({ crm_sf_links: [{ local_id: 'l1' }, { local_id: 'l2' }] })
+    const out = await supabaseDryRunRepo(db as never).loadLinkedLocalIds(SPACE, SF_ORG, 'Contact')
+    expect([...out].sort()).toEqual(['l1', 'l2'])
+    const eqs = ops.filter((o) => o.table === 'crm_sf_links' && o.op === 'eq').map((o) => o.args)
+    expect(eqs).toContainEqual(['space_id', SPACE])
+    expect(eqs).toContainEqual(['sf_org_id', SF_ORG])
+    expect(eqs).toContainEqual(['sobject', 'Contact'])
+    expect(eqs).toContainEqual(['sf_deleted', false])
+  })
+
+  it('完了のとき resolved_map と logic_version も run の update に入れる', async () => {
+    const { db, ops } = spyDb()
+    await supabaseDryRunRepo(db as never).finish(RUN, { state: 'done', resolvedMap: { Account: {} }, logicVersion: 2 })
+    const upd = ops.find((o) => o.table === 'crm_sf_sync_runs' && o.op === 'update')?.args[0] as Record<string, unknown>
+    expect(upd.resolved_map).toEqual({ Account: {} })
+    expect(upd.logic_version).toBe(2)
+  })
+
+  it('カスタム項目の定義は id も読む（承認する対応表に入れる）', async () => {
+    const { db, ops } = spyDb()
+    await supabaseDryRunRepo(db as never).loadCustomDefs(SPACE, 'Account')
+    const sel = ops.find((o) => o.table === 'crm_custom_field_defs' && o.op === 'select')?.args[0] as string
+    expect(sel.split(',').map((x) => x.trim())).toContain('id')
   })
 
   it('完了・失敗の更新は、この run の running の行だけに効く（遅れて戻った処理が abandoned を上書きしない）', async () => {

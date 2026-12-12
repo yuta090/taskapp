@@ -48,10 +48,14 @@ function needsReauthKey(row: SfConnRow): string {
   return `crm_sf_needs_reauth:${row.spaceId}:${row.connId}:${gen}`
 }
 
-async function resolveRecipients(db: SupabaseClient, row: SfConnRow): Promise<string[]> {
+/**
+ * 宛先: 本人（接続した人・同期を許可した人）＋ その space の CRM を「管理できて、編集のチェックがある」社内の人。
+ * 本人でも、社内の人でなくなっていれば入れない
+ */
+async function resolveRecipients(db: SupabaseClient, row: { spaceId: string; orgId: string; primaryUserId: string | null }): Promise<string[]> {
   const { data: access } = await db.from('crm_space_access').select('user_id').eq('space_id', row.spaceId).eq('can_write', true)
   const writers = ((access ?? []) as Array<{ user_id: string }>).map((a) => a.user_id)
-  const candidates = [...new Set([...(row.connectedBy ? [row.connectedBy] : []), ...writers])]
+  const candidates = [...new Set([...(row.primaryUserId ? [row.primaryUserId] : []), ...writers])]
   if (candidates.length === 0) return []
 
   const [orgRes, spaceRes] = await Promise.all([
@@ -67,7 +71,7 @@ async function resolveRecipients(db: SupabaseClient, row: SfConnRow): Promise<st
     if (!org || !INTERNAL_ORG_ROLES.includes(org)) return false
     const space = spaceRole.get(userId) ?? 'editor'
     if (OUTSIDE_SPACE_ROLES.includes(space)) return false
-    if (userId === row.connectedBy) return true
+    if (userId === row.primaryUserId) return true
     const canManage = org === 'owner' || org === 'admin' || space === 'admin'
     return canManage && writerSet.has(userId)
   })
@@ -80,7 +84,7 @@ export function createSfNotifier(db: SupabaseClient, opts: { now?: () => number 
       try {
         const dedupeKey = needsReauthKey(row)
         if (savedNeedsReauthKeys.has(dedupeKey)) return
-        const recipients = await resolveRecipients(db, row)
+        const recipients = await resolveRecipients(db, { spaceId: row.spaceId, orgId: row.orgId, primaryUserId: row.connectedBy })
         if (recipients.length === 0) return
         const rows = recipients.map((toUserId) => ({
           org_id: row.orgId,
@@ -111,6 +115,56 @@ export function createSfNotifier(db: SupabaseClient, opts: { now?: () => number 
         console.error(`crm sf: config error ${code}`)
       } catch {
         // ログに失敗しても何もしない
+      }
+    },
+  }
+}
+
+/** 同期が止まったときの通知の文面（顧客の値・理由コード・エラーの中身は入れない） */
+const SYNC_STOP_MESSAGES: Readonly<Record<string, string>> = {
+  safety_valve:
+    '一度に書き換わる行が多すぎたため、安全のため Salesforce からの取り込みを止めました。予行をやり直し、内容を確かめてからもう一度確定してください。',
+  approval_revoked:
+    '同期を許可した人が、この space で書き込める社内の人でなくなったため、Salesforce からの取り込みを止めました。予行をやり直し、書き込める人がもう一度確定してください。',
+  too_many_unmappable:
+    '手元の行と結べない行が多すぎたため、Salesforce からの取り込みを止めました。予行の結果を確かめてから、もう一度確定してください。',
+  custom_def_changed:
+    '取り込み先のカスタム項目が作り直されたため、Salesforce からの取り込みを止めました。予行をやり直してから、もう一度確定してください。',
+  fingerprint_mismatch:
+    '確定したあとで同期の設定（項目の対応など）が変わったため、Salesforce からの取り込みを止めました。予行をやり直してから、もう一度確定してください。',
+}
+
+export type SyncStopNotifier = {
+  notifyStopped: (notice: { runId: string; spaceId: string; orgId: string; reason: string; approvedBy: string | null }) => Promise<void>
+}
+
+/** 同期が止まったことを受信トレイに入れる（run ごとに 1 回）。どの失敗も投げない */
+export function createSyncStopNotifier(db: SupabaseClient): SyncStopNotifier {
+  return {
+    async notifyStopped(notice) {
+      try {
+        const message = SYNC_STOP_MESSAGES[notice.reason]
+        if (!message) return
+        const recipients = await resolveRecipients(db, { spaceId: notice.spaceId, orgId: notice.orgId, primaryUserId: notice.approvedBy })
+        if (recipients.length === 0) return
+        const dedupeKey = `crm_sf_sync_stopped:${notice.runId}`
+        const rows = recipients.map((toUserId) => ({
+          org_id: notice.orgId,
+          space_id: notice.spaceId,
+          to_user_id: toUserId,
+          channel: 'in_app',
+          type: 'crm_sf_sync_stopped',
+          dedupe_key: dedupeKey,
+          payload: {
+            title: 'Salesforce の取り込みを止めました',
+            message,
+            link: `/${notice.orgId}/project/${notice.spaceId}/settings`,
+          },
+        }))
+        const { error } = await db.from('notifications').upsert(rows, { onConflict: 'to_user_id,channel,dedupe_key', ignoreDuplicates: true })
+        if (error) console.error('crm sf: sync stop notification failed', notice.spaceId)
+      } catch {
+        console.error('crm sf: sync stop notification threw', notice.spaceId)
       }
     },
   }
